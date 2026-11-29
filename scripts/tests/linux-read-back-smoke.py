@@ -3,8 +3,6 @@
 
 import argparse
 import base64
-from contextlib import ExitStack
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,7 +13,6 @@ import struct
 import sys
 import tempfile
 import time
-from unittest import mock
 
 
 def fixture(name, state_file, focus_checks=False, hidden_checks=False):
@@ -211,88 +208,48 @@ def check_focus(client, name, state_file):
 
 
 def check_hidden(client, native, name, state_file, stderr):
-    # Import the production bridge and wrap its real property helpers. All
-    # objects below are remote GTK/AT-SPI accessibles, not synthetic records.
-    runtime_path = Path(__file__).resolve().parents[2] / "apps/OpenComputerUseLinux/runtime.py"
-    spec = importlib.util.spec_from_file_location("gtk_smoke_runtime", runtime_path)
-    runtime = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runtime)
-    app = runtime.resolve_app(name)
-    window_index, window = runtime.main_window(app)
-    bounds = runtime.extents(window)
-    flag = "OPEN_COMPUTER_USE_LINUX_LIGHTWEIGHT_HIDDEN"
-    helpers = ("relative_frame", "accessible_id", "element_value", "action_names")
-
-    def render(enabled):
-        with ExitStack() as stack:
-            stack.enter_context(mock.patch.dict(os.environ, {flag: "1" if enabled else "0"}))
-            calls = [stack.enter_context(mock.patch.object(runtime, key, wraps=getattr(runtime, key)))
-                     for key in helpers]
-            records, lines = runtime.render_tree(window, bounds, [window_index])
-            return records, lines, [query.call_count for query in calls]
-
-    full, _, full_calls = render(False)
-    light, _, light_calls = render(True)
-    identity = ("index", "runtimeId", "name", "controlType", "localizedControlType")
-    assert [[row[key] for key in identity] for row in full] == [
-        [row[key] for key in identity] for row in light], (full, light)
-    omitted = [row for row in light if row.get("detailsOmitted")]
-    assert any(row["name"] == "Hidden input" for row in omitted), light
-    assert next(row for row in full if row["name"] == "Hidden input")["value"] == "hidden-value-中文🙂", full
-    for original, row in zip(full, light):
-        node = runtime.resolve_path(app, row["runtimeId"])
-        showing = node.get_state_set().contains(runtime.Atspi.StateType.SHOWING)
-        assert bool(row.get("detailsOmitted")) == (not showing), row
-        if row.get("detailsOmitted"):
-            assert row["frame"] is None and row["value"] == "" and row["actions"] == [], row
-            assert row["className"] == "" and row["automationId"] == "", row
-        else:
-            assert row == original, (original, row)
-    assert full_calls == [len(full)] * len(helpers), full_calls
-    assert light_calls == [len(full) - len(omitted)] * len(helpers), light_calls
-    print(f"Real AT-SPI tree: {len(full)} stable nodes, {len(omitted)} hidden; "
-          f"property helpers {sum(full_calls)} → {sum(light_calls)} (not a latency benchmark).")
-
-    baseline = MCP(native, "0", stderr, {flag: "0"})
-    try:
-        default = baseline.call("get_app_state", name)
-        optimized = client.call("get_app_state", name)
-        expect_snapshot(default)
-        expect_snapshot(optimized)
-        assert "[hidden details omitted]" not in text(default), text(default)
-        assert "hidden-value-中文🙂" in text(default), text(default)
-        assert "hidden-value-中文🙂" not in text(optimized), text(optimized)
-        assert "[hidden details omitted]" in text(optimized), text(optimized)
-        for title in ("Read-back input", "Increment", "Hidden input", "Return page", "Reveal page"):
-            assert element_index(default, title) == element_index(optimized, title), title
-    finally:
-        baseline.close()
-
+    # GTK 3 keeps a notebook page that is not shown at its off-screen mark: its input is listed as offscreen, with no
+    # frame, until the page shows.
     def page_is(number):
         return json.loads(state_file.read_text())["page"] == number
 
-    result = client.call("click", name, element_index=element_index(optimized, "Reveal page"),
+    def hidden_row(result):
+        return next(line for line in text(result).splitlines()
+                    if re.match(r"\s*\d+\s", line) and "Hidden input" in line)
+
+    observed = client.call("get_app_state", name)
+    expect_snapshot(observed)
+    row = hidden_row(observed)
+    assert "(offscreen)" in row and "Frame:" not in row, row
+    result = client.call("click", name, element_index=element_index(observed, "Reveal page"),
                          click_method="accessibility")
     assert not result.get("isError"), result
     wait_for(lambda: page_is(1), "real notebook reveal")
     shown = client.call("get_app_state", name)
     expect_snapshot(shown)
-    row = next(line for line in text(shown).splitlines()
-               if re.match(r"\s*\d+\s", line) and "Hidden input" in line)
-    assert "hidden-value-中文🙂" in row and "[hidden details omitted]" not in row and "Frame:" in row, row
+    row = hidden_row(shown)
+    assert "hidden-value-中文🙂" in row and "(offscreen)" not in row and "Frame:" in row, row
     result = client.call("click", name, element_index=element_index(shown, "Return page"),
                          click_method="accessibility")
     assert not result.get("isError"), result
     wait_for(lambda: page_is(0), "real notebook return")
-    print("Native MCP: default/opt-in output, stable indexes, page changes and full detail restoration passed.")
+    print("Native MCP: a hidden page's input is listed offscreen, appears with value and frame once shown, and the page returns.")
+
+
+def frame_of(result, title):
+    for line in text(result).splitlines():
+        match = re.match(r"\s*\d+ .*" + re.escape(title) + r".*Frame: \{x: (-?\d+), y: (-?\d+), width: (\d+), height: (\d+)\}", line)
+        if match:
+            return dict(zip(("x", "y", "width", "height"), map(int, match.groups())))
+    raise AssertionError(f"no frame for {title}: {text(result)}")
+
+
+def pid_of(result):
+    return int(re.match(r"App=.* \(pid (\d+)\)", text(result)).group(1))
 
 
 def check_observation(client, native, name, state_file, stderr):
     wait_for(lambda: json.loads(state_file.read_text())["selected"] == "中文🙂", "fixture selection")
-    runtime_path = Path(__file__).resolve().parents[2] / "apps/OpenComputerUseLinux/runtime.py"
-    spec = importlib.util.spec_from_file_location("observation_smoke_runtime", runtime_path)
-    runtime = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runtime)
 
     def png(data):
         raw = base64.b64decode(data, validate=True)
@@ -300,28 +257,13 @@ def check_observation(client, native, name, state_file, stderr):
         width, height = struct.unpack(">II", raw[16:24])
         assert width > 0 and height > 0, (width, height)
 
-    def snapshot(**flags):
-        with ExitStack() as stack:
-            calls = {key: stack.enter_context(mock.patch.object(runtime, key, wraps=getattr(runtime, key)))
-                     for key in ("render_tree", "focus_details", "capture_window_png")}
-            result = runtime.build_snapshot(name, **flags)
-            return result, {key: query.call_count for key, query in calls.items()}
-
-    full, counts = snapshot()
-    assert counts == {"render_tree": 1, "focus_details": 1, "capture_window_png": 1}, counts
-    png(full["screenshotPngBase64"])
-    assert full["selectedText"] == "中文🙂", full
-    ax, counts = snapshot(include_screenshot=False)
-    assert counts == {"render_tree": 1, "focus_details": 1, "capture_window_png": 0}, counts
-    assert ax["screenshotPngBase64"] is None and ax["elements"] == full["elements"], ax
-    assert ax["selectedText"] == "中文🙂", ax
-    image, counts = snapshot(include_ax=False)
-    assert counts == {"render_tree": 0, "focus_details": 0, "capture_window_png": 1}, counts
-    png(image["screenshotPngBase64"])
-    assert image["elements"] == [] and image["treeLines"] == [], image
-    assert image["focusedSummary"] is None and image["selectedText"] is None, image
-    assert image["windowBounds"] == full["windowBounds"], image
-    print("Real GTK collection: full, AX-only (no capture), image-only (no tree/focus) passed.")
+    full = client.call("get_app_state", name)
+    expect_snapshot(full)
+    images = [item for item in full["content"] if item["type"] == "image"]
+    assert len(images) == 1, full
+    png(images[0]["data"])
+    assert "Selected text: [中文🙂]" in text(full), text(full)
+    print("Real GTK collection: full read with tree, selection and window picture passed.")
 
     ax = client.call("get_app_state", name, include_screenshot=False)
     expect_snapshot(ax)
@@ -348,13 +290,12 @@ def check_observation(client, native, name, state_file, stderr):
     assert "indexes invalidated" in text(image), text(image)
     for omitted in ("Read-back input", "The focused UI element", "Selected text:"):
         assert omitted not in text(image), text(image)
-    for alias in (name, str(full["app"]["pid"])):
+    for alias in (name, str(pid_of(full))):
         result = client.call("set_value", alias, element_index=old_index, value="must-not-write")
         assert result.get("isError"), result
     assert json.loads(state_file.read_text())["text"] == "prefix-中文🙂-suffix"
 
-    button = next(row for row in full["elements"] if row["name"] == "Increment")
-    bounds = button["frame"]
+    bounds = frame_of(full, "Increment")
     result = client.call("click", name, x=bounds["x"] + bounds["width"] / 2,
                          y=bounds["y"] + bounds["height"] / 2)
     assert not result.get("isError"), result
@@ -386,8 +327,7 @@ def smoke(native, focus_checks=False, hidden_checks=False, observation_checks=Fa
             clients = []
             try:
                 wait_for(state_file.exists, "GTK fixture startup")
-                overrides = {"OPEN_COMPUTER_USE_LINUX_LIGHTWEIGHT_HIDDEN": "1"} if hidden_checks else None
-                client = MCP(native, " OFF ", stderr, overrides)
+                client = MCP(native, " OFF ", stderr)
                 clients.append(client)
                 # AT-SPI registration follows GTK startup asynchronously.
                 wait_for(lambda: not client.call("get_app_state", name).get("isError"), "AT-SPI registration")

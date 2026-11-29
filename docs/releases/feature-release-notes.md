@@ -4,6 +4,7 @@
 
 | 日期 | 功能域 | 用户价值 | 变更摘要 |
 | --- | --- | --- | --- |
+| 2026-11-29 | Linux 原生运行时 | Linux 不再依赖 Python / PyGObject；Xvfb 实测 `get_app_state` 约快 1.4–2 倍、`list_apps` 约快 6 倍；tree 行标出勾选、展开、禁用等状态。 | Go 进程内经 D-Bus 读写 AT-SPI2、X11 走 XTest，截图取窗口自身像素（GNOME Wayland 走 Screenshot portal）；MCP 工具、参数与输出格式不变。动作回读等待 app 的变化事件；输入前确认目标窗口持有键盘；D-Bus 失败统一分级。附 Ubuntu 24.04 Xvfb 上八个 Linux smoke 的实测。 |
 | 2026-11-30 | Windows 调用提速 | 工具调用不再每次等 PowerShell 启动：`list_apps` 约 500 → 190 ms，`get_app_state` 约 900 → 500 ms（调用间隔 1.5 s）。 | runtime 新增 `-Serve` 模式，复用同一段 dispatch；MCP 服务预先启动下一个 runtime 进程，每个进程只处理一次操作，保持 UI Automation 状态新鲜。启动失败或空闲进程退出时回退到一次性进程；`OPEN_COMPUTER_USE_WINDOWS_ONESHOT_RUNTIME=1` 恢复旧行为。 |
 | 2026-11-30 | Windows 窗口定位与弹出菜单 | 可以列出并观察指定窗口（第二个窗口、工具窗口）；打开的右键菜单、下拉列表会出现在 get_app_state 里并可按元素操作，截图里也能看到。 | 新增 `list_windows`（含 window_id、类型、位置）；`get_app_state` 支持 `window_id`，后续动作作用于最近观察的窗口；弹出窗口以 `Popup window` 段附加并预留节点预算，已在 UIA 树中的不重复，元素标记弹出窗口 HWND 供投递；截图按位置叠加弹出窗口。补 `windows-popup-smoke.ps1` 与 WPF 夹具并接入 Windows CI。 |
 | 2026-11-30 | Windows 任务栏 | 任务栏可以像普通 app 一样观察、截图和操作；`explorer` 不再落到 1×1 的辅助窗口。 | 名称或标题匹配优先选可截图的普通窗口，再选主任务栏；任务栏命名为 `Taskbar`、`Taskbar 2`…（副任务栏从左到右），`list_apps` 带位置列出；截图最小边长 64 → 24 px，面积下限不变。补 `windows-app-resolution.test.ps1`。 |
