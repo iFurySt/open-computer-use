@@ -649,26 +649,34 @@ function Send-Drag([IntPtr]$hwnd, [int]$fromX, [int]$fromY, [int]$toX, [int]$toY
         } finally { [OCUWin32]::MouseInput($MOUSEEVENTF_LEFTUP, 0) }
         return
     }
+    Assert-CurrentWindowBounds $hwnd $bounds
+    # A pressed button keeps the window under the start point for the whole drag
+    # (mouse capture), so every message goes to that child in its client coordinates.
+    $target = [OCUWin32]::ClickTarget($hwnd, $fromX, $fromY)
     $start = New-Object OCUWin32+POINT
     $start.X = $fromX
     $start.Y = $fromY
-    [void][OCUWin32]::ScreenToClient($hwnd, [ref]$start)
     $end = New-Object OCUWin32+POINT
     $end.X = $toX
     $end.Y = $toY
-    [void][OCUWin32]::ScreenToClient($hwnd, [ref]$end)
+    if (-not [OCUWin32]::ScreenToClient($target, [ref]$start) -or -not [OCUWin32]::ScreenToClient($target, [ref]$end)) {
+        throw "ScreenToClient failed for drag target."
+    }
 
     $steps = 12
     $startParam = ConvertTo-LParam $start.X $start.Y
-    [void][OCUWin32]::PostMessage($hwnd, $WM_MOUSEMOVE, [IntPtr]::Zero, $startParam)
-    [void][OCUWin32]::PostMessage($hwnd, $WM_LBUTTONDOWN, [IntPtr]1, $startParam)
-    for ($i = 1; $i -le $steps; $i++) {
-        $x = [int][math]::Round($start.X + (($end.X - $start.X) * $i / $steps))
-        $y = [int][math]::Round($start.Y + (($end.Y - $start.Y) * $i / $steps))
-        [void][OCUWin32]::PostMessage($hwnd, $WM_MOUSEMOVE, [IntPtr]1, (ConvertTo-LParam $x $y))
-        Start-Sleep -Milliseconds 20
+    if (-not [OCUWin32]::PostMessage($target, $WM_MOUSEMOVE, [IntPtr]::Zero, $startParam)) { throw "PostMessage mouse move delivery failed." }
+    try {
+        if (-not [OCUWin32]::PostMessage($target, $WM_LBUTTONDOWN, [IntPtr]1, $startParam)) { throw "PostMessage mouse down delivery failed." }
+        for ($i = 1; $i -le $steps; $i++) {
+            $x = [int][math]::Round($start.X + (($end.X - $start.X) * $i / $steps))
+            $y = [int][math]::Round($start.Y + (($end.Y - $start.Y) * $i / $steps))
+            if (-not [OCUWin32]::PostMessage($target, $WM_MOUSEMOVE, [IntPtr]1, (ConvertTo-LParam $x $y))) { throw "PostMessage mouse move delivery failed." }
+            Start-Sleep -Milliseconds 20
+        }
+    } finally {
+        if (-not [OCUWin32]::PostMessage($target, $WM_LBUTTONUP, [IntPtr]::Zero, (ConvertTo-LParam $end.X $end.Y))) { throw "PostMessage mouse up delivery failed." }
     }
-    [void][OCUWin32]::PostMessage($hwnd, $WM_LBUTTONUP, [IntPtr]::Zero, (ConvertTo-LParam $end.X $end.Y))
 }
 
 function Send-Scroll([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$direction, [double]$pages, $bounds) {
