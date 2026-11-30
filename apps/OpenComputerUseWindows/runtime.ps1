@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $DefaultTextLimit = 500
 $AccessibilityTreeMaxNodeCount = 1200
 $AccessibilityTreeMaxDepth = 64
-$MinimumScreenshotDimension = 64
+$MinimumScreenshotDimension = 24
 $MinimumScreenshotArea = 20000
 $HangProbeTimeoutMs = 1000
 
@@ -58,7 +58,7 @@ public static class OCUWin32 {
         public IntPtr Handle, Owner, ContentHandle;
         public uint ProcessId, HostProcessId;
         public bool Enabled, Hosted;
-        public string Title;
+        public string Title, ClassName;
     }
 
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr parameter);
@@ -93,6 +93,7 @@ public static class OCUWin32 {
                     window.ProcessId = corePid;
                 }
             }
+            window.ClassName = ClassName(hwnd);
             System.Text.StringBuilder title = new System.Text.StringBuilder(512);
             GetWindowText(hwnd, title, title.Capacity);
             window.Title = title.ToString();
@@ -852,11 +853,14 @@ function Resolve-App([string]$query) {
         $match = $windows | Where-Object { $_.Id -eq $pidValue } | Select-Object -First 1
         if ($null -eq $match) { throw "appNotFound(`"$query`")" }
     } else {
+        $match = Get-TaskbarWindows $windows | Where-Object { $_.TaskbarName -ieq $normalized } | Select-Object -First 1
+    }
+    if ($null -eq $match -and -not $isPid) {
         foreach ($test in @(
             { $_.ProcessName -ieq $processQuery },
             { $_.MainWindowTitle -ieq $normalized },
             { ([string]$_.MainWindowTitle).IndexOf($normalized, [StringComparison]::OrdinalIgnoreCase) -ge 0 })) {
-            $match = $windows | Where-Object $test | Select-Object -First 1
+            $match = Select-AppWindow @($windows | Where-Object $test)
             if ($null -ne $match) { break }
         }
     }
@@ -879,6 +883,55 @@ function Resolve-App([string]$query) {
     }
 
     throw "appNotFound(`"$query`")"
+}
+
+function Test-TaskbarClass([string]$className) {
+    return $className -eq "Shell_TrayWnd" -or $className -eq "Shell_SecondaryTrayWnd"
+}
+
+# A process can own several visible top-level windows, and the topmost is often a 1x1 helper (explorer has many).
+# Prefer the topmost window that can be captured; fall back to the topmost so element actions still resolve.
+function Select-UsableWindow($windowList) {
+    if ($windowList.Count -eq 0) { return $null }
+    foreach ($candidate in $windowList) {
+        if ($null -ne (Get-CapturableWindowFrame ([IntPtr]$candidate.MainWindowHandle))) { return $candidate }
+    }
+    return $windowList[0]
+}
+
+# An app's window for a name or title match: its topmost capturable ordinary window, else its primary taskbar,
+# else another taskbar (explorer with no File Explorer window open; the always-on-top taskbars would otherwise shadow
+# File Explorer), else the topmost.
+function Select-AppWindow($windowList) {
+    if ($windowList.Count -eq 0) { return $null }
+    foreach ($group in @(
+        @($windowList | Where-Object { -not (Test-TaskbarClass $_.WindowClass) }),
+        @($windowList | Where-Object { $_.WindowClass -eq "Shell_TrayWnd" }),
+        @($windowList | Where-Object { $_.WindowClass -eq "Shell_SecondaryTrayWnd" }))) {
+        foreach ($candidate in $group) {
+            if ($null -ne (Get-CapturableWindowFrame ([IntPtr]$candidate.MainWindowHandle))) { return $candidate }
+        }
+    }
+    return $windowList[0]
+}
+
+# The taskbars as app windows named "Taskbar" (the primary, Shell_TrayWnd) and "Taskbar 2", "Taskbar 3", ... for
+# the other monitors' on-screen taskbars, left to right.
+function Get-TaskbarWindows($windows) {
+    $primary = @($windows | Where-Object { $_.WindowClass -eq "Shell_TrayWnd" } | Select-Object -First 1)
+    $secondary = @($windows | Where-Object { $_.WindowClass -eq "Shell_SecondaryTrayWnd" } | ForEach-Object {
+        $frame = Get-CapturableWindowFrame ([IntPtr]$_.MainWindowHandle)
+        if ($null -ne $frame) { [pscustomobject]@{ Window = $_; X = $frame.x; Y = $frame.y } }
+    } | Sort-Object X, Y | ForEach-Object { $_.Window })
+    $number = 1
+    foreach ($window in @($primary) + @($secondary)) {
+        if ($null -eq $window) { continue }
+        $name = if ($number -eq 1) { "Taskbar" } else { "Taskbar $number" }
+        $window | Add-Member -NotePropertyName TaskbarName -NotePropertyValue $name -Force
+        $window.MainWindowTitle = $name
+        $window
+        $number++
+    }
 }
 
 # Follow disabled owners through nested modal dialogs, bounded even if providers race or cycle.
@@ -924,6 +977,7 @@ function Get-AppWindows {
             Hosted = [bool]$window.Hosted
             HostProcessId = [int]$window.HostProcessId
             ContentWindowHandle = [long]$window.ContentHandle
+            WindowClass = $window.ClassName
         }
     }
 }
@@ -1408,8 +1462,9 @@ function Build-Snapshot([string]$query, $TextLimit = $script:DefaultTextLimit, [
 
 function List-Apps {
     $lines = New-Object System.Collections.Generic.List[string]
-    # Each app with its topmost window, as Resolve-App picks it.
-    $apps = @(Get-AppWindows | Group-Object Id | ForEach-Object { $_.Group[0] })
+    $windows = @(Get-AppWindows)
+    # Each app with the window Resolve-App picks for it: its topmost capturable window, taskbars aside.
+    $apps = @($windows | Where-Object { -not (Test-TaskbarClass $_.WindowClass) } | Group-Object Id | ForEach-Object { Select-UsableWindow @($_.Group) })
     foreach ($process in ($apps | Sort-Object ProcessName, Id)) {
         if ($null -eq (Get-CapturableWindowFrame ([IntPtr]$process.MainWindowHandle))) {
             continue
@@ -1419,6 +1474,11 @@ function List-Apps {
             $title = "untitled"
         }
         $lines.Add(("{0} -- {1} [running, pid={2}, window={3}]" -f $process.ProcessName, $process.ProcessName, $process.Id, $title))
+    }
+    foreach ($taskbar in @(Get-TaskbarWindows $windows)) {
+        $frame = Get-CapturableWindowFrame ([IntPtr]$taskbar.MainWindowHandle)
+        if ($null -eq $frame) { continue }
+        $lines.Add(("{0} -- {1} [running, pid={2}, window={0} at {3},{4} {5}x{6}]" -f $taskbar.TaskbarName, $taskbar.ProcessName, $taskbar.Id, $frame.x, $frame.y, $frame.width, $frame.height))
     }
     return ($lines -join "`n")
 }

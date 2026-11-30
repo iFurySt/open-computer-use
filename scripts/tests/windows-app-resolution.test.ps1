@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RuntimePath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled")
+$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Get-TaskbarWindows")
 $functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $true)
 if ($functions.Count -ne $names.Count) { throw "Production resolution functions missing: $($names | Where-Object { $_ -notin @($functions | ForEach-Object Name) })" }
 foreach ($function in $functions) { Invoke-Expression $function.Extent.Text }
@@ -13,11 +13,12 @@ Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
 public static class OCUWin32 {
- public class TopWindow { public IntPtr Handle, Owner, ContentHandle; public uint ProcessId, HostProcessId; public bool Enabled, Hosted; public string Title; }
+ public class TopWindow { public IntPtr Handle, Owner, ContentHandle; public uint ProcessId, HostProcessId; public bool Enabled, Hosted; public string Title, ClassName; }
  public static List<TopWindow> windows = new List<TopWindow>();
  public static List<TopWindow> TopLevelWindows() { return windows; }
- public static void Add(long handle, uint processId, string title, long owner, bool enabled) {
-  TopWindow w = new TopWindow(); w.Handle = (IntPtr)handle; w.ProcessId = processId; w.Title = title; w.Owner = (IntPtr)owner; w.Enabled = enabled;
+ public static void Add(long handle, uint processId, string title, long owner, bool enabled) { Add(handle, processId, title, owner, enabled, ""); }
+ public static void Add(long handle, uint processId, string title, long owner, bool enabled, string className) {
+  TopWindow w = new TopWindow(); w.Handle = (IntPtr)handle; w.ProcessId = processId; w.Title = title; w.Owner = (IntPtr)owner; w.Enabled = enabled; w.ClassName = className;
   windows.Add(w);
  }
 }
@@ -70,6 +71,36 @@ Assert ((Resolve " ") -match 'must not be empty') "Empty query selected an arbit
 [OCUWin32]::Add(202, 400, "Nested", 201, $true)
 Assert ((Resolve "notepad").MainWindowHandle -eq [IntPtr]202) "Nested modal root was not followed"
 Write-Output "Strict PID, literal title, empty query and nested modal regressions passed."
+
+# explorer: its topmost window is a 1x1 helper, its taskbars are always on top, and a File Explorer window sits below.
+# Taskbars are apps of their own, numbered primary first and then left to right; frames below 2 px stand in for degenerate windows.
+$script:frames = @{ 1000 = @(0, 0, 1, 1); 1001 = @(0, 1032, 1920, 48); 1002 = @(-1920, 1036, 1920, 48); 1003 = @(-3840, 1036, 1920, 48); 1004 = @(100, 100, 800, 600) }
+function Get-CapturableWindowFrame($hwnd) {
+    $f = $script:frames[[int][int64]$hwnd]
+    if ($null -eq $f) { return [pscustomobject]@{ x = 0; y = 0; width = 400; height = 300 } }
+    if ($f[2] -lt 2) { return $null }
+    [pscustomobject]@{ x = $f[0]; y = $f[1]; width = $f[2]; height = $f[3] }
+}
+function Get-Process {
+    @([pscustomobject]@{ Id = 900; ProcessName = "explorer"; MainWindowHandle = [IntPtr]1000; MainWindowTitle = "" },
+      [pscustomobject]@{ Id = 400; ProcessName = "notepad"; MainWindowHandle = [IntPtr]200; MainWindowTitle = "a.txt - Notepad" })
+}
+[OCUWin32]::windows.Clear()
+[OCUWin32]::Add(1000, 900, "", 0, $true, "Shell_InputSwitchTopLevelWindow")
+[OCUWin32]::Add(1003, 900, "", 0, $true, "Shell_SecondaryTrayWnd")
+[OCUWin32]::Add(1001, 900, "", 0, $true, "Shell_TrayWnd")
+[OCUWin32]::Add(1002, 900, "", 0, $true, "Shell_SecondaryTrayWnd")
+[OCUWin32]::Add(1004, 900, "Downloads - File Explorer", 0, $true, "CabinetWClass")
+Assert ((Resolve "Taskbar").MainWindowHandle -eq [IntPtr]1001) "'Taskbar' did not resolve to Shell_TrayWnd"
+Assert ((Resolve "taskbar 2").MainWindowHandle -eq [IntPtr]1003) "'Taskbar 2' was not the leftmost secondary taskbar"
+Assert ((Resolve "Taskbar 3").MainWindowHandle -eq [IntPtr]1002) "'Taskbar 3' was not the next secondary taskbar"
+Assert ((Resolve "Taskbar 4") -match 'appNotFound') "A missing taskbar number was found"
+Assert ((Resolve "explorer").MainWindowHandle -eq [IntPtr]1004) "explorer did not prefer its File Explorer window over the 1x1 helper and the taskbars"
+$script:frames[1004] = @(0, 0, 1, 1)
+Assert ((Resolve "explorer").MainWindowHandle -eq [IntPtr]1001) "explorer with no usable window did not fall back to the taskbar"
+$apps = (List-Apps) -split "`n"
+Assert ($apps.Count -eq 3 -and $apps[0] -match "^Taskbar -- explorer .*window=Taskbar at 0,1032 1920x48" -and $apps[1] -match "^Taskbar 2 " -and $apps[2] -match "^Taskbar 3 ") "list_apps did not list the taskbars on their own: $($apps -join ' | ')"
+Write-Output "Taskbars: named primary first then left to right, explorer prefers a usable window then the taskbar, list_apps lists them."
 
 # Production dispatch must never post to the host frame when it is mapped to another app.
 $dispatch=@($ast.EndBlock.Statements|Where-Object{$_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -match '\$operation\.tool'})
