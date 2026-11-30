@@ -166,8 +166,13 @@ func makeCursorWindowAnchor(snapshot: AppSnapshot, windowLocalPoint: CGPoint) ->
 
     // Registering here keeps the live-frame source next to the anchor that
     // depends on it: the window list can lag a move by about a second, so the
-    // accessibility element is what makes the re-derivation immediate.
-    CursorWindowFrameTracker.register(windowID: windowID, element: snapshot.windowElement)
+    // accessibility element is what makes the re-derivation immediate. It goes
+    // through the cursor queue so an earlier queued action that clears tracking
+    // cannot drop it.
+    nonisolated(unsafe) let element = snapshot.windowElement
+    VisualCursorSupport.performOnMain {
+        CursorWindowFrameTracker.register(windowID: windowID, element: element)
+    }
 
     return CursorRestingAnchor(
         windowID: windowID,
@@ -295,6 +300,51 @@ func appendingDragDeliveryNote(to result: ToolCallResult, path: DragDeliveryPath
     return ToolCallResult(content: content, isError: result.isError)
 }
 
+/// 与 `appendingDragDeliveryNote` 同样的插入位置：快照文本之后、截图之前，`primaryText` 仍是快照。
+func appendingResultNote(_ note: String, to result: ToolCallResult) -> ToolCallResult {
+    var content = result.content
+    let insertIndex = content.firstIndex { $0.dictionary["type"] as? String == "image" } ?? content.endIndex
+    content.insert(.text(note), at: insertIndex)
+    return ToolCallResult(content: content, isError: result.isError)
+}
+
+let clickFocusDeliveredUnverifiedNote = "Click delivered a focus request to the text field, but the app did not "
+    + "confirm the focus within 300 ms. Run get_app_state before typing."
+let clickRowSelectionDeliveredUnverifiedNote = "Click delivered a row selection, but the app did not confirm it "
+    + "within 400 ms. Run get_app_state to verify the selection."
+
+/// 一次 AX 写入 / 动作的结论：核实到效果、发出去但没核实到、或者可以证明没生效。
+enum AccessibilityWriteOutcome: Equatable {
+    case verified
+    case delivered
+    case notApplied
+}
+
+enum AccessibilityWriteDelivery: Equatable {
+    case delivered
+    case notApplied
+}
+
+/// 只有这些错误码能证明写入 / 动作没有生效。`.failure` 与 `.cannotComplete`（-25205）不算：
+/// AppKit 对已经执行的 AXConfirm / AXScrollDownByPage 也会答 -25205，Notes 创建备忘录时同样如此。
+func accessibilityWriteProvesNothingApplied(_ error: AXError) -> Bool {
+    switch error {
+    case .attributeUnsupported, .actionUnsupported, .illegalArgument, .noValue, .notImplemented, .invalidUIElement:
+        return true
+    default:
+        return false
+    }
+}
+
+/// 行里的 checkbox / 展开三角 / 按钮有自己的 AXPress，点它们是要按下去，不是选行。
+/// 只有目标就是行 / 单元格本身，或目标没有 AXPress（静态文本、图片）时，点击才等于选中所在行。
+func clickShouldSelectContainingRow(role: String?, actions: [String]) -> Bool {
+    if role == kAXRowRole as String || role == kAXCellRole as String {
+        return true
+    }
+    return !actions.contains { $0.caseInsensitiveCompare(kAXPressAction as String) == .orderedSame }
+}
+
 func selectTextErrorMessage(_ error: TextSelectionResolverError, elementIndex: String) -> String {
     switch error {
     case .emptyText:
@@ -346,6 +396,22 @@ func screenshotPixelToWindowPoint(
         x: point.x / scale.width,
         y: point.y / scale.height
     )
+}
+
+/// AX ranges use UTF-16. Reject unavailable, out-of-bounds or split-surrogate ranges.
+func typedTextReplacement(value: String, selection: CFRange, text: String) -> (value: String, caret: Int)? {
+    let units = Array(value.utf16)
+    guard selection.location >= 0, selection.location <= units.count,
+          selection.length >= 0, selection.length <= units.count - selection.location
+    else { return nil }
+    let end = selection.location + selection.length
+    func splitsSurrogate(_ offset: Int) -> Bool {
+        offset > 0 && offset < units.count
+            && (0xD800...0xDBFF).contains(units[offset - 1]) && (0xDC00...0xDFFF).contains(units[offset])
+    }
+    guard !splitsSurrogate(selection.location), !splitsSurrogate(end) else { return nil }
+    let range = NSRange(location: selection.location, length: selection.length)
+    return ((value as NSString).replacingCharacters(in: range, with: text), selection.location + text.utf16.count)
 }
 
 let nonSettableSetValueErrorMessage = "Cannot set a value for an element that is not settable"
@@ -446,6 +512,24 @@ func shouldScanDescendantsOfHitRecord(originalFrame: CGRect?, hitFrame: CGRect?)
     return true
 }
 
+/// A descendant found by scanning below a click target may be pressed only where the click was aimed:
+/// for a coordinate click its frame must contain the click point, for an element click it must overlap
+/// the element's click frame. Without this, a coordinate click on a blank spot, whose best record is
+/// the window, pressed the window's smallest button wherever it was, such as its close button.
+func isDescendantClickCandidateAtTarget(candidateFrame: CGRect?, clickPoint: CGPoint?, targetFrame: CGRect?) -> Bool {
+    guard let candidateFrame, !candidateFrame.isEmpty, !candidateFrame.isInfinite,
+          candidateFrame.minX.isFinite, candidateFrame.minY.isFinite,
+          candidateFrame.width.isFinite, candidateFrame.height.isFinite else {
+        return false
+    }
+
+    if let clickPoint {
+        return candidateFrame.contains(clickPoint)
+    }
+
+    return targetFrame.map(candidateFrame.intersects) ?? false
+}
+
 func isLikelyContainingRowActionFrame(
     targetFrame: CGRect,
     candidateFrame: CGRect?,
@@ -466,12 +550,84 @@ func isLikelyContainingRowActionFrame(
     return true
 }
 
+/// Whether a click-chain AX action ran: true when it did, false when the answer proves the app ran nothing, so the
+/// chain may try its next way. Any other answer can come after the app acted: an app busy past the AX timeout answers
+/// cannotComplete while the action runs, and AppKit answers AXConfirm on a table cell with attributeUnsupported after
+/// it started editing. Those throw, so one click never lands a second time through another way.
+func clickActionRan(_ result: AXError, action: String) throws -> Bool {
+    switch result {
+    case .success:
+        return true
+    case .attributeUnsupported where action.caseInsensitiveCompare("AXOpen") == .orderedSame:
+        return true
+    case .actionUnsupported, .illegalArgument, .notImplemented, .invalidUIElement:
+        return false
+    case .failure, .cannotComplete, .attributeUnsupported, .noValue:
+        throw ComputerUseError.message(clickMayHaveActedMessage(what: action, result: result))
+    default:
+        throw ComputerUseError.message("AXUIElementPerformAction(\(action)) failed with \(result.rawValue)")
+    }
+}
+
+/// The same for an attribute the click chain writes: a write the attribute refused never applied.
+func clickAttributeWasSet(_ result: AXError, attribute: String) throws -> Bool {
+    switch result {
+    case .success:
+        return true
+    case .attributeUnsupported, .actionUnsupported, .illegalArgument, .noValue, .notImplemented, .invalidUIElement:
+        return false
+    case .failure, .cannotComplete:
+        throw ComputerUseError.message(clickMayHaveActedMessage(what: "setting \(attribute)", result: result))
+    default:
+        throw ComputerUseError.message("AXUIElementSetAttributeValue(\(attribute)) failed with \(result.rawValue)")
+    }
+}
+
+func clickMayHaveActedMessage(what: String, result: AXError) -> String {
+    let answer = result == .cannotComplete ? "the app did not answer in time" : "the app answered AXError \(result.rawValue)"
+    return "click: \(what) went out and \(answer); it may have acted, so no other click method was tried. Read the app state before retrying; a repeat could act twice."
+}
+
+// Shared by production dispatch and sequence tests: a partially delivered multi-click
+// must never return "unhandled" and restart through another delivery method.
+func performClickActionSequence(action: String, repeatCount: Int,
+                                send: () throws -> AXError,
+                                pause: () -> Void = { Thread.sleep(forTimeInterval: 0.05) }) throws -> Bool {
+    let attempts = max(repeatCount, 1)
+    for index in 0..<attempts {
+        let result = try send()
+        guard try clickActionRan(result, action: action) else {
+            guard index == 0 else {
+                throw ComputerUseError.message("click: \(action) \(index + 1) of \(attempts) was refused after \(index) went out; no other click method was tried. Read the app state before retrying.")
+            }
+            return false
+        }
+        // AXOpen answered attributeUnsupported and opened: never open it again.
+        if result != .success { return true }
+        if index < attempts - 1 {
+            pause()
+        }
+    }
+
+    return true
+}
+
+/// The refusal for an element-index press on a control that says it is disabled, or nil to go ahead. AppKit answers
+/// AXPress on a disabled NSButton with success and runs nothing, so without this the click reads as delivered. A
+/// menu item is let through: a closed menu reports its items as they were when it last opened, and the app decides.
+func disabledControlRefusal(enabled: Bool?, role: String?, elementIndex: String) -> String? {
+    guard enabled == false, role != kAXMenuItemRole as String, role != kAXMenuBarItemRole as String else {
+        return nil
+    }
+    return "element \(elementIndex) is disabled, so nothing was sent. Wait for it to be enabled, or act on another element."
+}
+
 func canUseActivationOnlyClickFallback(role: String?) -> Bool {
     guard let role else {
         return false
     }
 
-    return role == kAXWindowRole as String
+    return isSnapshotRootRole(role)
 }
 
 func canUseKeyboardTextFallback(role: String?, roleDescription: String?, isValueSettable: Bool) -> Bool {
@@ -541,6 +697,8 @@ func shouldPreferContainingWebRowAXClickCandidate(
 
 public final class ComputerUseService {
     private var snapshotsByApp: [String: AppSnapshot] = [:]
+    /// 本次 click 里有写入已发出但没核实到效果时的说明；click 返回前取走附到结果上。
+    private var pendingClickDeliveryNote: String?
     private var invalidatedSnapshotAliases: Set<String> = []
     // Read per call: the app agent applies the caller's OPEN_COMPUTER_USE_* variables
     // for the duration of each request.
@@ -597,6 +755,7 @@ public final class ComputerUseService {
         windowPlacement: WindowPlacement = .keep,
         observation: SnapshotObservationOptions = .defaults
     ) throws -> ToolCallResult {
+        if windowPlacement == .agentDisplay { try VirtualDisplayConfig.current.requireEnabled() }
         try observation.validate()
         guard windowPlacement != .keep else {
             return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation), style: .fullState)
@@ -609,8 +768,19 @@ public final class ComputerUseService {
         }
         switch windowPlacement {
         case .agentDisplay:
-            guard let windowID = snapshot.targetWindowID, let windowElement = snapshot.windowElement else {
+            guard var windowID = snapshot.targetWindowID, var windowElement = snapshot.windowElement else {
                 throw ComputerUseError.stateUnavailable("window_placement 'agent_display' requires a current target window. Run get_app_state again.")
+            }
+            // A sheet cannot move on its own; park its window and the sheet goes along.
+            if stringValue(of: windowElement, attribute: kAXRoleAttribute) == kAXSheetRole as String {
+                guard let parent = copyParent(of: windowElement),
+                      stringValue(of: parent, attribute: kAXRoleAttribute) == kAXWindowRole as String,
+                      let parentID = SkyLightSPI.shared.windowID(for: parent), parentID != windowID
+                else {
+                    throw ComputerUseError.stateUnavailable("window_placement 'agent_display' requires the sheet's parent window. Run get_app_state again.")
+                }
+                windowElement = parent
+                windowID = parentID
             }
             try AgentDisplay.shared.park(windowID: windowID, pid: snapshot.app.pid, window: windowElement)
         case .restore:
@@ -644,6 +814,8 @@ public final class ComputerUseService {
 
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
         let button = MouseButtonKind(rawValue: mouseButton.lowercased()) ?? .left
+        // 上一次 click 若在附说明前抛错，说明不能带到这一次。
+        pendingClickDeliveryNote = nil
         if elementIndex == nil, !snapshot.observation.includeScreenshot {
             throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
         }
@@ -679,6 +851,7 @@ public final class ComputerUseService {
 
         if let elementIndex {
             let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+            try refuseDisabledControl(record, elementIndex: elementIndex)
             guard let windowPoint = clickPoint(for: record, snapshot: snapshot) else {
                 throw ComputerUseError.stateUnavailable("element \(elementIndex) has no clickable frame")
             }
@@ -766,7 +939,8 @@ public final class ComputerUseService {
                             button: button,
                             clickCount: clickCount,
                             includeNearbyHitTesting: false,
-                            allowActivationFallback: false
+                            allowActivationFallback: false,
+                            clickPoint: point
                         ) {
                             handled = true
                             break
@@ -805,7 +979,10 @@ public final class ComputerUseService {
             throw ComputerUseError.invalidArguments("click requires either element_index or x/y")
         }
 
-        return try actionResult(for: query, recoveryPolicy: clickActionSnapshotRecoveryPolicy(for: clickMethod))
+        let result = try actionResult(for: query, recoveryPolicy: clickActionSnapshotRecoveryPolicy(for: clickMethod))
+        guard let note = pendingClickDeliveryNote else { return result }
+        pendingClickDeliveryNote = nil
+        return appendingResultNote(note, to: result)
     }
 
     public func performSecondaryAction(app query: String, elementIndex: String, action: String) throws -> ToolCallResult {
@@ -827,6 +1004,7 @@ public final class ComputerUseService {
         guard let element = record.element else {
             throw ComputerUseError.stateUnavailable("element \(elementIndex) has no backing accessibility object")
         }
+        try refuseDisabledControl(record, elementIndex: elementIndex)
 
         try requireUsableComputerUseSession()
         let result = AXUIElementPerformAction(element, rawAction as CFString)
@@ -916,6 +1094,8 @@ public final class ComputerUseService {
             return try actionResult(for: query)
         }
 
+        if text.isEmpty { return try actionResult(for: query) }
+
         if keyMethod == .skyKey {
             let target = try skyKeyTarget(for: snapshot)
             try InputSimulation.typeTextWithSkyLight(text, windowID: target.windowID, pid: target.pid)
@@ -925,17 +1105,32 @@ public final class ComputerUseService {
             )
         }
 
-        if try typeTextBySettingFocusedValueIfAvailable(text, in: snapshot) {
+        // The focus now, not at the snapshot's read: a key since then (⌘S opening a save sheet,
+        // ⌘L) moves it, and text meant for the sheet went into the document under it.
+        guard let focused = Self.focusedElement(pid: snapshot.app.pid) else {
+            throw ComputerUseError.stateUnavailable("type_text could not read the app's current focused element. Focus a text entry area and try again.")
+        }
+        if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.app.pid) {
             pauseBeforeReadBack(0.1)
             return try actionResult(for: query)
         }
 
-        guard try canTypeTextUsingKeyboardFallback(in: snapshot) else {
+        guard canTypeTextUsingKeyboardFallback(on: focused) else {
             throw ComputerUseError.stateUnavailable("type_text requires a focused editable text element. Click a text entry area first, or use set_value on a settable text element.")
         }
 
+        try requireCurrentTextFocus(focused, pid: snapshot.app.pid)
         try InputSimulation.typeText(text, pid: snapshot.app.pid)
         return try actionResult(for: query)
+    }
+
+    private static func focusedElement(pid: pid_t) -> AXUIElement? {
+        var focused: CFTypeRef?
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.2)
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        return (focused as! AXUIElement)
     }
 
     public func pressKey(app query: String, key: String, keyMethod: KeyMethod = .auto) throws -> ToolCallResult {
@@ -1013,7 +1208,16 @@ public final class ComputerUseService {
                 throw ComputerUseError.message("AXUIElementSetAttributeValue failed with \(result.rawValue)")
             }
 
-            pauseBeforeReadBack(0.1)
+            try requireUsableComputerUseSession()
+            // A password field's value is never read back: AppKit answers "" whatever it holds, so the check failed a
+            // write that had worked and invited sending it again.
+            if !isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
+                try verifySetValueReadBack(requested: value, elementIndex: elementIndex, read: {
+                    // Direct AX reads: never verify against a cached snapshot value.
+                    var actual: CFTypeRef?
+                    return AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &actual) == .success ? actual : nil
+                }, validate: { try requireUsableComputerUseSession() })
+            }
         } catch {
             settleVisualCursor(at: cursorTarget)
             throw error
@@ -1048,7 +1252,7 @@ public final class ComputerUseService {
             try FixtureBridge.post(FixtureCommand(kind: "select_text", identifier: identifier, value: text,
                                                  selection: selection.rawValue, prefix: prefix, suffix: suffix))
             let deadline = Date().addingTimeInterval(1)
-            while Date() < deadline {
+            while Date().isBefore(deadline) {
                 if let applied = try FixtureBridge.readState(), applied.focusedIdentifier == identifier,
                    applied.selectedRangeLocation == target.location, applied.selectedRangeLength == target.length,
                    let current = applied.elements.first(where: { $0.identifier == identifier })?.value,
@@ -1270,7 +1474,24 @@ public final class ComputerUseService {
             throw ComputerUseError.invalidArguments("unknown element_index '\(index)'")
         }
 
+        return try keptRecord(record, index: index, snapshot: snapshot)
+    }
+
+    private func keptRecord(_ record: ElementRecord, index: String, snapshot: AppSnapshot) throws -> ElementRecord {
+        guard let recorded = record.identity, let element = record.element else { return record }
+        let now = try ElementIdentity.read(element)
+        try ElementIdentity.validate(index: index, recorded: recorded, now: now)
         return record
+    }
+
+    /// Reads AXEnabled now, not from the snapshot: the control may have changed since the read.
+    private func refuseDisabledControl(_ record: ElementRecord, elementIndex: String) throws {
+        guard let element = record.element else { return }
+        var enabled: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabled)
+        if let refusal = disabledControlRefusal(enabled: enabled as? Bool, role: record.role, elementIndex: elementIndex) {
+            throw ComputerUseError.message(refusal)
+        }
     }
 
     func matchingAction(requested: String, record: ElementRecord) -> String? {
@@ -1300,6 +1521,33 @@ public final class ComputerUseService {
                try selectContainingListItem(for: element)
             {
                 return true
+            }
+
+            if clickCount <= 1, Self.isTextEntryRole(record.role) {
+                switch try focusTextEntry(element) {
+                case .verified:
+                    return true
+                case .delivered:
+                    // 写入已经发出去（AppKit 对已执行的写入也会回 -25205），再按 AXConfirm 会把搜索提交掉；
+                    // 停在这里，把"已投递未核实"告诉调用方。
+                    pendingClickDeliveryNote = clickFocusDeliveredUnverifiedNote
+                    return true
+                case .notApplied:
+                    break
+                }
+            }
+
+            let rowTarget = clickShouldSelectContainingRow(role: record.role, actions: record.rawActions)
+            if clickCount <= 1, rowTarget, !hasAncestorRole("AXWebArea", of: element) {
+                switch try selectContainingRow(for: element) {
+                case .verified:
+                    return true
+                case .delivered:
+                    pendingClickDeliveryNote = clickRowSelectionDeliveredUnverifiedNote
+                    return true
+                case .notApplied:
+                    break
+                }
             }
 
             if try performAction(named: kAXPressAction as String, on: element, availableActions: record.rawActions, repeatCount: clickCount) {
@@ -1362,14 +1610,90 @@ public final class ComputerUseService {
             [target.item] as CFArray
         )
 
-        switch result {
-        case .success:
-            pauseBeforeReadBack(0.15)
-            return true
-        case .failure, .attributeUnsupported, .actionUnsupported, .cannotComplete, .noValue, .invalidUIElement, .illegalArgument:
+        guard try clickAttributeWasSet(result, attribute: kAXSelectedChildrenAttribute) else {
             return false
-        default:
-            throw ComputerUseError.message("AXUIElementSetAttributeValue(\(kAXSelectedChildrenAttribute)) failed with \(result.rawValue)")
+        }
+        pauseBeforeReadBack(0.15)
+        return true
+    }
+
+    /// outline / table 的行（Contacts 侧栏实测）没有 AXPress，父级也不是 AXList；点击一行的语义就是选中它。
+    /// 先对最近的 AXRow 设 AXSelected=true；行本身不可设时，把 `[row]` 写进 outline / table 的
+    /// AXSelectedRows 或 AXSelectedChildren（哪个可设用哪个）。两条路都读回核实，读回是轮询到变化为止。
+    /// 写入发出后不再交给后面的动作链：落进去的 AXPress / AXConfirm 会进到单元格的文本框开始编辑。
+    private func selectContainingRow(for element: AXUIElement) throws -> AccessibilityWriteOutcome {
+        var current = element
+        for _ in 0..<8 {
+            if stringValue(of: current, attribute: kAXRoleAttribute) == kAXRowRole as String {
+                return try selectRow(current)
+            }
+            guard let parent = copyParent(of: current) else { return .notApplied }
+            current = parent
+        }
+        return .notApplied
+    }
+
+    private func selectRow(_ row: AXUIElement) throws -> AccessibilityWriteOutcome {
+        if isSettable(element: row, attribute: kAXSelectedAttribute) {
+            let delivery = try writeAttribute(named: kAXSelectedAttribute, value: kCFBooleanTrue, on: row)
+            guard delivery == .delivered else { return .notApplied }
+            let verified = pollUntil(timeout: 0.4) {
+                var value: CFTypeRef?
+                return AXUIElementCopyAttributeValue(row, kAXSelectedAttribute as CFString, &value) == .success
+                    && (value as? Bool) == true
+            }
+            return verified ? .verified : .delivered
+        }
+
+        guard let container = rowSelectionContainer(of: row) else { return .notApplied }
+        let settableAttributes = [kAXSelectedRowsAttribute, kAXSelectedChildrenAttribute]
+            .filter { isSettable(element: container, attribute: $0) }
+        for attribute in settableAttributes {
+            let delivery = try writeAttribute(named: attribute, value: [row] as CFArray, on: container)
+            guard delivery == .delivered else { continue }
+            let verified = pollUntil(timeout: 0.4) {
+                var value: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(container, attribute as CFString, &value) == .success,
+                      let members = value as? [AXUIElement] else { return false }
+                return members.contains { CFEqual($0, row) }
+            }
+            return verified ? .verified : .delivered
+        }
+        return .notApplied
+    }
+
+    /// 行所属的 outline / table：AXRow 可能隔着 AXGroup 之类的中间层。
+    private func rowSelectionContainer(of row: AXUIElement) -> AXUIElement? {
+        var current = row
+        for _ in 0..<4 {
+            guard let parent = copyParent(of: current) else { return nil }
+            let role = stringValue(of: parent, attribute: kAXRoleAttribute)
+            if role == kAXOutlineRole as String || role == kAXTableRole as String {
+                return parent
+            }
+            current = parent
+        }
+        return nil
+    }
+
+    /// 写属性并只回答"写入有没有发出去"：只有 attributeUnsupported 这类错误能证明没生效，
+    /// `.failure` / `.cannotComplete` 可能是应用已经执行却答错了码，按已投递处理，由调用方读回核实。
+    private func writeAttribute(
+        named attribute: String, value: CFTypeRef, on element: AXUIElement
+    ) throws -> AccessibilityWriteDelivery {
+        try requireUsableComputerUseSession()
+        let result = AXUIElementSetAttributeValue(element, attribute as CFString, value)
+        return accessibilityWriteProvesNothingApplied(result) ? .notApplied : .delivered
+    }
+
+    /// 每 5 ms 检查一次，直到条件成立或超时。不受 OPEN_COMPUTER_USE_ACTION_READ_BACK 影响：
+    /// 读回是动作本身的核实，不是给模型看的快照。
+    private func pollUntil(timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while true {
+            if condition() { return true }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+            Thread.sleep(forTimeInterval: 0.005)
         }
     }
 
@@ -1401,8 +1725,13 @@ public final class ComputerUseService {
         button: MouseButtonKind,
         clickCount: Int,
         includeNearbyHitTesting: Bool,
-        allowActivationFallback: Bool
+        allowActivationFallback: Bool,
+        clickPoint: CGPoint? = nil
     ) throws -> Bool {
+        let targetFrame = clickFrame(for: record, snapshot: snapshot)
+        let isAtTarget = { (candidate: ElementRecord) in
+            isDescendantClickCandidateAtTarget(candidateFrame: candidate.localFrame, clickPoint: clickPoint, targetFrame: targetFrame)
+        }
         let preferContainingWebRowAXClick = shouldPreferContainingWebRowAXClick(record, in: snapshot)
         debugClickDecision("record=\(clickDebugDescription(record)) preferContainingWebRowAXClick=\(preferContainingWebRowAXClick)")
 
@@ -1413,14 +1742,19 @@ public final class ComputerUseService {
             return true
         }
 
-        if !preferContainingWebRowAXClick {
+        // Selecting a window or sheet index means the root itself, not a button inside it.
+        // Skip both descendant and nearby-point searches and use the existing raise path.
+        let windowIndexClick = clickPoint == nil && record.element.map {
+            canUseActivationOnlyClickFallback(role: stringValue(of: $0, attribute: kAXRoleAttribute))
+        } == true
+        if !preferContainingWebRowAXClick && !windowIndexClick {
             if try performPreferredClick(on: record, button: button, clickCount: clickCount) {
                 debugClickDecision("handled by preferred target \(clickDebugDescription(record))")
                 pauseBeforeReadBack(0.15)
                 return true
             }
 
-            for candidate in descendantClickCandidates(for: record, snapshot: snapshot) {
+            for candidate in descendantClickCandidates(for: record, snapshot: snapshot) where isAtTarget(candidate) {
                 if try performPreferredClick(on: candidate, button: button, clickCount: clickCount) {
                     debugClickDecision("handled by descendant \(clickDebugDescription(candidate))")
                     pauseBeforeReadBack(0.15)
@@ -1443,14 +1777,14 @@ public final class ComputerUseService {
                     }
 
                     if shouldScanDescendantsOfHitRecord(
-                        originalFrame: clickFrame(for: record, snapshot: snapshot),
+                        originalFrame: targetFrame,
                         hitFrame: hitRecord.localFrame
                     ) {
                         for candidate in descendantClickCandidates(
                             for: hitRecord,
                             snapshot: snapshot,
                             sideActionScope: record
-                        ) {
+                        ) where isAtTarget(candidate) {
                             if try performPreferredClick(on: candidate, button: button, clickCount: clickCount) {
                                 debugClickDecision("handled by hit descendant \(clickDebugDescription(candidate))")
                                 pauseBeforeReadBack(0.15)
@@ -1486,25 +1820,43 @@ public final class ComputerUseService {
             return false
         }
 
-        let attempts = max(repeatCount, 1)
-        for index in 0..<attempts {
+        return try performClickActionSequence(action: action, repeatCount: repeatCount, send: {
             try requireUsableComputerUseSession()
-            let result = AXUIElementPerformAction(element, action as CFString)
-            switch result {
-            case .success:
-                if index < attempts - 1 {
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            case .attributeUnsupported where action.caseInsensitiveCompare("AXOpen") == .orderedSame:
-                return true
-            case .failure, .actionUnsupported, .attributeUnsupported, .cannotComplete, .noValue, .invalidUIElement, .illegalArgument:
-                return false
-            default:
-                throw ComputerUseError.message("AXUIElementPerformAction(\(action)) failed with \(result.rawValue)")
-            }
-        }
+            return AXUIElementPerformAction(element, action as CFString)
+        })
+    }
 
-        return true
+    /// 点击文本输入框的语义是把键盘焦点放进去。SwiftUI 的搜索框（Contacts 实测）没有 AXPress，
+    /// 只有 AXConfirm / AXShowMenu：按 AXConfirm 等于提交搜索，焦点仍留在列表上，随后 type_text 必然失败。
+    /// 所以先设 AXFocused，并核实应用的焦点元素确实换成了它；失败再走原来的动作链。
+    private func focusTextEntry(_ element: AXUIElement) throws -> AccessibilityWriteOutcome {
+        guard isSettable(element: element, attribute: kAXFocusedAttribute) else { return .notApplied }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success else { return .notApplied }
+        guard try writeAttribute(named: kAXFocusedAttribute, value: kCFBooleanTrue, on: element) == .delivered else {
+            return .notApplied
+        }
+        // 焦点可能落在字段自己的编辑器上（Preview 的 PDF 表单字段聚焦的是里面的文本区），往上数几层也算。
+        let verified = pollUntil(timeout: 0.3) {
+            guard let focused = Self.focusedElement(pid: pid) else { return false }
+            return self.isElement(element, ancestorOrSelfOf: focused, maximumDepth: 4)
+        }
+        return verified ? .verified : .delivered
+    }
+
+    private func isElement(_ element: AXUIElement, ancestorOrSelfOf candidate: AXUIElement, maximumDepth: Int) -> Bool {
+        var current = candidate
+        for _ in 0...maximumDepth {
+            if CFEqual(current, element) { return true }
+            guard let parent = copyParent(of: current) else { return false }
+            current = parent
+        }
+        return false
+    }
+
+    static func isTextEntryRole(_ role: String?) -> Bool {
+        guard let role else { return false }
+        return role == kAXTextFieldRole as String || role == kAXTextAreaRole as String
     }
 
     private func activateClickTarget(element: AXUIElement, availableActions: [String]) throws -> Bool {
@@ -1527,15 +1879,7 @@ public final class ComputerUseService {
 
     private func setBoolAttribute(named attribute: String, on element: AXUIElement) throws -> Bool {
         try requireUsableComputerUseSession()
-        let result = AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue)
-        switch result {
-        case .success:
-            return true
-        case .failure, .attributeUnsupported, .actionUnsupported, .cannotComplete, .noValue, .invalidUIElement, .illegalArgument:
-            return false
-        default:
-            throw ComputerUseError.message("AXUIElementSetAttributeValue(\(attribute)) failed with \(result.rawValue)")
-        }
+        return try clickAttributeWasSet(AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue), attribute: attribute)
     }
 
     private func isSettable(element: AXUIElement, attribute: String) -> Bool {
@@ -1569,11 +1913,13 @@ public final class ComputerUseService {
             .first
     }
 
+    /// `point` is a window point (the space of `ElementRecord.localFrame`), not a screenshot pixel.
     private func hitTestElement(at point: CGPoint, in snapshot: AppSnapshot) throws -> ElementRecord? {
         let appElement = AXUIElementCreateApplication(snapshot.app.pid)
-        let globalPoint = try screenshotToGlobalPoint(snapshot: snapshot, x: Double(point.x), y: Double(point.y))
+        let globalPoint = try windowPointToGlobalPoint(snapshot: snapshot, point: point)
         var hitElement: AXUIElement?
         let result = AXUIElementCopyElementAtPosition(appElement, Float(globalPoint.x), Float(globalPoint.y), &hitElement)
+        debugClickDecision("hit test window=\(point) screen=\(globalPoint) result=\(result.rawValue)")
         guard result == .success, let hitElement else {
             return nil
         }
@@ -1806,33 +2152,77 @@ public final class ComputerUseService {
         }
     }
 
-    private func typeTextBySettingFocusedValueIfAvailable(_ text: String, in snapshot: AppSnapshot) throws -> Bool {
-        guard let element = snapshot.focusedElement else {
-            return false
-        }
-
-        guard try isSettableForSetValue(element: element, attribute: kAXValueAttribute) else {
-            return false
-        }
-
-        let baseValue = editableBaseValue(for: element)
+    private func requireCurrentTextFocus(_ element: AXUIElement, pid: pid_t) throws {
         try requireUsableComputerUseSession()
-        let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, (baseValue + text) as CFString)
-        switch result {
-        case .success:
-            return true
-        case .failure, .attributeUnsupported, .actionUnsupported, .cannotComplete, .noValue, .invalidUIElement, .illegalArgument:
-            return false
-        default:
-            throw ComputerUseError.message("AXUIElementSetAttributeValue failed with \(result.rawValue)")
+        guard let current = Self.focusedElement(pid: pid), CFEqual(element, current) else {
+            throw ComputerUseError.stateUnavailable("type_text focus changed before input. Read the app state and try again.")
         }
     }
 
-    private func canTypeTextUsingKeyboardFallback(in snapshot: AppSnapshot) throws -> Bool {
-        guard let element = snapshot.focusedElement else {
-            return false
+    private func selectedRange(of element: AXUIElement) -> CFRange? {
+        var raw: CFTypeRef?
+        var range = CFRange()
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID(),
+              AXValueGetType(raw as! AXValue) == .cfRange,
+              AXValueGetValue(raw as! AXValue, .cfRange, &range) else { return nil }
+        return range
+    }
+
+    private func typeTextUsingAccessibility(_ text: String, on element: AXUIElement, pid: pid_t) throws -> Bool {
+        if isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) { return false }
+        let attribute: String
+        let value: String
+        var caret: Int?
+        // SelectedText preserves the selection/caret and rich text. It can be
+        // writable even when replacing the entire AXValue is not supported.
+        if isSettable(element: element, attribute: kAXSelectedTextAttribute) {
+            attribute = kAXSelectedTextAttribute
+            value = text
+        } else {
+            let valueWritable = isSettable(element: element, attribute: kAXValueAttribute)
+            let rangeWritable = isSettable(element: element, attribute: kAXSelectedTextRangeAttribute)
+            let originalValue = stringValue(of: element, attribute: kAXValueAttribute)
+            let currentSelection = selectedRange(of: element)
+            if inputFallbackDebugEnabled(environment: ProcessInfo.processInfo.environment) {
+                fputs("[open-computer-use] type_text value_writable=\(valueWritable) range_writable=\(rangeWritable) value_readable=\(originalValue != nil) selection_readable=\(currentSelection != nil)\n", stderr)
+            }
+            guard valueWritable, rangeWritable, let original = originalValue, let selection = currentSelection else { return false }
+            // Retain placeholder handling, but never splice a range into a
+            // synthesized descendant string that differs from the reported value.
+            let editable = editableBaseValue(for: element)
+            let base = editable.isEmpty && !normalizeEditablePlaceholderText(original).isEmpty ? editable : original
+            guard let replacement = typedTextReplacement(value: base, selection: selection, text: text) else { return false }
+            guard stringValue(of: element, attribute: kAXValueAttribute) == original,
+                  let current = selectedRange(of: element), current.location == selection.location, current.length == selection.length
+            else { throw ComputerUseError.stateUnavailable("type_text text or selection changed before input. Read the app state and try again.") }
+            attribute = kAXValueAttribute
+            value = replacement.value
+            caret = replacement.caret
         }
 
+        try requireCurrentTextFocus(element, pid: pid)
+        let result = AXUIElementSetAttributeValue(element, attribute as CFString, value as CFString)
+        guard result == .success else {
+            // A failed/timed-out write may already have changed the control.
+            // Never append or resend the same input through another path.
+            throw ComputerUseError.message("type_text AXUIElementSetAttributeValue(\(attribute)) failed with \(result.rawValue). Read the current text before retrying.")
+        }
+        if let caret {
+            try requireCurrentTextFocus(element, pid: pid)
+            guard stringValue(of: element, attribute: kAXValueAttribute) == value else {
+                throw ComputerUseError.stateUnavailable("type_text value changed after writing; caret was not moved. Read the current text before retrying.")
+            }
+            var range = CFRange(location: caret, length: 0)
+            guard let axRange = AXValueCreate(.cfRange, &range),
+                  AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRange) == .success,
+                  let applied = selectedRange(of: element), applied.location == caret, applied.length == 0
+            else { throw ComputerUseError.stateUnavailable("type_text wrote the text but could not restore the caret. Read the current text before retrying.") }
+        }
+        return true
+    }
+
+    private func canTypeTextUsingKeyboardFallback(on element: AXUIElement) -> Bool {
         let role = stringValue(of: element, attribute: kAXRoleAttribute)
         let roleDescription = role.flatMap {
             stringValue(of: element, attribute: kAXRoleDescriptionAttribute) ?? humanizedRoleDescription(for: $0)
@@ -1840,7 +2230,7 @@ public final class ComputerUseService {
         return canUseKeyboardTextFallback(
             role: role,
             roleDescription: roleDescription,
-            isValueSettable: try isSettableForSetValue(element: element, attribute: kAXValueAttribute)
+            isValueSettable: isSettable(element: element, attribute: kAXValueAttribute)
         )
     }
 
@@ -1992,6 +2382,10 @@ public final class ComputerUseService {
     }
 
     private func stringValue(of element: AXUIElement, attribute: String) -> String? {
+        if (attribute == kAXValueAttribute as String || attribute == kAXSelectedTextAttribute as String),
+           isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
+            return nil
+        }
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         guard result == .success, let value else {
@@ -2011,7 +2405,9 @@ public final class ComputerUseService {
             positionResult == .success,
             sizeResult == .success,
             let positionValue,
-            let sizeValue
+            let sizeValue,
+            CFGetTypeID(positionValue) == AXValueGetTypeID(),
+            CFGetTypeID(sizeValue) == AXValueGetTypeID()
         else {
             return nil
         }
@@ -2024,12 +2420,7 @@ public final class ComputerUseService {
             return nil
         }
 
-        let frame = CGRect(origin: position, size: size)
-        guard let windowBounds else {
-            return frame
-        }
-
-        return windowRelativeFrame(elementFrame: frame, windowBounds: windowBounds)
+        return validatedAXFrame(position: position, size: size, windowBounds: windowBounds)
     }
 
     private func globalPoint(for record: ElementRecord, snapshot: AppSnapshot) throws -> CGPoint? {
@@ -2112,11 +2503,13 @@ public final class ComputerUseService {
     private func visualCursorTarget(for record: ElementRecord, snapshot: AppSnapshot) -> VisualCursorTarget? {
         // The accessibility element is the overlay's only immediate source of
         // truth for the window frame: the window list can keep reporting the
-        // pre-move origin for about a second.
-        CursorWindowFrameTracker.register(
-            windowID: snapshot.targetWindowID,
-            element: snapshot.windowElement
-        )
+        // pre-move origin for about a second. Queued like the cursor actions, see
+        // `makeCursorWindowAnchor`.
+        let windowID = snapshot.targetWindowID
+        nonisolated(unsafe) let element = snapshot.windowElement
+        VisualCursorSupport.performOnMain {
+            CursorWindowFrameTracker.register(windowID: windowID, element: element)
+        }
 
         return makeVisualCursorTarget(
             localFrame: record.localFrame,
