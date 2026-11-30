@@ -4,6 +4,7 @@
 
 | 日期 | 功能域 | 用户价值 | 变更摘要 |
 | --- | --- | --- | --- |
+| 2026-11-30 | Windows 调用提速 | 工具调用不再每次等 PowerShell 启动：`list_apps` 约 500 → 190 ms，`get_app_state` 约 900 → 500 ms（调用间隔 1.5 s）。 | runtime 新增 `-Serve` 模式，复用同一段 dispatch；MCP 服务预先启动下一个 runtime 进程，每个进程只处理一次操作，保持 UI Automation 状态新鲜。启动失败或空闲进程退出时回退到一次性进程；`OPEN_COMPUTER_USE_WINDOWS_ONESHOT_RUNTIME=1` 恢复旧行为。 |
 | 2026-11-30 | Windows 任务栏 | 任务栏可以像普通 app 一样观察、截图和操作；`explorer` 不再落到 1×1 的辅助窗口。 | 名称或标题匹配优先选可截图的普通窗口，再选主任务栏；任务栏命名为 `Taskbar`、`Taskbar 2`…（副任务栏从左到右），`list_apps` 带位置列出；截图最小边长 64 → 24 px，面积下限不变。补 `windows-app-resolution.test.ps1`。 |
 | 2026-11-29 | Windows 后台拖拽 | posted drag 能送到子窗口（如 WinForms 面板），投递失败会报错而不是假装成功。 | drag 与 click 共用 `ClickTarget`，整段消息发给起点下的子窗口并换算为其客户区坐标；检查每次 `PostMessage`，按下后总会发送抬起。附真实 WinForms 夹具与 v1.1.4 基线对照。 |
 | 2026-11-23 | v1.1.6 补丁发布 | 修复无授权的 Locked Use 旧任务终止后卡在重锁的问题，改善 macOS 文本框和列表点击。 | 包含 #199、#153、#149 及 Homebrew 安装说明。 |

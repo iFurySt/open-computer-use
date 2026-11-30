@@ -261,7 +261,7 @@ type service struct {
 }
 
 func newService() *service {
-	return &service{snapshots: map[string]*appSnapshot{}, runBridge: runPowerShell}
+	return &service{snapshots: map[string]*appSnapshot{}, runBridge: runWindowsRuntime}
 }
 
 func (s *service) callTool(name string, args map[string]any) toolCallResult {

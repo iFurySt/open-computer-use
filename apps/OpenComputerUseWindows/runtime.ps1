@@ -1,7 +1,10 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$OperationPath
+    [string]$OperationPath,
+    # Keep running and answer one JSON operation per stdin line, so each call skips PowerShell startup and type
+    # compilation. Responses are single lines prefixed with the record separator character and "OCU ".
+    [switch]$Serve
 )
+if (-not $Serve -and [string]::IsNullOrWhiteSpace($OperationPath)) { throw "OperationPath is required unless -Serve is set" }
 
 $ErrorActionPreference = "Stop"
 $DefaultTextLimit = 500
@@ -1767,6 +1770,38 @@ function Invoke-TypeText($process, [string]$text) {
         }
     }
     return $false
+}
+
+if ($Serve) {
+    # Run the same dispatch block as a one-shot call, found in this script's own syntax tree, in script scope.
+    # The bridge sends one operation per process, so each call starts with fresh UI Automation state.
+    $selfTokens = $null; $selfErrors = $null
+    $selfAst = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$selfTokens, [ref]$selfErrors)
+    $dispatchAst = @($selfAst.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -match '\$operation\.tool'
+    })
+    if ($dispatchAst.Count -ne 1) { throw "Serve mode could not find the operation dispatch block" }
+    $dispatchBlock = [scriptblock]::Create($dispatchAst[0].Extent.Text)
+    $responsePrefix = [string][char]0x1E + "OCU "
+    $stdin = New-Object System.IO.StreamReader ([Console]::OpenStandardInput()), (New-Object System.Text.UTF8Encoding $false)
+    $stdout = [Console]::Out
+    $stdout.WriteLine($responsePrefix + '{"ok":true,"ready":true}')
+    $stdout.Flush()
+    while ($null -ne ($operationJson = $stdin.ReadLine())) {
+        if ([string]::IsNullOrWhiteSpace($operationJson)) { continue }
+        $response = $null
+        try {
+            $operation = $operationJson | ConvertFrom-Json
+            # Discard stray pipeline output so only the response line reaches the bridge.
+            . $dispatchBlock | Out-Null
+        } catch {
+            $response = [pscustomobject]@{ ok = $false; error = $_.Exception.Message }
+        }
+        if ($null -eq $response) { $response = [pscustomobject]@{ ok = $false; error = "The operation produced no response" } }
+        $stdout.WriteLine($responsePrefix + ($response | ConvertTo-Json -Depth 50 -Compress))
+        $stdout.Flush()
+    }
+    exit 0
 }
 
 # Read the operation file as UTF-8 explicitly. Windows PowerShell 5.1's
