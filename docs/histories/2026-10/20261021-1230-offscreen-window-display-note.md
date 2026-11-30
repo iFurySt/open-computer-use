@@ -46,4 +46,11 @@
 - `swift build` 成功。
 - `swift test`：389 个测试，7 个跳过，0 失败；`WindowDisplayNoteTests` 7 个用例覆盖窗口在屏内/跨屏/完全离屏/缺 bounds/空屏幕列表/渲染插入顺序/agent 虚拟屏停放。
 - `make check-docs` 通过。
-- 变更只在本地分支 `fix/offscreen-window-display-note`，未 push、未开 PR。
+- 初版验证时变更只在本地分支 `fix/offscreen-window-display-note`。
+
+### 2026-11-30 · PR #112 评审更新
+
+- 合入上游主线，复用 `WindowCaptureGeometry` 的活动显示器枚举与窗口几何校验。活动显示器列表也用于识别停放后的 agent display。
+- 将提示留在可渲染的快照中，移除定向查询动作的内部快照计算。仅在宿主启用虚拟显示器时建议 `window_placement=agent_display`。
+- `swift build --product OpenComputerUse`、`make check-docs` 及 `macos-snapshot-geometry-smoke.mjs --display-note-only` 通过。AppKit 实测覆盖完全离屏、部分离屏、虚拟显示器开关及停放后的提示行为。
+- 在未修改的 `a1eeda9` 上复现了本机 Swift 6.2 的光标测试并发编译错误，以及完整快照 smoke 的三个原尺寸截图色值断言失败。

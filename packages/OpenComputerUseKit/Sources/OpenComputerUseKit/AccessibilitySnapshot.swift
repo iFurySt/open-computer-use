@@ -258,12 +258,10 @@ enum SnapshotBuilder {
             throw ComputerUseError.stateUnavailable(computerUseNoWindowFoundMessage)
         }
 
-        // A window that sits outside every active display often exposes only its
-        // window chrome through AX. Say so instead of letting the caller mistake
-        // the sparse tree for the app's real content.
         let displayNote = windowDisplayNote(
             windowBounds: windowCapture.bounds,
-            activeDisplayBounds: displayNoteAllowedDisplayBounds()
+            activeDisplayBounds: WindowCaptureGeometry.activeDisplayBounds(),
+            virtualDisplayEnabled: VirtualDisplayConfig.current.enabled
         )
 
         return buildAccessibilitySnapshot(

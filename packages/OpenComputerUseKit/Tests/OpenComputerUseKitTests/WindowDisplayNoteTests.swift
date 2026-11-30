@@ -68,6 +68,8 @@ final class WindowDisplayNoteTests: XCTestCase {
             activeDisplayBounds: []
         ))
         XCTAssertNil(windowDisplayNote(windowBounds: .zero, activeDisplayBounds: [mainDisplay]))
+        let invalid = CGRect(x: CGFloat.nan, y: 0, width: 900, height: 700)
+        XCTAssertNil(windowDisplayNote(windowBounds: invalid, activeDisplayBounds: [mainDisplay]))
     }
 
     func testRenderedTextPlacesNoteBetweenWindowAndTree() throws {
@@ -89,21 +91,15 @@ final class WindowDisplayNoteTests: XCTestCase {
         XCTAssertEqual(rendered.components(separatedBy: "\n").count, 3)
     }
 
-    /// The agent display is a virtual display the user cannot see; a parked
-    /// window is still on screen for WindowServer, so it must not be reported as
-    /// off-display once the allowed set includes the agent display bounds.
-    func testWindowParkedOnAgentDisplayHasNoNote() {
-        let agentDisplay = CGRect(x: -1920, y: -1080, width: 1920, height: 1080)
-        let parkedWindow = CGRect(x: -1880, y: -1040, width: 900, height: 700)
-
-        XCTAssertNotNil(windowDisplayNote(
-            windowBounds: parkedWindow,
-            activeDisplayBounds: [mainDisplay]
+    func testVirtualDisplayHintRequiresOptIn() throws {
+        let bounds = CGRect(x: 4000, y: 1200, width: 900, height: 700)
+        let disabled = try XCTUnwrap(windowDisplayNote(
+            windowBounds: bounds, activeDisplayBounds: [mainDisplay], virtualDisplayEnabled: false
         ))
-
-        XCTAssertNil(windowDisplayNote(
-            windowBounds: parkedWindow,
-            activeDisplayBounds: [mainDisplay, agentDisplay]
+        let enabled = try XCTUnwrap(windowDisplayNote(
+            windowBounds: bounds, activeDisplayBounds: [mainDisplay], virtualDisplayEnabled: true
         ))
+        XCTAssertFalse(disabled.contains("agent_display"))
+        XCTAssertTrue(enabled.contains("window_placement=agent_display"))
     }
 }
