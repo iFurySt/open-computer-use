@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,28 +33,37 @@ func TestActionReadBackEnabled(t *testing.T) {
 	}
 }
 
-// Exercise the Go/bridge JSON boundary without requiring a live AT-SPI desktop.
-func fakePythonResponse(t *testing.T, response string) string {
+// runtimeFake answers a service's runtime requests with response, parsed as JSON, and keeps the last request as JSON
+// at requestPath: the front end's behavior without a live AT-SPI desktop.
+type runtimeFake struct {
+	requestPath string
+	response    string
+}
+
+func fakeRuntime(t *testing.T, s *service, response string) *runtimeFake {
 	t.Helper()
-	if runtime.GOOS != "linux" {
-		t.Skip("runPython only runs the runtime on Linux")
+	fake := &runtimeFake{requestPath: filepath.Join(t.TempDir(), "request.json"), response: response}
+	s.run = func(request linuxRequest) (*linuxResponse, error) {
+		data, err := json.Marshal(request)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(fake.requestPath, data, 0o600); err != nil {
+			return nil, err
+		}
+		var parsed linuxResponse
+		if err := json.Unmarshal([]byte(fake.response), &parsed); err != nil {
+			return nil, fmt.Errorf("Linux runtime returned invalid JSON: %w", err)
+		}
+		return &parsed, nil
 	}
-	dir := t.TempDir()
-	requestPath := filepath.Join(dir, "request.json")
-	script := "#!/bin/sh\ncat \"$2\" > \"$OCU_TEST_REQUEST\"\nprintf '%s\\n' \"$OCU_TEST_PYTHON_RESPONSE\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "python3"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("OCU_TEST_REQUEST", requestPath)
-	t.Setenv("OCU_TEST_PYTHON_RESPONSE", response)
-	return requestPath
+	return fake
 }
 
 func TestActionWithoutReadBackPreservesObservedSnapshot(t *testing.T) {
 	t.Setenv("OPEN_COMPUTER_USE_ACTION_READ_BACK", "0")
-	requestPath := fakePythonResponse(t, `{"ok":true}`)
 	s := newService()
+	requestPath := fakeRuntime(t, s, `{"ok":true}`).requestPath
 	observed := &appSnapshot{App: appDescriptor{Name: "Editor", PID: 42}, Elements: []elementRecord{{Index: 7}}}
 	s.rememberSnapshot("Editor", observed)
 	result := s.pressKey("Editor", "Return", "auto")
@@ -82,8 +90,8 @@ func TestActionWithoutReadBackPreservesObservedSnapshot(t *testing.T) {
 
 func TestActionReadBackStillRefreshesSnapshotByDefault(t *testing.T) {
 	t.Setenv("OPEN_COMPUTER_USE_ACTION_READ_BACK", "")
-	requestPath := fakePythonResponse(t, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":42},"treeLines":["updated"],"screenshotPngBase64":"aW1hZ2U="}}`)
 	s := newService()
+	requestPath := fakeRuntime(t, s, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":42},"treeLines":["updated"],"screenshotPngBase64":"aW1hZ2U="}}`).requestPath
 	s.rememberSnapshot("Editor", &appSnapshot{App: appDescriptor{Name: "Editor", PID: 42}})
 	result := s.pressKey("Editor", "Return", "auto")
 	if result.IsError || len(result.Content) != 2 || result.Content[1].Type != "image" {
@@ -103,8 +111,8 @@ func TestActionReadBackStillRefreshesSnapshotByDefault(t *testing.T) {
 
 func TestReadBackFlagDoesNotSuppressExplicitObservation(t *testing.T) {
 	t.Setenv("OPEN_COMPUTER_USE_ACTION_READ_BACK", "0")
-	fakePythonResponse(t, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":42}}}`)
 	s := newService()
+	fakeRuntime(t, s, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":42}}}`)
 	_, result := s.refreshSnapshot("Editor", linuxRequest{Tool: "get_app_state", App: "Editor"})
 	if result.IsError || s.currentSnapshot("Editor") == nil {
 		t.Fatalf("explicit observation failed: %#v", result)
@@ -115,8 +123,8 @@ func TestActionWithoutReadBackPropagatesBridgeErrors(t *testing.T) {
 	for _, response := range []string{`{"ok":false,"error":"input failed"}`, `not json`} {
 		t.Run(response, func(t *testing.T) {
 			t.Setenv("OPEN_COMPUTER_USE_ACTION_READ_BACK", "0")
-			fakePythonResponse(t, response)
 			s := newService()
+			fakeRuntime(t, s, response)
 			if result := s.actionResult("Editor", linuxRequest{Tool: "press_key"}); !result.IsError {
 				t.Fatalf("bridge failure reported as success: %#v", result)
 			}
@@ -124,32 +132,16 @@ func TestActionWithoutReadBackPropagatesBridgeErrors(t *testing.T) {
 	}
 }
 
-func observationPythonResponse(t *testing.T, response string) string {
-	t.Helper()
-	if runtime.GOOS != "linux" {
-		t.Skip("runPython only runs the runtime on Linux")
-	}
-	dir := t.TempDir()
-	requestPath := filepath.Join(dir, "request.json")
-	script := "#!/bin/sh\ncat \"$2\" > \"$OCU_TEST_OBSERVATION_REQUEST\"\nprintf '%s\\n' \"$OCU_TEST_OBSERVATION_RESPONSE\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "python3"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("OCU_TEST_OBSERVATION_REQUEST", requestPath)
-	t.Setenv("OCU_TEST_OBSERVATION_RESPONSE", response)
-	return requestPath
-}
-
 func TestSelectiveObservationRequestAndDefaultCompatibility(t *testing.T) {
 	for _, flags := range []map[string]any{{}, {"include_ax": false}, {"include_screenshot": false}, {"include_ax": true, "include_screenshot": true}} {
 		t.Run(fmt.Sprint(flags), func(t *testing.T) {
-			path := observationPythonResponse(t, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":42}}}`)
+			s := newService()
+			path := fakeRuntime(t, s, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":42}}}`).requestPath
 			args := map[string]any{"app": "Editor"}
 			for key, value := range flags {
 				args[key] = value
 			}
-			if result := newService().callTool("get_app_state", args); result.IsError {
+			if result := s.callTool("get_app_state", args); result.IsError {
 				t.Fatalf("observation failed: %#v", result)
 			}
 			data, err := os.ReadFile(path)
@@ -200,8 +192,9 @@ func TestSelectiveObservationSchemaKeepsFullDefaults(t *testing.T) {
 func TestScreenshotOnlyInvalidatesIndexesAcrossWindowAndProcessChanges(t *testing.T) {
 	for _, pid := range []int{42, 43} {
 		t.Run(strconv.Itoa(pid), func(t *testing.T) {
-			path := observationPythonResponse(t, fmt.Sprintf(`{"ok":true,"snapshot":{"app":{"name":"Editor","pid":%d},"windowTitle":"New Window","windowBounds":{"width":300,"height":200},"screenshotPngBase64":"cG5n"}}`, pid))
 			s := newService()
+			fake := fakeRuntime(t, s, fmt.Sprintf(`{"ok":true,"snapshot":{"app":{"name":"Editor","pid":%d},"windowTitle":"New Window","windowBounds":{"width":300,"height":200},"screenshotPngBase64":"cG5n"}}`, pid))
+			path := fake.requestPath
 			old := &appSnapshot{App: appDescriptor{Name: "Editor", PID: 42}, WindowTitle: "Old Window", Elements: []elementRecord{{Index: 7}}}
 			s.rememberSnapshot("old-window-query", old)
 			s.snapshots["editor"] = old
@@ -231,7 +224,7 @@ func TestScreenshotOnlyInvalidatesIndexesAcrossWindowAndProcessChanges(t *testin
 			if err != nil || !strings.Contains(string(data), `"tool":"click"`) {
 				t.Fatalf("coordinate click not sent: %s, %v", data, err)
 			}
-			t.Setenv("OCU_TEST_OBSERVATION_RESPONSE", fmt.Sprintf(`{"ok":true,"snapshot":{"app":{"name":"Editor","pid":%d},"elements":[{"index":8}]}}`, pid))
+			fake.response = fmt.Sprintf(`{"ok":true,"snapshot":{"app":{"name":"Editor","pid":%d},"elements":[{"index":8}]}}`, pid)
 			if result := s.callTool("get_app_state", map[string]any{"app": "Editor"}); result.IsError {
 				t.Fatalf("AX refresh failed: %#v", result)
 			}
@@ -243,8 +236,8 @@ func TestScreenshotOnlyInvalidatesIndexesAcrossWindowAndProcessChanges(t *testin
 }
 
 func TestScreenshotOnlyInvalidatesOlderAliasesWhenProcessChanges(t *testing.T) {
-	observationPythonResponse(t, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":43},"windowBounds":{"width":300,"height":200},"screenshotPngBase64":"cG5n"}}`)
 	s := newService()
+	fakeRuntime(t, s, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":43},"windowBounds":{"width":300,"height":200},"screenshotPngBase64":"cG5n"}}`)
 	older := &appSnapshot{App: appDescriptor{Name: "Editor", PID: 42}, Elements: []elementRecord{{Index: 6}}}
 	s.rememberSnapshot("older-query", older)
 	s.rememberSnapshot("Editor", &appSnapshot{App: appDescriptor{Name: "Editor", PID: 42}, Elements: []elementRecord{{Index: 7}}})
@@ -503,45 +496,91 @@ func TestCLIHelpMentionsLinuxRuntime(t *testing.T) {
 	}
 }
 
-func TestLinuxRuntimeDocumentsATSPIAndFallbackBoundary(t *testing.T) {
-	if !strings.Contains(linuxRuntimeScript, "Atspi") {
-		t.Fatal("Linux runtime must use AT-SPI")
-	}
-	if !strings.Contains(linuxRuntimeScript, "generate_mouse_event") {
-		t.Fatal("Linux runtime should keep coordinate input explicit and visible in the bridge")
-	}
+func TestLinuxRuntimeDocumentsFallbackBoundary(t *testing.T) {
 	if !strings.Contains(serverInstructions, "not a universal Wayland background input model") {
 		t.Fatal("MCP instructions must document the Linux background-input boundary")
 	}
 }
 
 func TestLinuxRuntimeTextLimitSupportsMaxMode(t *testing.T) {
-	if !strings.Contains(linuxRuntimeScript, "DEFAULT_TEXT_LIMIT = 500") {
-		t.Fatal("Linux runtime should define the shared 500 character text limit")
+	for _, tc := range []struct {
+		in   any
+		want int
+	}{{nil, 500}, {"max", -1}, {"MAX", -1}, {120, 120}, {0, 500}, {-3, 500}, {float64(80), 80}, {2.5, 500}, {"12", 500}} {
+		if got := snapshotTextLimit(tc.in); got != tc.want {
+			t.Errorf("snapshotTextLimit(%#v) = %d, want %d", tc.in, got, tc.want)
+		}
 	}
-	if !strings.Contains(linuxRuntimeScript, "text_limit=parse_text_limit(operation.get(\"text_limit\"), DEFAULT_TEXT_LIMIT)") {
-		t.Fatal("Linux get_app_state should pass text_limit into snapshot rendering")
+	if got := limitText("abcdef", 3); got != "abc..." {
+		t.Errorf("limitText cut = %q, want an ellipsis after the limit", got)
 	}
-	if !strings.Contains(linuxRuntimeScript, "if isinstance(value, str) and value.lower() == \"max\"") {
-		t.Fatal("Linux runtime should support max text limit mode")
-	}
-	if !strings.Contains(linuxRuntimeScript, "max_tree_nodes=positive_int(operation.get(\"max_tree_nodes\"), MAX_ELEMENTS)") {
-		t.Fatal("Linux get_app_state should pass max_tree_nodes into snapshot rendering")
-	}
-	if !strings.Contains(linuxRuntimeScript, "max_tree_depth=positive_int(operation.get(\"max_tree_depth\"), MAX_DEPTH)") {
-		t.Fatal("Linux get_app_state should pass max_tree_depth into snapshot rendering")
-	}
-	if !strings.Contains(linuxRuntimeScript, "text_limit + 1") {
-		t.Fatal("Linux default truncation should read one extra character so it can append ellipsis")
+	if got := limitText("abcdef", -1); got != "abcdef" {
+		t.Errorf("limitText max = %q, want the whole string", got)
 	}
 }
 
 func TestLinuxRuntimeTreeBudgetDefaultsMatchMacOS(t *testing.T) {
-	if !strings.Contains(linuxRuntimeScript, "MAX_ELEMENTS = 1200") {
-		t.Fatal("Linux runtime should default to the shared 1200 node tree budget")
+	if defaultMaxTreeNodes != 1200 || defaultMaxTreeDepth != 64 || defaultTextLimit != 500 {
+		t.Fatalf("defaults = %d nodes, %d levels, %d characters; want 1200, 64, 500", defaultMaxTreeNodes, defaultMaxTreeDepth, defaultTextLimit)
 	}
-	if !strings.Contains(linuxRuntimeScript, "MAX_DEPTH = 64") {
-		t.Fatal("Linux runtime should default to the shared 64 level tree depth")
+}
+
+func TestSnapshotKeepsControlsFirstAndPrintsInDocumentOrder(t *testing.T) {
+	window := &frame{Width: 800, Height: 600}
+	label := &axNode{atspiRole: "label", title: "Name", frame: &frame{X: 10, Y: 10, Width: 60, Height: 20}}
+	button := &axNode{atspiRole: "push button", title: "Save", frame: &frame{X: 10, Y: 40, Width: 80, Height: 24}}
+	panel := &axNode{atspiRole: "panel", frame: &frame{Width: 400, Height: 100}, children: []*axNode{label, button}}
+	row := &axNode{atspiRole: "list item", title: "Row", frame: &frame{X: 0, Y: 200, Width: 400, Height: 20}}
+	list := &axNode{atspiRole: "list", frame: &frame{Y: 200, Width: 400, Height: 200}, children: []*axNode{row}}
+	entry := &axNode{atspiRole: "entry", title: "Search", frame: &frame{X: 500, Y: 10, Width: 200, Height: 24}}
+	root := &axNode{atspiRole: "frame", title: "Main", frame: &frame{Width: 800, Height: 600}, children: []*axNode{panel, list, entry}}
+
+	picks, truncated := prioritizedNodes(root, 4, 64, scanLimit(4), window)
+	var got []string
+	for _, pick := range picks {
+		got = append(got, pick.node.atspiRole)
+	}
+	// The window, then the entry (a control), the panel (a node), and the button (a control under it) before the
+	// list (a collection) and the label; printed in document order.
+	if strings.Join(got, ",") != "frame,panel,push button,entry" || !truncated {
+		t.Fatalf("picks = %v (truncated %v)", got, truncated)
+	}
+	_, lines := renderTree(picks, atspiRef{}, "GTK")
+	if lines[0] != "\t0 frame Main Frame: {x: 0, y: 0, width: 800, height: 600}" || lines[2] != "\t\t\t2 push button Save Frame: {x: 10, y: 40, width: 80, height: 24}" {
+		t.Fatalf("lines = %q", lines)
+	}
+	if picks, truncated := prioritizedNodes(root, 1200, 64, scanLimit(1200), window); len(picks) != 7 || truncated {
+		t.Fatalf("a budget over the tree kept %d nodes (truncated %v), want all 7", len(picks), truncated)
+	}
+}
+
+func TestTreeLineMatchesTheSharedFormat(t *testing.T) {
+	record := elementRecord{Index: 3, LocalizedControlType: "push button", Name: "OK", Value: "a\nb",
+		Actions: []string{"click", "press"}, Frame: &frame{X: 10.5, Y: 2.5, Width: 80, Height: 24}}
+	// Frames round half to even, as the shared runtimes' round does.
+	want := `3 push button OK Value: a\nb Secondary Actions: click, press Frame: {x: 10, y: 2, width: 80, height: 24}`
+	if got := treeLine(record, nil); got != want {
+		t.Fatalf("treeLine = %q\nwant      %q", got, want)
+	}
+	if got := treeLine(elementRecord{Index: 0, AutomationID: "save-button"}, nil); got != "0 element save-button" {
+		t.Fatalf("unnamed line = %q", got)
+	}
+	if got := treeLine(elementRecord{Index: 1, LocalizedControlType: "label", Name: "Done", Value: "Done"}, nil); got != "1 label Done" {
+		t.Fatalf("a value equal to the name is printed once: %q", got)
+	}
+	box := &axNode{atspiRole: "check box", title: "Wrap", atspiNames: []string{"click", "clipboard.copy", "win.close"},
+		states: states(stateChecked, stateEnabled, stateFocusable)}
+	actions := shownActions(box)
+	if got := treeLine(elementRecord{Index: 2, LocalizedControlType: "check box", Name: "Wrap", Actions: actions}, nodeFlags(box, actions)); got != "2 check box Wrap (checked) Secondary Actions: click" {
+		t.Fatalf("checked box line = %q", got)
+	}
+}
+
+func TestPasswordValueIsNeverPrinted(t *testing.T) {
+	secret := &axNode{atspiRole: passwordRole, title: "Password", value: "hunter2"}
+	records, lines := renderTree([]treePick{{node: secret, path: []int{0}}}, atspiRef{}, "GTK")
+	if records[0].Value != "" || strings.Contains(lines[0], "hunter2") {
+		t.Fatalf("password text printed: %+v %q", records[0], lines[0])
 	}
 }
 

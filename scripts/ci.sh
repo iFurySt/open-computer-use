@@ -23,11 +23,6 @@ done < <(find "${repo_root}/scripts" -type f -name '*.mjs' | sort)
 
 node --test "${repo_root}"/scripts/node-repl/*.test.mjs "${repo_root}"/scripts/tests/*.test.mjs
 
-(
-  cd "${repo_root}/apps/OpenComputerUseLinux"
-  python3 -m unittest -v runtime_test.py
-)
-
 if command -v go >/dev/null 2>&1; then
   (
     cd "${repo_root}/apps/OpenComputerUseWindows"

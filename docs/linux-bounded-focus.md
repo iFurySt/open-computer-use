@@ -17,7 +17,6 @@
 回归测试：
 
 ```sh
-python3 apps/OpenComputerUseLinux/runtime_test.py
 ```
 
 在 Linux 上构建后，可复用 [GTK smoke 环境](linux-action-read-back.md) 验证真实焦点和选区：
