@@ -1,9 +1,9 @@
 // Persistent Android UiAutomation bridge for OpenComputerUseAndroid.
 // Uses two persistent channels instead of spawning adb + uiautomator per call:
 //   1. ocu.Agent (app_process UiAutomation daemon): 2-40 ms tree reads without waiting for idle,
-//      in-process input injection, accessibility setText (20 ms, any Unicode), on-device JPEG scaling,
-//      and structural accessibility event timestamps for settle detection.
-//   2. Persistent `adb shell` for app launches (`am start`), package listing, and boot tuning.
+//      in-process input injection, atomic `settextat`, `text` typing, accessibility `scroll`,
+//      on-device JPEG `shot`, and structural accessibility event timestamps for settle detection.
+//   2. Persistent `adb shell` for app launches (`monkey`), package listing, and boot tuning.
 import { spawn, execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -40,10 +40,21 @@ export const ANDROID_BOOT_SETTINGS = [
   ["svc", "power", "stayon", "true"],
 ];
 
+export function decodeXmlEntities(text) {
+  return String(text ?? "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
 export function normalizeSteadyLabel(text) {
   const s = String(text ?? "").trim();
   if (/^search\s+['"“].*['"”]$/i.test(s)) return "Search";
-  return s.replace(/\d/g, "#");
+  return s.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "##:##");
 }
 
 export function settleSignature(screen) {
@@ -198,6 +209,41 @@ export function createPersistentShell(child) {
   return { run, close: () => child.kill() };
 }
 
+/** Parses JPEG SOF0/SOF2 header for (width, height), or returns null. */
+export function jpegDimensions(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < buf.length) {
+    if (buf[i] !== 0xff) {
+      i += 1;
+      continue;
+    }
+    const marker = buf[i + 1];
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+    }
+    if (marker === 0xd8 || marker === 0xd9 || marker === 0x01) {
+      i += 2;
+      continue;
+    }
+    const len = buf.readUInt16BE(i + 2);
+    if (len < 2) break;
+    i += 2 + len;
+  }
+  return null;
+}
+
+/** Scales a screenshot coordinate (x, y) back to device pixel coordinates. */
+export function scaleScreenshotToDevice(x, y, { deviceWidth, deviceHeight, screenshotWidth, screenshotHeight } = {}) {
+  if (deviceWidth > 0 && deviceHeight > 0 && screenshotWidth > 0 && screenshotHeight > 0) {
+    return {
+      x: Math.round((x * deviceWidth) / screenshotWidth),
+      y: Math.round((y * deviceHeight) / screenshotHeight),
+    };
+  }
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
 /** Parses Android uiautomator / ocu.Agent XML into OCU-style indexed elements. */
 export function parseAndroidTree(xml, { app = "" } = {}) {
   const elements = [];
@@ -205,16 +251,18 @@ export function parseAndroidTree(xml, { app = "" } = {}) {
   const attrRe = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
   let match;
   let idx = 1;
+  let detectedApp = app;
+  let maxX = 0;
+  let maxY = 0;
+
   while ((match = nodeRe.exec(String(xml ?? "")))) {
     const attrs = {};
     let a;
     while ((a = attrRe.exec(match[1]))) {
-      attrs[a[1]] = a[2]
-        .replaceAll("&quot;", '"')
-        .replaceAll("&apos;", "'")
-        .replaceAll("&lt;", "<")
-        .replaceAll("&gt;", ">")
-        .replaceAll("&amp;", "&");
+      attrs[a[1]] = decodeXmlEntities(a[2]);
+    }
+    if (!detectedApp && attrs.package && attrs.package !== "com.android.systemui") {
+      detectedApp = attrs.package;
     }
     const b = /^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/.exec(attrs.bounds ?? "");
     if (!b) continue;
@@ -222,6 +270,8 @@ export function parseAndroidTree(xml, { app = "" } = {}) {
     const y1 = Number(b[2]);
     const x2 = Number(b[3]);
     const y2 = Number(b[4]);
+    if (x2 > maxX) maxX = x2;
+    if (y2 > maxY) maxY = y2;
     if (x2 <= x1 || y2 <= y1) continue;
 
     const label = (attrs.text || attrs["content-desc"] || attrs.hint || "").trim();
@@ -246,7 +296,7 @@ export function parseAndroidTree(xml, { app = "" } = {}) {
       bounds: [x1, y1, x2, y2],
     });
   }
-  return { app, elements };
+  return { app: detectedApp || "", width: maxX, height: maxY, elements };
 }
 
 export function renderAndroidTree(screen) {
@@ -281,6 +331,7 @@ export function createAndroidBridge({
   let agentProc = null;
   let agentChan = null;
   let shell = null;
+  let cachedSize = null;
 
   async function ensureAgent() {
     if (agentChan && !agentChan.dead) return agentChan;
@@ -310,24 +361,49 @@ export function createAndroidBridge({
     return shell;
   }
 
+  async function deviceSize() {
+    if (cachedSize) return cachedSize;
+    const { text } = await ensureShell().run("wm size");
+    const m = /(\d+)x(\d+)/.exec(text);
+    if (m) cachedSize = { width: Number(m[1]), height: Number(m[2]) };
+    return cachedSize ?? { width: 1080, height: 2400 };
+  }
+
   return {
     async listApps() {
       const { text } = await ensureShell().run("pm list packages -3 | sed 's/^package://' | sort");
       return text.split("\n").map((s) => s.trim()).filter(Boolean);
     },
     async launchApp(pkg) {
-      await ensureShell().run(`monkey -p '${String(pkg).replace(/'/g, "'\\''")}' -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`);
+      const safePkg = String(pkg).replace(/'/g, "'\\''");
+      const { code, text } = await ensureShell().run(
+        `monkey -p '${safePkg}' -c android.intent.category.LAUNCHER 1 2>&1`
+      );
+      if (code !== 0) {
+        throw new Error(`Failed to launch Android package '${pkg}' (exit ${code}): ${text.trim().slice(0, 200)}`);
+      }
     },
-    async getSnapshot({ includeScreenshot = true, maxSide = 720 } = {}) {
+    async getSnapshot({ app = "", includeScreenshot = true, maxSide = 720 } = {}) {
       const chan = await ensureAgent();
       const xmlBuf = await chan.send("dump");
-      const screen = parseAndroidTree(xmlBuf.toString("utf8"));
+      const screen = parseAndroidTree(xmlBuf.toString("utf8"), { app });
+      const size = await deviceSize();
+      screen.width = screen.width || size.width;
+      screen.height = screen.height || size.height;
+
       let screenshotBase64 = null;
+      let screenshotWidth = screen.width;
+      let screenshotHeight = screen.height;
       if (includeScreenshot) {
-        const jpg = await chan.send(`jpg ${Math.round(maxSide)} 75`);
+        const jpg = await chan.send(`shot ${Math.round(maxSide)} 75`);
         screenshotBase64 = jpg.toString("base64");
+        const dims = jpegDimensions(jpg);
+        if (dims) {
+          screenshotWidth = dims.width;
+          screenshotHeight = dims.height;
+        }
       }
-      return { screen, screenshotBase64 };
+      return { screen, screenshotBase64, screenshotWidth, screenshotHeight };
     },
     async tap(x, y) {
       const chan = await ensureAgent();
@@ -337,10 +413,20 @@ export function createAndroidBridge({
       const chan = await ensureAgent();
       await chan.send(`swipe ${Math.round(x1)} ${Math.round(y1)} ${Math.round(x2)} ${Math.round(y2)} ${Math.round(ms)}`);
     },
-    async setText(text) {
+    async scrollAccessibility(direction) {
+      const chan = await ensureAgent();
+      const res = (await chan.send(`scroll ${direction}`)).toString("utf8").trim();
+      return res === "ok" || res === "true";
+    },
+    async typeText(text) {
       const chan = await ensureAgent();
       const b64 = Buffer.from(String(text), "utf8").toString("base64");
-      await chan.send(`settext ${b64}`);
+      await chan.send(`text ${b64}`);
+    },
+    async setTextAt(x, y, text) {
+      const chan = await ensureAgent();
+      const b64 = Buffer.from(String(text), "utf8").toString("base64");
+      await chan.send(`settextat ${Math.round(x)} ${Math.round(y)} ${b64}`);
     },
     async pressKey(key) {
       const code = ANDROID_KEYCODES[String(key).toLowerCase()] ?? Number(key);
