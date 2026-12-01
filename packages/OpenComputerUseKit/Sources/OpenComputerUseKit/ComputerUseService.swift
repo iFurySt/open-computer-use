@@ -858,6 +858,15 @@ public final class ComputerUseService {
 
         if let elementIndex {
             let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+            let safetyPoint = record.localFrame.map { CGPoint(x: $0.midX, y: $0.midY) }
+            if case .block(let reason, _) = ActionSafetyGuard.evaluateClick(
+                targetLabel: record.title ?? record.value,
+                targetIndex: record.index,
+                localPoint: safetyPoint,
+                candidates: ActionSafetyGuard.candidates(from: snapshot)
+            ) {
+                throw ComputerUseError.message(reason)
+            }
             try refuseDisabledControl(record, elementIndex: elementIndex)
             guard let windowPoint = clickPoint(for: record, snapshot: snapshot) else {
                 throw ComputerUseError.stateUnavailable("element \(elementIndex) has no clickable frame")
@@ -1218,6 +1227,14 @@ public final class ComputerUseService {
 
         guard try isSettableForSetValue(element: element, attribute: kAXValueAttribute) else {
             throw ComputerUseError.message(nonSettableSetValueErrorMessage)
+        }
+
+        if ActionSafetyGuard.isEnabled() {
+            var subroleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef)
+            if case .block(let reason, _) = ActionSafetyGuard.evaluateTextWrite(subrole: subroleRef as? String) {
+                throw ComputerUseError.message(reason)
+            }
         }
 
         let cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
