@@ -57,6 +57,15 @@ public static class OCUWin32 {
     [DllImport("dwmapi.dll")]
     public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int valueSize);
 
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    private static extern int DwmGetWindowRect(IntPtr hWnd, int attribute, out RECT value, int valueSize);
+
+    // The window as drawn, without the invisible resize borders that GetWindowRect includes.
+    public static bool VisibleFrame(IntPtr hWnd, out RECT rect) {
+        if (DwmGetWindowRect(hWnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out rect, Marshal.SizeOf(typeof(RECT))) == 0) return true;
+        return GetWindowRect(hWnd, out rect);
+    }
+
     public class TopWindow {
         public IntPtr Handle, Owner, ContentHandle;
         public uint ProcessId, HostProcessId;
@@ -1698,6 +1707,167 @@ function Capture-WindowPngBase64($bounds, [IntPtr]$hwnd, $popups = @()) {
     }
 }
 
+# Terminals, password managers, Windows Security and sign-in prompts: blacked out of screen captures. Console windows
+# can report the shell's pid rather than their host's, so they are recognised by window class as well as by process.
+$RefusedWindowClasses = @{
+    "ConsoleWindowClass" = "terminal"; "CASCADIA_HOSTING_WINDOW_CLASS" = "terminal"; "PseudoConsoleWindow" = "terminal"
+    "mintty" = "terminal"; "PuTTY" = "terminal"; "VirtualConsoleClass" = "terminal"; "org.wezfurlong.wezterm" = "terminal"
+    "Credential Dialog Xaml Host" = "sign-in prompt"
+}
+$RefusedProcessNames = [ordered]@{
+    "terminal" = @("windowsterminal", "wt", "openconsole", "conhost", "mintty", "putty", "kitty", "alacritty", "wezterm-gui", "conemu", "conemu64", "tabby", "hyper", "warp", "termius")
+    "password manager" = @("keepass", "keepassxc", "1password", "bitwarden", "dashlane", "lastpass", "enpass", "nordpass", "roboform", "keeper", "protonpass", "pwsafe", "passwordsafe")
+    "Windows Security" = @("sechealthui", "securityhealthhost", "securityhealthsystray")
+    "sign-in prompt" = @("credentialuibroker", "consent", "logonui")
+}
+
+function Get-RefusedWindowKind([string]$processName, [string]$className) {
+    if ($RefusedWindowClasses.ContainsKey($className)) { return $RefusedWindowClasses[$className] }
+    $name = ([string]$processName).ToLowerInvariant()
+    foreach ($kind in $RefusedProcessNames.Keys) {
+        if ($RefusedProcessNames[$kind] -contains $name) { return $kind }
+    }
+    return $null
+}
+
+# Monitors numbered like the taskbars: the primary first, then the others left to right, top to bottom.
+function Get-Monitors {
+    Add-Type -AssemblyName System.Windows.Forms
+    $screens = @([System.Windows.Forms.Screen]::AllScreens)
+    $ordered = @($screens | Where-Object { $_.Primary }) + @($screens | Where-Object { -not $_.Primary } | Sort-Object { $_.Bounds.X }, { $_.Bounds.Y })
+    $number = 0
+    foreach ($screen in $ordered) {
+        $number++
+        [pscustomobject]@{ number = $number; primary = [bool]$screen.Primary; frame = (New-Frame $screen.Bounds.X $screen.Bounds.Y $screen.Bounds.Width $screen.Bounds.Height) }
+    }
+}
+
+# Paints over every refused window where it shows on screen, walking the z-order from the top so that windows in
+# front of it stay visible. Layered and click-through windows may be transparent and never count as covering.
+function Hide-RefusedWindows($graphics, $area) {
+    $covered = New-Object System.Drawing.Region
+    $covered.MakeEmpty()
+    $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 24, 24, 24))
+    $names = @{}
+    $hidden = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($window in [OCUWin32]::TopLevelWindows()) {
+            $hwnd = $window.Handle
+            if ([OCUWin32]::IsIconic($hwnd)) { continue }
+            [int]$cloaked = 0
+            try { [void][OCUWin32]::DwmGetWindowAttribute($hwnd, 14, [ref]$cloaked, 4) } catch { }
+            if ($cloaked -ne 0) { continue }
+            if (-not $names.ContainsKey($window.ProcessId)) {
+                $names[$window.ProcessId] = try { (Get-Process -Id $window.ProcessId -ErrorAction Stop).ProcessName } catch { "" }
+            }
+            $kind = Get-RefusedWindowKind $names[$window.ProcessId] $window.ClassName
+            if ($null -ne $kind) {
+                $outer = Get-WindowRectFrame $hwnd
+                if ($null -ne $outer -and $outer.width -gt 0 -and $outer.height -gt 0) {
+                    $region = New-Object System.Drawing.Region (New-Object System.Drawing.Rectangle ([int]($outer.x - $area.x)), ([int]($outer.y - $area.y)), ([int]$outer.width), ([int]$outer.height))
+                    $region.Exclude($covered)
+                    if (-not $region.IsEmpty($graphics)) {
+                        $graphics.FillRegion($brush, $region)
+                        $hidden.Add($kind)
+                    }
+                    $region.Dispose()
+                }
+            }
+            if (($window.ExStyle -band 0x80020) -ne 0) { continue }
+            $rect = New-Object OCUWin32+RECT
+            if ([OCUWin32]::VisibleFrame($hwnd, [ref]$rect) -and $rect.Right -gt $rect.Left -and $rect.Bottom -gt $rect.Top) {
+                $covered.Union((New-Object System.Drawing.Rectangle ([int]($rect.Left - $area.x)), ([int]($rect.Top - $area.y)), ([int]($rect.Right - $rect.Left)), ([int]($rect.Bottom - $rect.Top))))
+            }
+        }
+    } finally {
+        $brush.Dispose()
+        $covered.Dispose()
+    }
+    return ,$hidden.ToArray()
+}
+
+# Captures a screen area as shown, with refused windows painted over, scaled so the long side is at most $MaxSide
+# (and, for small areas, at least $MinSide).
+function Capture-ScreenArea($area, [int]$MaxSide, [int]$MinSide = 0) {
+    $bitmap = $null; $graphics = $null; $scaled = $null; $stream = $null
+    try {
+        $bitmap = New-Object System.Drawing.Bitmap ([int]$area.width), ([int]$area.height)
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $graphics.CopyFromScreen([int]$area.x, [int]$area.y, 0, 0, $bitmap.Size, [System.Drawing.CopyPixelOperation]::SourceCopy)
+        } catch {
+            throw "The screen cannot be captured right now (it may be locked or showing a secure desktop)."
+        }
+        $hidden = Hide-RefusedWindows $graphics $area
+        $long = [math]::Max($area.width, $area.height)
+        $scale = 1.0
+        if ($long -gt $MaxSide) { $scale = $MaxSide / $long }
+        elseif ($MinSide -gt 0 -and $long -lt $MinSide) { $scale = [math]::Min(8.0, $MinSide / $long) }
+        $image = $bitmap
+        if ($scale -ne 1.0) {
+            $scaled = New-Object System.Drawing.Bitmap ([int][math]::Max(1, [math]::Round($area.width * $scale))), ([int][math]::Max(1, [math]::Round($area.height * $scale)))
+            $scaledGraphics = [System.Drawing.Graphics]::FromImage($scaled)
+            try {
+                $scaledGraphics.InterpolationMode = if ($scale -lt 1) { [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic } else { [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor }
+                $scaledGraphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+                $scaledGraphics.DrawImage($bitmap, 0, 0, $scaled.Width, $scaled.Height)
+            } finally { $scaledGraphics.Dispose() }
+            $image = $scaled
+        }
+        $stream = New-Object System.IO.MemoryStream
+        $image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+        return [pscustomobject]@{ png = [Convert]::ToBase64String($stream.ToArray()); width = $image.Width; height = $image.Height; scale = $scale; hidden = $hidden }
+    } finally {
+        foreach ($item in @($graphics, $scaled, $bitmap, $stream)) { if ($null -ne $item) { $item.Dispose() } }
+    }
+}
+
+function Get-HiddenWindowsText($hidden) {
+    if (@($hidden).Count -eq 0) { return $null }
+    $kinds = (@($hidden) | Sort-Object -Unique) -join ", "
+    return "Blacked out: $(@($hidden).Count) window(s) of a protected kind ($kinds)."
+}
+
+function Invoke-ScreenCapture($operation) {
+    $monitors = @(Get-Monitors)
+    $number = [int]$operation.monitor
+    if ($number -gt 0) {
+        $monitor = @($monitors | Where-Object { $_.number -eq $number })
+        if ($monitor.Count -ne 1) { throw "There is no monitor $number; this computer has $($monitors.Count)." }
+        $area = $monitor[0].frame
+        $label = "Monitor $number"
+    } else {
+        $area = Get-VirtualScreenFrame
+        if ($null -eq $area) { throw "The screen size is unavailable." }
+        $label = "All monitors"
+    }
+    $capture = Capture-ScreenArea $area 1600
+    $lines = @(
+        ("{0}: screen area {1},{2} {3}x{4}; image {5}x{6} (scale {7:0.###})." -f $label, $area.x, $area.y, $area.width, $area.height, $capture.width, $capture.height, $capture.scale),
+        (($monitors | ForEach-Object { "Monitor $($_.number)$(if ($_.primary) { ' (primary)' }) at $($_.frame.x),$($_.frame.y) $($_.frame.width)x$($_.frame.height)" }) -join "; ")
+    )
+    $hiddenText = Get-HiddenWindowsText $capture.hidden
+    if ($null -ne $hiddenText) { $lines += $hiddenText }
+    $lines += "This image is for looking only: click, drag and hover take coordinates from a get_app_state screenshot. zoom shows part of this image in detail."
+    return [pscustomobject]@{ ok = $true; text = ($lines -join "`n"); image = $capture.png; capture = [pscustomobject]@{ x = $area.x; y = $area.y; width = $area.width; height = $area.height; scale = $capture.scale } }
+}
+
+function Invoke-ScreenZoom($operation) {
+    $requested = $operation.area
+    $screen = Get-VirtualScreenFrame
+    if ($null -eq $requested -or $null -eq $screen) { throw "zoom needs an area of the last screenshot." }
+    $left = [math]::Max([double]$requested.x, $screen.x); $top = [math]::Max([double]$requested.y, $screen.y)
+    $right = [math]::Min([double]$requested.x + [double]$requested.width, $screen.x + $screen.width)
+    $bottom = [math]::Min([double]$requested.y + [double]$requested.height, $screen.y + $screen.height)
+    if ($right - $left -lt 4 -or $bottom - $top -lt 4) { throw "The zoom area is off screen or smaller than 4 pixels." }
+    $area = New-Frame ([int][math]::Floor($left)) ([int][math]::Floor($top)) ([int][math]::Ceiling($right - $left)) ([int][math]::Ceiling($bottom - $top))
+    $capture = Capture-ScreenArea $area 1600 400
+    $lines = @(("Zoom: screen area {0},{1} {2}x{3}; image {4}x{5} (scale {6:0.###})." -f $area.x, $area.y, $area.width, $area.height, $capture.width, $capture.height, $capture.scale))
+    $hiddenText = Get-HiddenWindowsText $capture.hidden
+    if ($null -ne $hiddenText) { $lines += $hiddenText }
+    return [pscustomobject]@{ ok = $true; text = ($lines -join "`n"); image = $capture.png }
+}
+
 function Get-FocusedSummary($processId, $TextLimit = $script:DefaultTextLimit) {
     try {
         $focused = [Windows.Automation.AutomationElement]::FocusedElement
@@ -2217,6 +2387,10 @@ try {
         $response = [pscustomobject]@{ ok = $true; text = (List-Apps) }
     } elseif ($operation.tool -eq "list_windows") {
         $response = [pscustomobject]@{ ok = $true; text = (List-Windows ([string]$operation.app)) }
+    } elseif ($operation.tool -eq "screenshot") {
+        $response = Invoke-ScreenCapture $operation
+    } elseif ($operation.tool -eq "zoom") {
+        $response = Invoke-ScreenZoom $operation
     } elseif ($operation.tool -eq "get_app_state") {
         $observation = Resolve-ObservationOptions $operation
         $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app (Resolve-TextLimit $operation.text_limit) ([int]$operation.max_tree_nodes) ([int]$operation.max_tree_depth) $observation.include_ax $observation.include_screenshot ([long]$operation.window_id)) }

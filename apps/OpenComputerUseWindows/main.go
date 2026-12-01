@@ -38,7 +38,7 @@ const (
 //go:embed runtime.ps1
 var windowsRuntimeScript string
 
-const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows lists every visible window with a window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
+const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, hover, perform_secondary_action, scroll, drag, type_text, press_key, select_text, set_value, perform_actions, screenshot, and zoom. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows lists every visible window with a window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window. perform_actions runs several actions in one call, all against the last get_app_state. screenshot shows the whole screen or one monitor, with terminals, password managers, Windows Security and sign-in prompts blacked out, and zoom shows part of it in detail; their coordinates are for looking only.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -237,6 +237,8 @@ type psRequest struct {
 	MaxTreeNodes      int            `json:"max_tree_nodes,omitempty"`
 	MaxTreeDepth      int            `json:"max_tree_depth,omitempty"`
 	SkipObservation   bool           `json:"skip_observation,omitempty"`
+	Monitor           int            `json:"monitor,omitempty"`
+	Area              *frame         `json:"area,omitempty"`
 }
 
 type textLimit struct {
@@ -261,6 +263,9 @@ type psResponse struct {
 	// Notice says what an action actually did when that differs from the tool name (a chord carried out as an
 	// edit command, a posted click whose receiver may ignore it).
 	Notice string `json:"notice,omitempty"`
+	// Image and Capture carry a full-screen screenshot or zoom.
+	Image   string       `json:"image,omitempty"`
+	Capture *captureInfo `json:"capture,omitempty"`
 }
 
 type service struct {
@@ -268,6 +273,8 @@ type service struct {
 	runBridge func(psRequest) (*psResponse, error)
 	// skipObservation is set while perform_actions runs a step that is not its last.
 	skipObservation bool
+	// lastCapture is the screen area and scale of the last screenshot, for zoom.
+	lastCapture *captureInfo
 }
 
 func newService() *service {
@@ -330,6 +337,14 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 			defaultString(optionalString(args, "mouse_button"), "left"),
 			clickMethod,
 		)
+	case "screenshot":
+		monitor, err := optionalMonitor(args)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		return s.screenshot(monitor)
+	case "zoom":
+		return s.zoom(optionalFloat(args, "x"), optionalFloat(args, "y"), optionalFloat(args, "width"), optionalFloat(args, "height"))
 	case "perform_actions":
 		return s.performActions(requiredString(args, "app"), args["actions"])
 	case "hover":
@@ -1197,6 +1212,25 @@ func toolDefinitions() []toolDefinition {
 				"key":        stringProperty("Key or key-combination to press"),
 				"key_method": enumStringProperty("Keyboard delivery: auto (default window messages to the focused control; ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z run as editing commands, other key combinations need global), global (real keys, requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1), or macOS-only sky_key (unsupported on Windows).", pressKeyMethodValues),
 			}, []string{"app", "key"}),
+		},
+		{
+			Name:        "screenshot",
+			Description: "Capture the whole screen, or one monitor, as it currently looks: every app, the taskbar and the desktop. Terminals, password managers, Windows Security and sign-in prompts are blacked out. Large captures are scaled down; the text gives the scale and the monitor layout. The image is for looking only: click, drag and hover take coordinates from a get_app_state screenshot. This tool is part of plugin `Computer Use`.",
+			Annotations: readOnlyAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"monitor": integerProperty("0 (default) for all monitors, or a monitor number: 1 is the primary, the others follow left to right"),
+			}, nil),
+		},
+		{
+			Name:        "zoom",
+			Description: "Show part of the last screenshot in detail, captured again at full resolution (small areas are enlarged). x, y, width and height are pixels in the last screenshot's image. This tool is part of plugin `Computer Use`.",
+			Annotations: readOnlyAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"x":      numberProperty("Left edge in the last screenshot's image"),
+				"y":      numberProperty("Top edge in the last screenshot's image"),
+				"width":  numberProperty("Width in the last screenshot's image"),
+				"height": numberProperty("Height in the last screenshot's image"),
+			}, []string{"x", "y", "width", "height"}),
 		},
 		{
 			Name:        "scroll",
