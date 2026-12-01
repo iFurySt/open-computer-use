@@ -57,6 +57,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -o "$env:RUNNER_TEMP/ocu-observation.exe" .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check out the Windows dialog baseline
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: 482eb96510f5382e4c15f15f29893dbb85bd7064
+          path: .dialog-baseline
+          sparse-checkout: apps/OpenComputerUseWindows
+          persist-credentials: false
+      - name: Reproduce cross-process dialog on the old runtime
+        run: |
+          go -C .dialog-baseline/apps/OpenComputerUseWindows build -o "$env:RUNNER_TEMP/ocu-before-dialog.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/tests/windows-dialog-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-before-dialog.exe" -ExpectOriginal
+      - name: Real cross-process Windows file dialog
+        run: ./scripts/tests/windows-dialog-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: PowerShell collection branches
         run: |
           powershell.exe -NoProfile -NonInteractive -File ./scripts/tests/windows-observation.test.ps1 -RuntimePath apps/OpenComputerUseWindows/runtime.ps1
