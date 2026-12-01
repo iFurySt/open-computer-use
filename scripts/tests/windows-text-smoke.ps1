@@ -46,6 +46,7 @@ function Index-Of($result, $pattern) {
     Assert ($found.Count -ge 1) "No element matches '$pattern':`n$(Text $result)"
     $found[0].Groups[1].Value
 }
+Add-Type 'using System; using System.Runtime.InteropServices; public static class TextSmokeWindow { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
 function Selection { $state = Read-State; "$($state.selectionStart),$($state.selectionLength)" }
 
 $savedClipboard = $null
@@ -70,8 +71,10 @@ try {
     $observed = Call-Tool "get_app_state" @{ include_screenshot = $false }
     Assert (-not $observed.isError) (Text $observed)
     $field = Index-Of $observed "edit Text field"
+    $foreground = [TextSmokeWindow]::GetForegroundWindow()
     $selected = Call-Tool "select_text" @{ element_index = $field; text = "beta" }
     Assert (-not $selected.isError -and (Text $selected) -match "selected 4 characters") (Text $selected)
+    Assert ([TextSmokeWindow]::GetForegroundWindow() -eq $foreground) "select_text changed the foreground window"
     Wait-For { (Selection) -eq "6,4" } "select_text selects beta"
     $missing = Call-Tool "select_text" @{ element_index = $field; text = "delta" }
     Assert ($missing.isError -and (Text $missing) -match "does not contain") (Text $missing)

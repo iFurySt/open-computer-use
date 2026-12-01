@@ -1003,7 +1003,14 @@ function Invoke-EditChord([IntPtr]$edit, [string]$chord, [string]$className) {
 function Find-ChordTextElement($process, [string]$key) {
     $focused = $null
     try { $focused = [Windows.Automation.AutomationElement]::FocusedElement } catch { }
-    if ($null -ne $focused -and $focused.Current.ProcessId -eq $process.Id) { return $focused }
+    if ($null -ne $focused -and $focused.Current.ProcessId -eq $process.Id) {
+        $focusedType = Get-ElementControlTypeName $focused
+        if ($focusedType -match "Edit|Document") { return $focused }
+        # A focused window with no focused control has no keyboard target of its own; a focused button or list does.
+        if ($focusedType -notmatch "Window|Pane") {
+            throw "The focused control ($focusedType) is not a text field, so '$key' has no background equivalent; nothing was sent. Use key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+        }
+    }
     $fields = @(Get-AllElements (Get-MainElement $process) | Where-Object { (Get-ElementControlTypeName $_) -match "Edit|Document" })
     if ($fields.Count -ne 1) {
         throw "$($process.ProcessName) has $($fields.Count) text fields and none has keyboard focus, so '$key' cannot tell which one to act on; nothing was sent. Click the field first."

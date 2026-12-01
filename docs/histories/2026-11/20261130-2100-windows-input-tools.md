@@ -8,7 +8,8 @@ every combination unless global input was enabled. It now carries out
 `ctrl+a`, `ctrl+c`, `ctrl+x`, `ctrl+v` and `ctrl+z` as the editing commands
 they stand for. In a focused Edit or RichEdit control that is `EM_SETSEL`,
 `WM_COPY`, `WM_CUT`, `WM_PASTE` and `WM_UNDO`. Where no child window has focus
-(WPF, browsers), `ctrl+a` and `ctrl+c` use UI Automation's text pattern and
+(WPF, and other UI Automation-only surfaces; only WPF was exercised), `ctrl+a`
+and `ctrl+c` use UI Automation's text pattern and
 `ctrl+v` types the clipboard text. Checks that can fail (nothing selected,
 read-only field, empty clipboard, nothing to undo) run before anything is sent.
 Once a command is sent, a failed read-back is reported as a note, never as an
