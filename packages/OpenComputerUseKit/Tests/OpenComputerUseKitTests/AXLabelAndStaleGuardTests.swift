@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 @testable import OpenComputerUseKit
 
@@ -31,10 +32,38 @@ final class AXLabelAndStaleGuardTests: XCTestCase {
         )
     }
 
-    func testStaleLabelGuardDetectsShiftedElements() {
-        XCTAssertNil(AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: "Reserve", liveLabel: "reserve "))
-        XCTAssertNil(AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: nil, liveLabel: "Reserve"))
-        let mismatch = AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: "Reserve", liveLabel: "Cancel booking")
+    func testRecordedLabelReadsElementIdentityForGetAppStateSnapshots() {
+        let identity = ElementIdentity(
+            role: "AXButton",
+            subrole: nil,
+            title: "Reserve",
+            description: "Book room",
+            identifier: nil,
+            value: nil
+        )
+        // TreeRenderer populates identity while leaving record.title == nil
+        let record = ElementRecord(
+            index: 1,
+            identifier: nil,
+            element: nil,
+            localFrame: CGRect(x: 0, y: 0, width: 100, height: 40),
+            role: "AXButton",
+            title: nil,
+            value: nil,
+            rawActions: ["AXPress"],
+            prettyActions: ["Press"],
+            identity: identity
+        )
+        XCTAssertEqual(AXLabelAndStaleGuard.recordedLabel(of: record), "Reserve")
+    }
+
+    func testStaleLabelGuardHandlesTitleAndDescriptionWithoutFalseMismatch() {
+        // Matches when expected came from description even if title differs
+        XCTAssertNil(AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: "Book room", liveLabels: ["Reserve", "Book room"]))
+        XCTAssertNil(AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: "Reserve", liveLabels: ["reserve "]))
+        XCTAssertNil(AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: nil, liveLabels: ["Reserve"]))
+
+        let mismatch = AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: "Reserve", liveLabels: ["Cancel booking"])
         XCTAssertNotNil(mismatch)
         XCTAssertTrue(mismatch?.contains("Reserve") == true)
         XCTAssertTrue(mismatch?.contains("Cancel booking") == true)

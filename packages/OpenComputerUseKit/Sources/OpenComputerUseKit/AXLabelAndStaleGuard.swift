@@ -33,8 +33,20 @@ enum AXLabelAndStaleGuard {
         return !["1", "true", "yes", "on"].contains(raw)
     }
 
+    /// Resolves the recorded human-readable label for both `get_app_state` snapshots
+    /// (stored in `record.identity?.name` / `record.identity?.value`) and `query` snapshots (`record.title`).
+    static func recordedLabel(of record: ElementRecord) -> String? {
+        for candidate in [record.title, record.identity?.name, record.value, record.identity?.value] {
+            if let normalized = normalizeLabel(candidate) {
+                return normalized
+            }
+        }
+        return nil
+    }
+
     /// Synthesizes a readable label for an unnamed pressable element by walking
-    /// up to 3 levels of descendants (max 12 children per level, max 4 text fragments).
+    /// up to `maxDepth` levels of descendants with a strict total `maxVisited` node cap
+    /// and remaining fragment budget.
     static func synthesizeLabel(
         role: String?,
         existingTitle: String?,
@@ -42,21 +54,29 @@ enum AXLabelAndStaleGuard {
         children: [AXUIElement],
         maxFragments: Int = 4,
         maxDepth: Int = 3,
+        maxVisited: Int = 24,
         maxCharacterCount: Int = 160
     ) -> String? {
         guard let role, pressableRoles.contains(role) else { return nil }
-        if let existingTitle, !existingTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
-        if let existingLabel, !existingLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+        if normalizeLabel(existingTitle) != nil || normalizeLabel(existingLabel) != nil { return nil }
         guard !children.isEmpty else { return nil }
 
-        let words = collectDescendantWords(from: children, depth: 0, maxDepth: maxDepth, maxFragments: maxFragments)
+        var visited = 0
+        let words = collectDescendantWords(
+            from: children,
+            depth: 0,
+            maxDepth: maxDepth,
+            remainingFragments: maxFragments,
+            visited: &visited,
+            maxVisited: maxVisited
+        )
         guard !words.isEmpty else { return nil }
         let joined = words.prefix(maxFragments).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !joined.isEmpty else { return nil }
         return String(joined.prefix(maxCharacterCount))
     }
 
-    /// Pure text-tree version used by unit tests and custom providers.
+    /// Pure text-tree version used by unit tests.
     static func synthesizeLabelFromTextTree(
         role: String?,
         existingTitle: String?,
@@ -66,14 +86,12 @@ enum AXLabelAndStaleGuard {
         maxCharacterCount: Int = 160
     ) -> String? {
         guard let role, pressableRoles.contains(role) else { return nil }
-        if let existingTitle, !existingTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
-        if let existingLabel, !existingLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+        if normalizeLabel(existingTitle) != nil || normalizeLabel(existingLabel) != nil { return nil }
 
         var collected: [String] = []
         for branch in descendantTexts.prefix(12) where collected.count < maxFragments {
             for candidate in branch where collected.count < maxFragments {
-                let cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty {
+                if let cleaned = normalizeLabel(candidate) {
                     collected.append(cleaned)
                     break
                 }
@@ -83,28 +101,27 @@ enum AXLabelAndStaleGuard {
         return String(collected.joined(separator: " ").prefix(maxCharacterCount))
     }
 
-    /// Evaluates whether a live element's label still matches the snapshot label
-    /// before issuing an `AXPress` action.
-    static func staleLabelMismatch(expectedLabel: String?, liveLabel: String?) -> String? {
-        guard let expected = normalizeLabel(expectedLabel),
-              let live = normalizeLabel(liveLabel),
-              expected.caseInsensitiveCompare(live) != .orderedSame else {
+    /// Checks whether any of the live element's label attributes (`AXTitle`, `AXDescription`, `AXValue`)
+    /// still match `expectedLabel`, avoiding false mismatches when `title` and `description` differ.
+    static func staleLabelMismatch(expectedLabel: String?, liveLabels: [String]) -> String? {
+        guard let expected = normalizeLabel(expectedLabel) else { return nil }
+        let normalizedLive = liveLabels.compactMap(normalizeLabel)
+        guard !normalizedLive.isEmpty else { return nil }
+        if normalizedLive.contains(where: { $0.caseInsensitiveCompare(expected) == .orderedSame }) {
             return nil
         }
-        return "Element label changed from '\(expected)' to '\(live)' since the last snapshot; refresh with get_app_state before clicking."
+        return "Element label changed from '\(expected)' to '\(normalizedLive[0])' since the last snapshot; refresh with get_app_state before clicking."
     }
 
-    /// Reads the live element's primary label directly from AX (bypassing snapshot cache).
-    static func readLiveLabel(of element: AXUIElement) -> String? {
-        for attribute in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
-            var value: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-               let text = value as? String,
-               let normalized = normalizeLabel(text) {
-                return normalized
-            }
+    /// Reads the live element's label attributes in one batched AX IPC call (bypassing snapshot cache).
+    static func readLiveLabels(of element: AXUIElement) -> [String] {
+        let wanted = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] as CFArray
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, wanted, AXCopyMultipleAttributeOptions(rawValue: 0), &values) == .success,
+              let got = values as? [Any] else {
+            return []
         }
-        return nil
+        return got.compactMap { $0 as? String }.compactMap(normalizeLabel)
     }
 
     private static func normalizeLabel(_ raw: String?) -> String? {
@@ -117,21 +134,34 @@ enum AXLabelAndStaleGuard {
         from children: [AXUIElement],
         depth: Int,
         maxDepth: Int,
-        maxFragments: Int
+        remainingFragments: Int,
+        visited: inout Int,
+        maxVisited: Int
     ) -> [String] {
+        guard remainingFragments > 0, visited < maxVisited else { return [] }
         var found: [String] = []
         let wanted = [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute] as CFArray
-        for child in children.prefix(12) where found.count < maxFragments {
+        for child in children.prefix(12) {
+            let budgetLeft = remainingFragments - found.count
+            guard budgetLeft > 0, visited < maxVisited else { break }
+            visited += 1
             var values: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(child, wanted, AXCopyMultipleAttributeOptions(rawValue: 0), &values) == .success,
                   let got = values as? [Any], got.count == 4 else { continue }
             let text = [got[0] as? String, got[1] as? String, got[2] as? String]
-                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first { !$0.isEmpty }
+                .compactMap(normalizeLabel)
+                .first
             if let text {
                 found.append(text)
             } else if depth < maxDepth, let deeper = got[3] as? [AXUIElement] {
-                found += collectDescendantWords(from: deeper, depth: depth + 1, maxDepth: maxDepth, maxFragments: maxFragments)
+                found += collectDescendantWords(
+                    from: deeper,
+                    depth: depth + 1,
+                    maxDepth: maxDepth,
+                    remainingFragments: budgetLeft,
+                    visited: &visited,
+                    maxVisited: maxVisited
+                )
             }
         }
         return found

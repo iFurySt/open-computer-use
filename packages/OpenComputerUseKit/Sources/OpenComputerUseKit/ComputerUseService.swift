@@ -1596,9 +1596,11 @@ public final class ComputerUseService {
             }
 
             if AXLabelAndStaleGuard.staleLabelGuardEnabled(),
-               let expected = record.title,
-               let live = AXLabelAndStaleGuard.readLiveLabel(of: element),
-               let mismatch = AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: expected, liveLabel: live) {
+               let expected = AXLabelAndStaleGuard.recordedLabel(of: record),
+               let mismatch = AXLabelAndStaleGuard.staleLabelMismatch(
+                   expectedLabel: expected,
+                   liveLabels: AXLabelAndStaleGuard.readLiveLabels(of: element)
+               ) {
                 throw ComputerUseError.stateUnavailable(mismatch)
             }
 
