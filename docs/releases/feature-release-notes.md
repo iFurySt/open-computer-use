@@ -5,6 +5,7 @@
 | 日期 | 功能域 | 用户价值 | 变更摘要 |
 | --- | --- | --- | --- |
 | 2026-11-30 | Windows 调用提速 | 工具调用不再每次等 PowerShell 启动：`list_apps` 约 500 → 190 ms，`get_app_state` 约 900 → 500 ms（调用间隔 1.5 s）。 | runtime 新增 `-Serve` 模式，复用同一段 dispatch；MCP 服务预先启动下一个 runtime 进程，每个进程只处理一次操作，保持 UI Automation 状态新鲜。启动失败或空闲进程退出时回退到一次性进程；`OPEN_COMPUTER_USE_WINDOWS_ONESHOT_RUNTIME=1` 恢复旧行为。 |
+| 2026-11-30 | Windows 窗口定位与弹出菜单 | 可以列出并观察指定窗口（第二个窗口、工具窗口）；打开的右键菜单、下拉列表会出现在 get_app_state 里并可按元素操作，截图里也能看到。 | 新增 `list_windows`（含 window_id、类型、位置）；`get_app_state` 支持 `window_id`，后续动作作用于最近观察的窗口；弹出窗口以 `Popup window` 段附加并预留节点预算，已在 UIA 树中的不重复，元素标记弹出窗口 HWND 供投递；截图按位置叠加弹出窗口。补 `windows-popup-smoke.ps1` 与 WPF 夹具并接入 Windows CI。 |
 | 2026-11-30 | Windows 任务栏 | 任务栏可以像普通 app 一样观察、截图和操作；`explorer` 不再落到 1×1 的辅助窗口。 | 名称或标题匹配优先选可截图的普通窗口，再选主任务栏；任务栏命名为 `Taskbar`、`Taskbar 2`…（副任务栏从左到右），`list_apps` 带位置列出；截图最小边长 64 → 24 px，面积下限不变。补 `windows-app-resolution.test.ps1`。 |
 | 2026-11-29 | Windows 后台拖拽 | posted drag 能送到子窗口（如 WinForms 面板），投递失败会报错而不是假装成功。 | drag 与 click 共用 `ClickTarget`，整段消息发给起点下的子窗口并换算为其客户区坐标；检查每次 `PostMessage`，按下后总会发送抬起。附真实 WinForms 夹具与 v1.1.4 基线对照。 |
 | 2026-11-23 | v1.1.6 补丁发布 | 修复无授权的 Locked Use 旧任务终止后卡在重锁的问题，改善 macOS 文本框和列表点击。 | 包含 #199、#153、#149 及 Homebrew 安装说明。 |
@@ -53,6 +54,7 @@
 | 2026-10-30 | 虚拟显示器显式启用 | 默认不向模型提供虚拟显示器参数，避免意外改变显示器布局。 | 新增 `virtualDisplay.enabled=false` 与环境覆盖；关闭时隐藏 schema/JS/遮挡提示，在运行入口和底层阻止创建，保留恢复与结束清理。 |
 | 2026-10-29 | macOS 权限引导定位 | 已有辅助功能权限时，拖拽引导紧贴目标权限列表，更容易看清拖放方向；首次未授权时继续跟随设置窗口底边。 | 优先使用上方列表的增删控件容器定位，读不到时自动退回窗口锚点；后台有界读取 AX，跳过应用行。 |
 | 2026-10-29 | macOS 权限引导 | 切换回系统设置后，权限引导浮窗的返回按钮与拖拽卡片完整显示。 | 修复入场动画中断后保留中间尺寸与透明度的问题，并固定动画结束尺寸。 |
+| 2026-10-23 | macOS 多窗口选择 | 多窗口 app 中 Agent 能看到全部窗口并指定要读取和操作的那一个，不再只能落在 key window。 | 新增 native `list_windows` 与 JS `app.listWindows()`，返回当前 Space 的 AX 窗口、`window_id`、标题、subrole、焦点、最小化状态和屏幕坐标；`get_app_state` 新增 `window_id`，按 CGWindowID 绑定快照、截图、焦点与后续动作回读，不激活、不抬起窗口，窗口关闭后回到 key window；Linux / Windows 对 `window_id` 明确报不支持。 |
 | 2026-10-23 | macOS 软件光标不阻塞动作 | `click` / `set_value` / `select_text` 不再等光标动画播完才返回，每次点击少等约 1.6 秒；连续点击时光标加速追上。 | 光标动作异步投递到主队列按序播放；连续动作逐次加快到下限（`OPEN_COMPUTER_USE_CURSOR_BURST_FLOOR`），空闲 2 秒恢复；弹簧时钟随节奏加速以保证落点；窗口追踪注册与光标动作同序，turn/session 结束取消旧动画与排队工作，窗口截图不含 overlay；一次性 `call` 不建 app、不画光标，单次点击 1859 → 210 ms。 |
 | 2026-10-23 | macOS agent display 排列与窗口 | 多显示器用户的显示器不再被 agent 显示器挤开，鼠标在自己的两块显示器之间移动不会穿过看不见的屏幕；上次遗留在 agent 显示器上的窗口不会在下一次停靠时从用户屏幕上消失。 | 创建 agent 显示器后，若 macOS 移动了用户的显示器，按创建前位置放回，agent 显示器放到最右侧显示器右边；单屏与镜像不改排列。macOS 按显示器身份移回 agent 显示器的旧窗口，按创建前的位置移回。 |
 | 2026-10-23 | macOS 点击命中测试 | 截图与窗口比例不是 1:1 时（如 Retina），`auto` 点击不再按下目标旁边的控件；只取 AX 的 element_index 点击也不再误报需要截图。 | `hitTestElement` 的入参本就是窗口点，改用窗口点换算，不再按截图像素再除一次缩放比例；修复前点击表格行会命中并按下上方列表头。 |
