@@ -332,6 +332,7 @@ public static class OCUWin32 {
 }
 "@
 
+$BM_CLICK = 0x00F5
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
 $WM_LBUTTONDOWN = 0x0201
@@ -609,11 +610,21 @@ function Send-GlobalMouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [str
     }
 }
 
-function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$button, [int]$count, $bounds) {
+function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$button, [int]$count, $bounds, [switch]$OwnedDialog) {
     Assert-CurrentWindowBounds $hwnd $bounds
     if ($button -notin @("", "left", "right", "middle")) { throw "Unsupported posted mouse button '$button'." }
     if ($count -lt 1 -or $count -gt 3) { throw "Click count must be between 1 and 3." }
     $target = [OCUWin32]::ClickTarget($hwnd, $screenX, $screenY)
+    # A native dialog button can ignore posted mouse events but still handle its
+    # button message. ClickTarget has checked the current coordinates and restricted
+    # the recipient to enabled windows within this dialog and process.
+    if ($OwnedDialog -and $count -eq 1 -and $button -in @("", "left") -and
+        $target -ne $hwnd -and [OCUWin32]::ClassName($target) -eq "Button") {
+        if (-not [OCUWin32]::PostMessage($target, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)) {
+            throw "The file dialog button could not be clicked."
+        }
+        return
+    }
     $point = New-Object OCUWin32+POINT
     $point.X = $screenX
     $point.Y = $screenY
@@ -2060,6 +2071,8 @@ try {
 
         switch ($operation.tool) {
             "click" {
+                $ownedDialog = $null -ne $process.ModalOwner -and
+                    $process.WindowClass -eq "#32770" -and $hwnd -eq [IntPtr]$process.MainWindowHandle
                 $clickMethod = [string]$operation.click_method
                 if ([string]::IsNullOrWhiteSpace($clickMethod)) { $clickMethod = "auto" }
 
@@ -2083,7 +2096,7 @@ try {
                         }
                     }
                     if ($null -ne $operation.element) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
-                    Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds
+                    Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds -OwnedDialog:$ownedDialog
                 } elseif ($clickMethod -eq "global") {
                     if (-not (Test-GlobalPointerFallbackEnabled)) {
                         throw "click_method 'global' requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 because it may move the system pointer and change foreground focus"
@@ -2122,7 +2135,7 @@ try {
                         } else {
                             if ($null -ne $operation.element) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
                             if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use accessibility or explicitly enabled global input." }
-                            Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds
+                            Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds -OwnedDialog:$ownedDialog
                         }
                     }
                 } else {

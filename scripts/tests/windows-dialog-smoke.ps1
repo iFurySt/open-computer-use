@@ -88,6 +88,8 @@ try {
     # A fresh Open dialog focuses its File name edit, so use the normal focused typing path.
     $typed = Call-Tool "type_text" @{ text = $upload }
     Assert (-not $typed.isError) "The File name box did not take the path:`n$(Text $typed)"
+    Wait-For { (Read-WindowsFixtureState ($stateFile + ".edit.json")).text -ceq $upload } "the file name edit contains the requested path"
+    Write-Output "The native edit contains the requested path."
     # The shell can expose its Open button as a pane with no stable UI Automation identity.
     # Use the current observed frame to click the button inside the verified dialog.
     $visible = Call-Tool "get_app_state" @{ window_id = [long]$dialog.window_id }
@@ -99,7 +101,11 @@ try {
     $y = [int]$frame[2].Value + [int]$frame[4].Value / 2
     $clicked = Call-Tool "click" @{ x = $x; y = $y; click_method = "app_post" }
     Assert (-not $clicked.isError) "Open was not pressed:`n$(Text $clicked)"
-    Wait-For { (Read-Dialog).result -eq "OK" } "the dialog returns OK"
+    try { Wait-For { (Read-Dialog).result -eq "OK" } "the dialog returns OK" }
+    catch {
+        Write-Output (Text (Call-Tool "get_app_state" @{ include_screenshot = $false }))
+        throw
+    }
     Assert ((Read-Dialog).fileName -eq $upload) "The dialog returned $((Read-Dialog).fileName) instead of $upload"
     Wait-For { (Read-State).ownerEnabled } "the owner is enabled again"
     Write-Output "Path typed and Open pressed: the dialog returned the file."
