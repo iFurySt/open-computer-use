@@ -42,6 +42,22 @@ enum MouseButtonKind: String {
     }
 }
 
+public enum ScrollMode: String, CaseIterable, Sendable {
+    case line
+    case continuous
+}
+
+func parseScrollMode(_ rawValue: String?) throws -> ScrollMode {
+    let normalized = rawValue?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased() ?? ScrollMode.line.rawValue
+    guard let mode = ScrollMode(rawValue: normalized) else {
+        let expected = ScrollMode.allCases.map(\.rawValue).joined(separator: ", ")
+        throw ComputerUseError.invalidArguments("Invalid scroll_mode '\(rawValue ?? "")'. Expected one of: \(expected)")
+    }
+    return mode
+}
+
 enum InputSimulation {
     static let maxKeyboardUnicodeChunkLength = 64
 
@@ -117,24 +133,37 @@ enum InputSimulation {
         )
     }
 
-    static func scrollTargeted(at point: CGPoint, direction: String, pages: Double, pid: pid_t) throws {
-        try requireUsableComputerUseSession()
-        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: wheel1(direction: direction, pages: pages), wheel2: wheel2(direction: direction, pages: pages), wheel3: 0) else {
+    static func makeScrollEvent(
+        at point: CGPoint,
+        direction: String,
+        pages: Double,
+        mode: ScrollMode = .line,
+        source: CGEventSource? = nil
+    ) throws -> CGEvent {
+        let units: CGScrollEventUnit = mode == .continuous ? .pixel : .line
+        let w1 = mode == .continuous ? pixelWheel1(direction: direction, pages: pages) : wheel1(direction: direction, pages: pages)
+        let w2 = mode == .continuous ? pixelWheel2(direction: direction, pages: pages) : wheel2(direction: direction, pages: pages)
+        guard let event = CGEvent(scrollWheelEvent2Source: source, units: units, wheelCount: 2, wheel1: w1, wheel2: w2, wheel3: 0) else {
             throw ComputerUseError.message("Failed to create scroll event.")
         }
-
         event.location = point
+        if mode == .continuous {
+            event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        }
+        return event
+    }
+
+    static func scrollTargeted(at point: CGPoint, direction: String, pages: Double, mode: ScrollMode = .line, pid: pid_t) throws {
+        try requireUsableComputerUseSession()
+        let event = try makeScrollEvent(at: point, direction: direction, pages: pages, mode: mode, source: nil)
         event.postToPid(pid)
         Thread.sleep(forTimeInterval: 0.1)
     }
 
-    static func scrollGlobally(at point: CGPoint, direction: String, pages: Double) throws {
+    static func scrollGlobally(at point: CGPoint, direction: String, pages: Double, mode: ScrollMode = .line) throws {
         try requireUsableComputerUseSession()
-        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: wheel1(direction: direction, pages: pages), wheel2: wheel2(direction: direction, pages: pages), wheel3: 0) else {
-            throw ComputerUseError.message("Failed to create scroll event.")
-        }
-
-        event.location = point
+        let source = mode == .continuous ? CGEventSource(stateID: .hidSystemState) : nil
+        let event = try makeScrollEvent(at: point, direction: direction, pages: pages, mode: mode, source: source)
         event.post(tap: .cghidEventTap)
         Thread.sleep(forTimeInterval: 0.1)
     }
@@ -457,6 +486,28 @@ enum InputSimulation {
 
     private static func scrollWheelDelta(for pages: Double) -> Int32 {
         let rawValue = (12.0 * pages).rounded(.toNearestOrAwayFromZero)
+        let clamped = min(Double(Int32.max), max(1, rawValue))
+        return Int32(clamped)
+    }
+
+    static func pixelWheel1(direction: String, pages: Double) -> Int32 {
+        switch direction {
+        case "up": return scrollPixelDelta(for: pages)
+        case "down": return -scrollPixelDelta(for: pages)
+        default: return 0
+        }
+    }
+
+    static func pixelWheel2(direction: String, pages: Double) -> Int32 {
+        switch direction {
+        case "left": return scrollPixelDelta(for: pages)
+        case "right": return -scrollPixelDelta(for: pages)
+        default: return 0
+        }
+    }
+
+    static func scrollPixelDelta(for pages: Double) -> Int32 {
+        let rawValue = (420.0 * pages).rounded(.toNearestOrAwayFromZero)
         let clamped = min(Double(Int32.max), max(1, rawValue))
         return Int32(clamped)
     }
