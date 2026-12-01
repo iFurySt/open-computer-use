@@ -12,14 +12,14 @@ public struct UISettleConfig: Equatable, Sendable {
     public static let defaults = UISettleConfig(
         pollInterval: 0.03,
         stableDuration: 0.15,
-        noChangeTimeout: 0.50,
+        noChangeTimeout: 0.25,
         maxTimeout: 2.50
     )
 
     public init(
         pollInterval: TimeInterval = 0.03,
         stableDuration: TimeInterval = 0.15,
-        noChangeTimeout: TimeInterval = 0.50,
+        noChangeTimeout: TimeInterval = 0.25,
         maxTimeout: TimeInterval = 2.50
     ) {
         self.pollInterval = max(0.005, pollInterval)
@@ -54,14 +54,17 @@ public struct UISettleElementSummary: Equatable, Sendable {
     }
 }
 
-/// Event-driven and signature-based UI settle detector.
+/// Event-driven (`AXObserver`) and structural-signature UI settle detector.
 ///
 /// Replaces blind `Thread.sleep` waits with structural stability detection:
-/// - Digit-only changes (clocks, timers, counters) and rotating search placeholders are normalized
-///   out of the signature so live-updating screens settle cleanly.
-/// - Loading indicators (`AXProgressIndicator`, `AXBusyIndicator`, "Loading...") keep waiting until
-///   they clear or `maxTimeout` is reached.
-/// - Returns immediately once the UI changes and holds structurally stable for `stableDuration`.
+/// - Subscribes to macOS `AXObserver` structural notifications (`AXLayoutChanged`, `AXCreated`,
+///   `AXUIElementDestroyed`, `AXFocusedWindowChanged`, `AXWindowCreated`, `AXTitleChanged`)
+///   so real UI mutations wake the wait immediately.
+/// - Normalizes clock/timer timestamps (`12:45:03` -> `##:##:##`) and rotating search placeholders
+///   (`Search 'pizza'` -> `Search`), while preserving meaningful numeric UI changes (`Page 1` -> `Page 2`,
+///   calculator outputs, item counts).
+/// - Uses bounded BFS (depth ≤ 5, max 120 visited nodes) in `liveProbe` so mutations and
+///   `AXProgressIndicator`/`AXBusyIndicator` nested inside WebViews/Electron/scroll views are seen.
 public enum UISettleDetector {
     public static func isEnabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         guard let raw = environment["OPEN_COMPUTER_USE_EVENT_SETTLE"]?
@@ -72,14 +75,15 @@ public enum UISettleDetector {
         return ["1", "true", "yes", "on"].contains(raw)
     }
 
-    /// Normalizes a label so volatile counters/clocks ("12:45:03" -> "##:##:##") and rotating
-    /// search hints ("Search 'pizza'" -> "Search") do not masquerade as structural UI changes.
+    /// Normalizes only clock/timer patterns and rotating search hints, preserving genuine numeric
+    /// transitions such as pagination (`Page 1` vs `Page 2`), item counts, and calculator results.
     public static func steadyLabel(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.range(of: "^search\\s+['\"“].*['\"”]$", options: [.regularExpression, .caseInsensitive]) != nil {
             return "Search"
         }
-        s = s.replacingOccurrences(of: "\\d", with: "#", options: .regularExpression)
+        // Normalize HH:MM:SS and HH:MM timestamps (clocks, stopwatches, uptime)
+        s = s.replacingOccurrences(of: "\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b", with: "##:##", options: .regularExpression)
         return s
     }
 
@@ -135,8 +139,8 @@ public enum UISettleDetector {
 
             sleep(config.pollInterval)
             polls += 1
-            let t = now()
             let sample = probe()
+            let t = now()
 
             if sample.signature != lastSignature {
                 lastSignature = sample.signature
@@ -172,8 +176,71 @@ public enum UISettleDetector {
         }
     }
 
-    /// Lightweight live macOS AX probe for a process's focused window title and top-level child count/roles.
-    static func liveProbe(pid: pid_t) -> (signature: String, isLoading: Bool) {
+    private final class ObserverState {
+        var eventCount: Int = 0
+    }
+
+    /// Event-driven macOS settle using `AXObserver` structural notifications pumped on the current
+    /// `CFRunLoop`, combined with bounded BFS `liveProbe` for loading-overlay & structural stability checks.
+    public static func waitForAppSettle(
+        pid: pid_t,
+        initialSignature: String? = nil,
+        config: UISettleConfig = .defaults
+    ) -> UISettleOutcome {
+        let app = AXUIElementCreateApplication(pid)
+        let state = ObserverState()
+        var observer: AXObserver?
+        let refcon = Unmanaged.passUnretained(state).toOpaque()
+        let callback: AXObserverCallback = { _, _, _, userData in
+            guard let userData else { return }
+            Unmanaged<ObserverState>.fromOpaque(userData).takeUnretainedValue().eventCount += 1
+        }
+        var addedToRunLoop = false
+        if AXObserverCreate(pid, callback, &observer) == .success, let obs = observer {
+            let notifications: [CFString] = [
+                kAXLayoutChangedNotification as CFString,
+                kAXCreatedNotification as CFString,
+                kAXUIElementDestroyedNotification as CFString,
+                kAXFocusedWindowChangedNotification as CFString,
+                kAXWindowCreatedNotification as CFString,
+                kAXTitleChangedNotification as CFString,
+            ]
+            for name in notifications {
+                _ = AXObserverAddNotification(obs, app, name, refcon)
+            }
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            addedToRunLoop = true
+        }
+        defer {
+            if addedToRunLoop, let obs = observer {
+                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            }
+        }
+
+        let baseline = initialSignature ?? liveProbe(pid: pid).signature
+        var lastEventCount = state.eventCount
+
+        return waitUntilSettled(
+            initialSignature: baseline,
+            config: config,
+            sleep: { interval in
+                _ = CFRunLoopRunInMode(.defaultMode, interval, true)
+            },
+            probe: {
+                let sample = liveProbe(pid: pid)
+                if state.eventCount != lastEventCount {
+                    lastEventCount = state.eventCount
+                    // Include observer event token when structural AX notifications fired
+                    return ("\(sample.signature)#ev\(lastEventCount)", sample.isLoading)
+                }
+                return sample
+            }
+        )
+    }
+
+    /// Bounded BFS (depth ≤ 5, max 120 visited nodes) macOS AX probe so nested mutations and
+    /// `AXProgressIndicator`/`AXBusyIndicator` inside WebViews, Electron, and scroll views are detected.
+    static func liveProbe(pid: pid_t, maxDepth: Int = 5, maxVisited: Int = 120) -> (signature: String, isLoading: Bool) {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.2)
         var winRef: CFTypeRef?
@@ -187,22 +254,35 @@ public enum UISettleDetector {
         _ = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef)
         let title = titleRef as? String
 
-        var childrenRef: CFTypeRef?
-        _ = AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &childrenRef)
-        let children = (childrenRef as? [AXUIElement]) ?? []
         var summaries: [UISettleElementSummary] = []
-        let attrs = [kAXRoleAttribute, kAXTitleAttribute, kAXPositionAttribute] as CFArray
-        for child in children.prefix(40) {
+        let attrs = [kAXRoleAttribute, kAXTitleAttribute, kAXPositionAttribute, kAXChildrenAttribute] as CFArray
+        var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        var head = 0
+        var visited = 0
+
+        while head < queue.count, visited < maxVisited {
+            let (node, depth) = queue[head]
+            head += 1
+            visited += 1
+
             var vals: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(child, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &vals) == .success,
-                  let got = vals as? [Any], got.count == 3 else { continue }
+            guard AXUIElementCopyMultipleAttributeValues(node, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &vals) == .success,
+                  let got = vals as? [Any], got.count == 4 else { continue }
+
             let role = got[0] as? String ?? ""
             let label = got[1] as? String ?? ""
             var origin = CGPoint.zero
             if CFGetTypeID(got[2] as CFTypeRef) == AXValueGetTypeID() {
                 _ = AXValueGetValue(got[2] as! AXValue, .cgPoint, &origin)
             }
-            summaries.append(UISettleElementSummary(role: role, label: label, origin: origin))
+            if depth > 0 {
+                summaries.append(UISettleElementSummary(role: role, label: label, origin: origin))
+            }
+            if depth < maxDepth, let children = got[3] as? [AXUIElement] {
+                for child in children.prefix(24) {
+                    queue.append((child, depth + 1))
+                }
+            }
         }
         return (signature(windowTitle: title, elements: summaries), looksLoading(elements: summaries))
     }

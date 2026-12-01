@@ -3,7 +3,7 @@ import XCTest
 @testable import OpenComputerUseKit
 
 final class UISettleDetectorTests: XCTestCase {
-    func testSteadyLabelNormalizesClocksAndRotatingSearchPlaceholders() {
+    func testSteadyLabelNormalizesClocksAndSearchHintsWhilePreservingNumbers() {
         XCTAssertEqual(
             UISettleDetector.steadyLabel("12:45:03"),
             UISettleDetector.steadyLabel("12:45:04")
@@ -12,9 +12,14 @@ final class UISettleDetectorTests: XCTestCase {
             UISettleDetector.steadyLabel("Search 'pizza'"),
             UISettleDetector.steadyLabel("Search 'sushi'")
         )
+        // Genuine numeric transitions (pagination, calculator, counters) MUST remain distinct
+        XCTAssertNotEqual(
+            UISettleDetector.steadyLabel("Page 1"),
+            UISettleDetector.steadyLabel("Page 2")
+        )
         XCTAssertNotEqual(
             UISettleDetector.steadyLabel("Cart (1)"),
-            UISettleDetector.steadyLabel("Checkout")
+            UISettleDetector.steadyLabel("Cart (2)")
         )
     }
 
