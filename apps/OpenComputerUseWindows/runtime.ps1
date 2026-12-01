@@ -332,6 +332,7 @@ public static class OCUWin32 {
 }
 "@
 
+$BM_CLICK = 0x00F5
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
 $WM_LBUTTONDOWN = 0x0201
@@ -609,11 +610,21 @@ function Send-GlobalMouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [str
     }
 }
 
-function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$button, [int]$count, $bounds) {
+function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$button, [int]$count, $bounds, [switch]$OwnedDialog) {
     Assert-CurrentWindowBounds $hwnd $bounds
     if ($button -notin @("", "left", "right", "middle")) { throw "Unsupported posted mouse button '$button'." }
     if ($count -lt 1 -or $count -gt 3) { throw "Click count must be between 1 and 3." }
     $target = [OCUWin32]::ClickTarget($hwnd, $screenX, $screenY)
+    # A native dialog button can ignore posted mouse events but still handle its
+    # button message. ClickTarget has checked the current coordinates and restricted
+    # the recipient to enabled windows within this dialog and process.
+    if ($OwnedDialog -and $count -eq 1 -and $button -in @("", "left") -and
+        $target -ne $hwnd -and [OCUWin32]::ClassName($target) -eq "Button") {
+        if (-not [OCUWin32]::PostMessage($target, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)) {
+            throw "The file dialog button could not be clicked."
+        }
+        return
+    }
     $point = New-Object OCUWin32+POINT
     $point.X = $screenX
     $point.Y = $screenY
@@ -859,7 +870,7 @@ function Assert-InputAllowed($process) {
     }
 }
 
-function Resolve-App([string]$query, [switch]$NoLaunch) {
+function Resolve-App([string]$query, [switch]$NoLaunch, [switch]$SkipModal) {
     $normalized = $query.Trim()
     if ([string]::IsNullOrWhiteSpace($normalized)) { throw "app query must not be empty" }
     $processQuery = $normalized
@@ -887,6 +898,7 @@ function Resolve-App([string]$query, [switch]$NoLaunch) {
         }
     }
     if ($null -ne $match) {
+        if ($SkipModal) { return $match }
         return (Resolve-ModalWindow $match)
     }
 
@@ -956,24 +968,28 @@ function Get-TaskbarWindows($windows) {
     }
 }
 
-# Follow disabled owners through nested modal dialogs, bounded even if providers race or cycle.
+# Follow disabled owners through nested modal dialogs. A cross-process hop
+# requires a unique, directly owned standard dialog on this desktop.
 function Resolve-ModalWindow($match) {
+    if ($match.Enabled) { return $match }
+    $root = $match
     $seen = @{}
-    $windows = @([OCUWin32]::TopLevelWindows())
+    $windows = @(Get-AppWindows -IncludeOwned)
     for ($depth = 0; -not $match.Enabled; $depth++) {
         $key = [long]$match.MainWindowHandle
         if ($depth -ge 32 -or $seen.ContainsKey($key)) { throw "Modal window chain changed; observe the app again." }
         $seen[$key] = $true
-        $dialog = $windows | Where-Object {
-            $_.Owner -eq $match.MainWindowHandle -and $_.ProcessId -eq $match.Id
-        } | Select-Object -First 1
+        $children = @($windows | Where-Object { $_.Owner -eq $key })
+        $dialog = $children | Where-Object Id -eq $match.Id | Select-Object -First 1
+        if ($null -eq $dialog -and $match.Id -eq $root.Id) {
+            $standardDialogs = @($children | Where-Object { $_.WindowClass -eq "#32770" -and -not $_.Hosted })
+            if ($standardDialogs.Count -eq 1) { $dialog = $standardDialogs[0] }
+        }
         if ($null -eq $dialog) { break }
-        $match.MainWindowHandle = $dialog.Handle
-        $match.MainWindowTitle = $dialog.Title
-        $match.Enabled = $dialog.Enabled
-        $match.Hosted = [bool]$dialog.Hosted
-        $match.HostProcessId = [int]$dialog.HostProcessId
-        $match.ContentWindowHandle = [long]$dialog.ContentHandle
+        $match = $dialog
+    }
+    if ($match.Id -ne $root.Id) {
+        $match | Add-Member -NotePropertyName ModalOwner -NotePropertyValue $root -Force
     }
     return $match
 }
@@ -1011,9 +1027,11 @@ function Get-AppWindows([switch]$IncludeOwned) {
 function Resolve-WindowById([string]$query, [long]$windowId) {
     $window = Get-AppWindows -IncludeOwned | Where-Object { [long]$_.MainWindowHandle -eq $windowId } | Select-Object -First 1
     if ($null -eq $window) { throw "windowNotFound($windowId): the window is closed or hidden. Run list_windows again." }
-    $app = Resolve-App $query -NoLaunch
-    if ($window.Id -ne $app.Id) { throw "Window $windowId belongs to $($window.ProcessName) (pid $($window.Id)), not '$query'." }
-    return $window
+    $app = Resolve-App $query -NoLaunch -SkipModal
+    if ($window.Id -eq $app.Id) { return $window }
+    $modal = Resolve-ModalWindow $app
+    if ([long]$modal.MainWindowHandle -eq $windowId -and $modal.Id -eq $window.Id) { return $modal }
+    throw "Window $windowId belongs to $($window.ProcessName) (pid $($window.Id)), not '$query'."
 }
 
 # Windows the user just opened over an app: its menus, dropdown lists, tool windows and other popups. They are
@@ -1065,14 +1083,16 @@ function Get-PopupWindows($process) {
 
 function List-Windows([string]$query) {
     $entries = New-Object System.Collections.Generic.List[object]
-    $pidFilter = (Resolve-App $query -NoLaunch).Id
+    $app = Resolve-App $query -NoLaunch -SkipModal
+    $modal = Resolve-ModalWindow $app
     $windows = @(Get-AppWindows -IncludeOwned)
     $taskbars = @{}
     foreach ($taskbar in @(Get-TaskbarWindows @($windows | Where-Object { $_.Owner -eq 0 }))) {
         $taskbars[[long]$taskbar.MainWindowHandle] = $taskbar.TaskbarName
     }
     foreach ($window in $windows) {
-        if ($window.Id -ne $pidFilter) { continue }
+        if ($window.Id -ne $app.Id -and
+            ($window.Id -ne $modal.Id -or $window.MainWindowHandle -ne $modal.MainWindowHandle)) { continue }
         $isPopup = Test-PopupWindow $window
         $handle = [long]$window.MainWindowHandle
         $frame = if ($isPopup) { Get-VisiblePopupFrame ([IntPtr]$handle) } else { Get-CapturableWindowFrame ([IntPtr]$handle) }
@@ -2027,6 +2047,7 @@ try {
             throw "Target process/window changed; run get_app_state before acting."
         }
         if ($process.Enabled -eq $false) { throw "Target window is disabled and no active modal window was found; observe the app again before input." }
+        if ($null -ne $process.ModalOwner) { Assert-InputAllowed $process.ModalOwner }
         Assert-InputAllowed $process
         # Before anything is sent: input posted to a hung window waits in its queue and lands whenever it recovers.
         Assert-WindowResponds $hwnd $process.ProcessName
@@ -2050,6 +2071,8 @@ try {
 
         switch ($operation.tool) {
             "click" {
+                $ownedDialog = $null -ne $process.ModalOwner -and
+                    $process.WindowClass -eq "#32770" -and $hwnd -eq [IntPtr]$process.MainWindowHandle
                 $clickMethod = [string]$operation.click_method
                 if ([string]::IsNullOrWhiteSpace($clickMethod)) { $clickMethod = "auto" }
 
@@ -2073,7 +2096,7 @@ try {
                         }
                     }
                     if ($null -ne $operation.element) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
-                    Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds
+                    Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds -OwnedDialog:$ownedDialog
                 } elseif ($clickMethod -eq "global") {
                     if (-not (Test-GlobalPointerFallbackEnabled)) {
                         throw "click_method 'global' requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 because it may move the system pointer and change foreground focus"
@@ -2112,7 +2135,7 @@ try {
                         } else {
                             if ($null -ne $operation.element) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
                             if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use accessibility or explicitly enabled global input." }
-                            Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds
+                            Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds -OwnedDialog:$ownedDialog
                         }
                     }
                 } else {
