@@ -73,7 +73,7 @@ func TestDismissedPromptAsksAgain(t *testing.T) {
 	svc, asked, _ := approvalService(t, func() (map[string]any, error) { return map[string]any{"action": "decline"}, nil })
 	svc.callTool("get_app_state", map[string]any{"app": "fixture"})
 	result := svc.callTool("get_app_state", map[string]any{"app": "fixture"})
-	if !result.IsError || !strings.Contains(result.Content[0].Text, "dismissed") || *asked != 2 {
+	if !result.IsError || !strings.Contains(result.Content[0].Text, "dismissed") || !strings.Contains(result.Content[0].Text, "approved-apps.txt") || *asked != 2 {
 		t.Fatalf("dismissed prompt: asked %d, %#v", *asked, result)
 	}
 	svc.approvals.ask = func(string, map[string]any) (map[string]any, error) { return nil, errClientRequestTimedOut }
