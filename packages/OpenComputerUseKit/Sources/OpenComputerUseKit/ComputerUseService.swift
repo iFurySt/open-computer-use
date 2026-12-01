@@ -1435,7 +1435,8 @@ public final class ComputerUseService {
                 guard let id = snapshot.targetWindowID, latest?.targetWindowID == id,
                       latest?.windowBound == snapshot.windowBound,
                       !snapshot.app.runningApplication.isTerminated,
-                      (SnapshotBuilder.windowInfo(id)?[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == snapshot.app.pid else {
+                      let window = snapshot.windowElement,
+                      SnapshotBuilder.isCurrentWindow(id, expected: window, app: snapshot.app) else {
                     throw ComputerUseError.stateUnavailable("The observed window changed or closed. Run get_app_state again.")
                 }
             }

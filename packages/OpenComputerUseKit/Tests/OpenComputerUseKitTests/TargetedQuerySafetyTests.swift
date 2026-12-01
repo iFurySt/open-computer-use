@@ -24,13 +24,11 @@ final class TargetedQuerySafetyTests: XCTestCase {
             XCTAssertTrue(result.isError)
             XCTAssertTrue(result.primaryText?.contains("window_id") == true, "\(value)")
         }
-        guard LockedUseSession.current().state == .unlocked else {
-            throw XCTSkip("Requires a completed unlocked console session")
+        // Exercise the running-only resolver without depending on the host's Broker installation.
+        XCTAssertThrowsError(try AppDiscovery.resolveRunning("NoSuchReviewApp", applications: [])) { error in
+            guard case .appNotFound(let query) = error as? ComputerUseError else { return XCTFail("\(error)") }
+            XCTAssertEqual(query, "NoSuchReviewApp")
         }
-        // list_windows resolves running apps only: an absent app is reported, never launched.
-        let absent = dispatcher.callToolAsResult(name: "list_windows", arguments: ["app": "NoSuchReviewApp"])
-        XCTAssertTrue(absent.isError)
-        XCTAssertEqual(absent.primaryText, "appNotFound(\"NoSuchReviewApp\")")
     }
 
     func testANamedWindowIsThatWindowOrAnErrorNeverAnother() throws {

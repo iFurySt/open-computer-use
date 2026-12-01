@@ -2631,6 +2631,15 @@ extension SnapshotBuilder {
     }
 
     /// The window server's description of one window, nil once it is gone.
+    static func isCurrentWindow(_ id: CGWindowID, expected: AXUIElement, app: RunningAppDescriptor) -> Bool {
+        guard let info = windowInfo(id),
+              (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.pid else { return false }
+        let appElement = AXUIElementCreateApplication(app.pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.1)
+        guard let current = try? namedWindow(id, app: app, appElement: appElement) else { return false }
+        return CFEqual(current, expected)
+    }
+
     static func windowInfo(_ windowID: CGWindowID) -> [String: Any]? {
         (CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]])?.first
     }
