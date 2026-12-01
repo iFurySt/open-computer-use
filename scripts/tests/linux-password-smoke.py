@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Real GTK password observations on a private Xvfb/D-Bus desktop; fake secrets only."""
 import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -56,47 +55,24 @@ def fixture(version):
 
 
 def main(args):
-    spec = importlib.util.spec_from_file_location("runtime", args.runtime)
-    runtime = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runtime)
     for version in ("3", "4"):
         process = subprocess.Popen([sys.executable, __file__, "--fixture", version])
         try:
             deadline = time.monotonic() + 20
             while True:
-                try:
-                    snapshot = runtime.build_snapshot(str(process.pid), include_screenshot=False, text_limit=None)
-                    encoded = json.dumps(snapshot)
-                    assert PUBLIC in encoded, "ordinary field missing"
-                    assert "password" in encoded.lower(), "password field missing"
-                    break
-                except Exception:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(.1)
-            if args.native:
+                # The password entry is focused with its whole text selected, so the value, the selection and the
+                # focus summary would each carry the secret if any of them leaked.
                 response = subprocess.run([args.native, "call", "get_app_state", "--args",
                     json.dumps({"app": str(process.pid), "include_screenshot": False, "text_limit": "max"})],
                     capture_output=True, text=True, timeout=40)
-                assert response.returncode == 0, response.stderr + response.stdout
-                assert SECRET not in response.stdout and PUBLIC in response.stdout, "native output filter failed"
-                print("GTK%s native CLI response: ordinary text present, password withheld" % version)
-            leaked = SECRET in encoded
-            if args.expect_leak and version == "4":
-                assert leaked, "baseline did not reproduce GTK4 leak on this toolkit version"
-            else:
-                assert not leaked, "password entered snapshot"
-            print("GTK%s complete snapshot: ordinary text present, password %s" % (version, "LEAK reproduced" if leaked else "withheld"))
-            app = runtime.resolve_app(str(process.pid))
-            _, window = runtime.main_window(app)
-            secret_node = runtime.find_first(window, runtime.is_password) if hasattr(runtime, "is_password") else None
-            if secret_node is not None:
-                with_interface = runtime.supports_interface(secret_node, "Text")
-                assert with_interface, "password fixture has no Text interface"
-                # Check selected text directly as well: GTK versions differ in whether focus is exposed.
-                details = runtime.focus_details(window)
-                assert SECRET not in json.dumps(details)
-                print("GTK%s focus summary: %s" % (version, details[0]))
+                if response.returncode == 0 and PUBLIC in response.stdout:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(response.stderr + response.stdout)
+                time.sleep(.1)
+            assert "password text" in response.stdout, "password field missing"
+            assert SECRET not in response.stdout, "password entered the snapshot"
+            print("GTK%s native snapshot: ordinary text present, password field listed, its value, selection and focus withheld" % version)
         finally:
             process.terminate()
             try:
@@ -108,12 +84,12 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", choices=("3", "4"))
-    parser.add_argument("--runtime", default="apps/OpenComputerUseLinux/runtime.py")
     parser.add_argument("--native")
-    parser.add_argument("--expect-leak", action="store_true")
     args = parser.parse_args()
     if args.fixture:
         fixture(args.fixture)
+    elif not args.native:
+        parser.error("--native is required")
     else:
         with tempfile.TemporaryDirectory(prefix="ocu-password-runtime-") as directory:
             os.environ.setdefault("XDG_RUNTIME_DIR", directory)

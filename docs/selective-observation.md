@@ -41,7 +41,6 @@ macOS / Linux 下的 JS 动作已默认关闭自动回读；`getAXState()` 本�
 
 ```sh
 swift test
-python3 apps/OpenComputerUseLinux/runtime_test.py
 (cd apps/OpenComputerUseLinux && go test ./...)
 (cd apps/OpenComputerUseWindows && go test ./...)
 node --test scripts/node-repl/*.test.mjs
