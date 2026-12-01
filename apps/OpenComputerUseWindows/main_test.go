@@ -404,7 +404,7 @@ func TestWindowsCoordinateActionsRequireUsableScreenshot(t *testing.T) {
 
 func TestWindowsRuntimeFiltersUncapturableWindows(t *testing.T) {
 	for _, snippet := range []string{
-		"$MinimumScreenshotDimension = 64",
+		"$MinimumScreenshotDimension = 24",
 		"$MinimumScreenshotArea = 20000",
 		"[OCUWin32]::IsWindowVisible($hwnd)",
 		"[OCUWin32]::IsIconic($hwnd)",
