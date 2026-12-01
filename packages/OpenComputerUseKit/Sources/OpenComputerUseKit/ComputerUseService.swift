@@ -737,7 +737,7 @@ public final class ComputerUseService {
             return .text("ok")
         }
 
-        return snapshotResult(for: try refreshSnapshot(for: query, recoveryPolicy: recoveryPolicy), style: .actionResult)
+        return snapshotResult(for: try refreshBoundSnapshot(for: query, recoveryPolicy: recoveryPolicy), style: .actionResult)
     }
 
     public func listApps() -> ToolCallResult {
@@ -748,21 +748,28 @@ public final class ComputerUseService {
         )
     }
 
+    /// The windows of an already-running app, without launching, activating or raising it.
+    public func listWindows(app query: String) throws -> [[String: Any]] {
+        try requireUsableComputerUseSession()
+        return try SnapshotBuilder.listWindows(for: AppDiscovery.resolveRunning(query))
+    }
+
     public func getAppState(
         app query: String,
         textLimit: SnapshotTextLimit = .defaults,
         treeLimits: AccessibilityTreeLimits = .defaults,
         windowPlacement: WindowPlacement = .keep,
-        observation: SnapshotObservationOptions = .defaults
+        observation: SnapshotObservationOptions = .defaults,
+        windowID: CGWindowID? = nil
     ) throws -> ToolCallResult {
         if windowPlacement == .agentDisplay { try VirtualDisplayConfig.current.requireEnabled() }
         try observation.validate()
         guard windowPlacement != .keep else {
-            return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation), style: .fullState)
+            return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation, windowID: windowID), style: .fullState)
         }
 
         // Explicit placements never activate or raise; they only move the frame.
-        let snapshot = try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation)
+        let snapshot = try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, windowID: windowID)
         guard snapshot.mode != .fixture else {
             throw ComputerUseError.message("window_placement '\(windowPlacement.rawValue)' is not supported for fixture apps")
         }
@@ -789,7 +796,7 @@ public final class ComputerUseService {
             break
         }
 
-        return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation), style: .fullState)
+        return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, windowID: windowID), style: .fullState)
     }
 
     public func click(
@@ -874,7 +881,7 @@ public final class ComputerUseService {
                         button: button,
                         clickCount: clickCount,
                         includeNearbyHitTesting: true,
-                        allowActivationFallback: true
+                        allowActivationFallback: !snapshot.windowBound
                     )) {
                         try performNonAXClickFallback(
                             at: targetPoint,
@@ -891,7 +898,7 @@ public final class ComputerUseService {
                         button: button,
                         clickCount: clickCount,
                         includeNearbyHitTesting: true,
-                        allowActivationFallback: true
+                        allowActivationFallback: !snapshot.windowBound
                     ) else {
                         throw ComputerUseError.message(
                             "click_method 'accessibility' could not click element_index=\(elementIndex)"
@@ -1100,7 +1107,7 @@ public final class ComputerUseService {
             let target = try skyKeyTarget(for: snapshot)
             try InputSimulation.typeTextWithSkyLight(text, windowID: target.windowID, pid: target.pid)
             return snapshotResult(
-                for: try refreshSnapshot(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: keyMethod)),
+                for: try refreshBoundSnapshot(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: keyMethod)),
                 style: .actionResult
             )
         }
@@ -1109,6 +1116,12 @@ public final class ComputerUseService {
         // ⌘L) moves it, and text meant for the sheet went into the document under it.
         guard let focused = Self.focusedElement(pid: snapshot.app.pid) else {
             throw ComputerUseError.stateUnavailable("type_text could not read the app's current focused element. Focus a text entry area and try again.")
+        }
+        try requireBoundKeyboardFocus(snapshot)
+        if snapshot.windowBound {
+            guard let window = snapshot.windowElement, SnapshotBuilder.belongsToWindow(focused, window: window) else {
+                throw ComputerUseError.stateUnavailable("The focused element belongs to another window. Focus the observed window or use key_method 'sky_key'.")
+            }
         }
         if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.app.pid) {
             pauseBeforeReadBack(0.1)
@@ -1146,13 +1159,22 @@ public final class ComputerUseService {
             let target = try skyKeyTarget(for: snapshot)
             try InputSimulation.pressKeyWithSkyLight(key, windowID: target.windowID, pid: target.pid)
             return snapshotResult(
-                for: try refreshSnapshot(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: keyMethod)),
+                for: try refreshBoundSnapshot(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: keyMethod)),
                 style: .actionResult
             )
         }
 
+        try requireBoundKeyboardFocus(snapshot)
         try InputSimulation.pressKey(key, pid: snapshot.app.pid)
         return try actionResult(for: query)
+    }
+
+    private func requireBoundKeyboardFocus(_ snapshot: AppSnapshot) throws {
+        guard snapshot.windowBound else { return }
+        guard let target = snapshot.targetWindowID,
+              SnapshotBuilder.focusedWindowID(pid: snapshot.app.pid) == target else {
+            throw ComputerUseError.stateUnavailable("The observed window does not hold keyboard focus. Focus it or use key_method 'sky_key'.")
+        }
     }
 
     private func requireAutoKeyMethodForFixture(_ keyMethod: KeyMethod) throws {
@@ -1408,6 +1430,16 @@ public final class ComputerUseService {
                     throw error
                 }
             }
+            let latest = snapshotsByApp[String(snapshot.app.pid)]
+            if snapshot.windowBound || latest?.windowBound == true {
+                guard let id = snapshot.targetWindowID, latest?.targetWindowID == id,
+                      latest?.windowBound == snapshot.windowBound,
+                      !snapshot.app.runningApplication.isTerminated,
+                      let window = snapshot.windowElement,
+                      SnapshotBuilder.isCurrentWindow(id, expected: window, app: snapshot.app) else {
+                    throw ComputerUseError.stateUnavailable("The observed window changed or closed. Run get_app_state again.")
+                }
+            }
             return snapshot
         }
 
@@ -1423,19 +1455,36 @@ public final class ComputerUseService {
         textLimit: SnapshotTextLimit = .defaults,
         treeLimits: AccessibilityTreeLimits = .defaults,
         recoveryPolicy: SnapshotRecoveryPolicy = .allowActivation,
-        observation: SnapshotObservationOptions = .defaults
+        observation: SnapshotObservationOptions = .defaults,
+        windowID: CGWindowID? = nil
     ) throws -> AppSnapshot {
-        let app = try AppDiscovery.resolve(query)
+        let app = try windowID == nil ? AppDiscovery.resolve(query) : AppDiscovery.resolveRunning(query)
         let snapshot = try SnapshotBuilder.build(
             for: app,
             textLimit: textLimit,
             treeLimits: treeLimits,
             recoveryPolicy: recoveryPolicy,
-            observation: observation
+            observation: observation,
+            windowID: windowID
         )
 
         rememberSnapshot(snapshot, for: query)
         return snapshot
+    }
+
+    /// A follow-up read: the window get_app_state bound with window_id, or the app's key window
+    /// when none is bound or the bound one has closed (an action can close it). A bound window that
+    /// is still there but cannot be read is an error, not the key window's state in its place.
+    private func refreshBoundSnapshot(for query: String, recoveryPolicy: SnapshotRecoveryPolicy) throws -> AppSnapshot {
+        if let snapshot = snapshotsByApp[query.lowercased()],
+           snapshot.windowBound, let windowID = snapshot.targetWindowID {
+            do {
+                return try refreshSnapshot(for: query, recoveryPolicy: recoveryPolicy, windowID: windowID)
+            } catch where SnapshotBuilder.windowInfo(windowID) == nil {
+                // The bound window closed; read the key window below.
+            }
+        }
+        return try refreshSnapshot(for: query, recoveryPolicy: recoveryPolicy)
     }
 
     func rememberSnapshot(_ snapshot: AppSnapshot, for query: String) {
@@ -1920,6 +1969,11 @@ public final class ComputerUseService {
             return nil
         }
 
+        if snapshot.windowBound {
+            guard let window = snapshot.windowElement, SnapshotBuilder.belongsToWindow(hitElement, window: window) else {
+                return nil
+            }
+        }
         let rawActions = copyActions(for: hitElement) ?? []
         return ElementRecord(
             index: -1,
@@ -2598,6 +2652,9 @@ public final class ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
+        guard !snapshot.windowBound else {
+            throw ComputerUseError.stateUnavailable("Window-scoped scroll requires an accessibility scroll action on the observed window.")
+        }
         let eventPoint = inputEventPoint(fromScreenStatePoint: point)
 
         if globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) {
@@ -2620,6 +2677,9 @@ public final class ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws -> DragDeliveryPath {
+        guard !snapshot.windowBound else {
+            throw ComputerUseError.stateUnavailable("Drag cannot be addressed to a specific window. Refresh app state without window_id to use drag.")
+        }
         let eventStart = inputEventPoint(fromScreenStatePoint: start)
         let eventEnd = inputEventPoint(fromScreenStatePoint: end)
         let path = dragDeliveryPath(environment: ProcessInfo.processInfo.environment)
@@ -2647,6 +2707,9 @@ public final class ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
+        guard !snapshot.windowBound else {
+            throw ComputerUseError.stateUnavailable("Accessibility could not click the observed window. Use click_method 'sky_click' for a window-scoped left click.")
+        }
         let eventPoint = inputEventPoint(fromScreenStatePoint: point)
 
         if globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) {
@@ -2686,6 +2749,9 @@ public final class ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
+        if snapshot.windowBound, method != .skyClick {
+            throw ComputerUseError.stateUnavailable("Use click_method 'sky_click' for a mouse event addressed to a specific window.")
+        }
         let eventPoint = inputEventPoint(fromScreenStatePoint: point)
 
         switch method {
