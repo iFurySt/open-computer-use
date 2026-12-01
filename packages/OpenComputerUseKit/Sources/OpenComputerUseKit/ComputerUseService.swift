@@ -806,7 +806,8 @@ public final class ComputerUseService {
         y: Double?,
         clickCount: Int,
         mouseButton: String,
-        clickMethod: ClickMethod = .auto
+        clickMethod: ClickMethod = .auto,
+        confirmedLabel: String? = nil
     ) throws -> ToolCallResult {
         try validateClickMethod(
             clickMethod,
@@ -860,10 +861,11 @@ public final class ComputerUseService {
             let record = try lookupElement(snapshot: snapshot, index: elementIndex)
             let safetyPoint = record.localFrame.map { CGPoint(x: $0.midX, y: $0.midY) }
             if case .block(let reason, _) = ActionSafetyGuard.evaluateClick(
-                targetLabel: record.title ?? record.value,
+                targetLabel: ActionSafetyGuard.label(of: record),
                 targetIndex: record.index,
                 localPoint: safetyPoint,
-                candidates: ActionSafetyGuard.candidates(from: snapshot)
+                candidates: ActionSafetyGuard.candidates(from: snapshot),
+                confirmedLabel: confirmedLabel
             ) {
                 throw ComputerUseError.message(reason)
             }
@@ -933,6 +935,15 @@ public final class ComputerUseService {
         } else if let x, let y {
             let screenshotPoint = CGPoint(x: x, y: y)
             let point = try screenshotPixelToWindowPointInSnapshot(snapshot: snapshot, point: screenshotPoint)
+            if case .block(let reason, _) = ActionSafetyGuard.evaluateClick(
+                targetLabel: nil,
+                targetIndex: nil,
+                localPoint: point,
+                candidates: ActionSafetyGuard.candidates(from: snapshot),
+                confirmedLabel: confirmedLabel
+            ) {
+                throw ComputerUseError.message(reason)
+            }
             let targetPoint = try windowPointToGlobalPoint(snapshot: snapshot, point: point)
             let cursorTarget = makeVisualCursorTarget(
                 at: targetPoint,
@@ -1112,6 +1123,12 @@ public final class ComputerUseService {
 
         if text.isEmpty { return try actionResult(for: query) }
 
+        if ActionSafetyGuard.isEnabled(),
+           let focused = Self.focusedElement(pid: snapshot.app.pid),
+           case .block(let reason, _) = ActionSafetyGuard.evaluateTextWrite(subrole: ActionSafetyGuard.subrole(of: focused)) {
+            throw ComputerUseError.message(reason)
+        }
+
         if keyMethod == .skyKey {
             let target = try skyKeyTarget(for: snapshot)
             try InputSimulation.typeTextWithSkyLight(text, windowID: target.windowID, pid: target.pid)
@@ -1162,6 +1179,12 @@ public final class ComputerUseService {
             try FixtureBridge.post(FixtureCommand(kind: "press_key", identifier: "fixture-key-capture", value: key))
             Thread.sleep(forTimeInterval: 0.15)
             return try actionResult(for: query)
+        }
+
+        if ActionSafetyGuard.isEnabled(),
+           let focused = Self.focusedElement(pid: snapshot.app.pid),
+           case .block(let reason, _) = ActionSafetyGuard.evaluateTextWrite(subrole: ActionSafetyGuard.subrole(of: focused)) {
+            throw ComputerUseError.message(reason)
         }
 
         if keyMethod == .skyKey {
