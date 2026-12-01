@@ -60,3 +60,7 @@ macOS JSON shape for ID, title, and bounds. Exact selection checks the app's
 resolved PID and binds read-back to the observed HWND. Popup composition
 and input require a proven owner chain to the target. A bound snapshot
 omits focus and selection from other windows of the same process.
+
+Windows GitHub Actions passed the real WPF popup and second-window regression
+through native MCP. The shared JS adapter consumes the same `windows` array
+on both platforms. See the [window targeting plan](../../exec-plans/completed/20261201-window-targeting.md).
