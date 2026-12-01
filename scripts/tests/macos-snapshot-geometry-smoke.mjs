@@ -11,6 +11,7 @@ import { JsonLinePeer } from '../node-repl/open-computer-use-repl.mjs';
 
 const binary = path.resolve(process.argv[2]);
 const expectRegression = process.argv.includes('--expect-regression');
+const displayNoteOnly = process.argv.includes('--display-note-only');
 const root = mkdtempSync(path.join(tmpdir(), 'ocu-snapshot-geometry-'));
 const fixturePath = path.join(root, 'OCUSnapshotGeometryFixture');
 const config = path.join(root, 'config.json');
@@ -18,6 +19,7 @@ const env = { ...process.env, OPEN_COMPUTER_USE_DISABLE_APP_AGENT_PROXY: '1',
   OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS: '0', OPEN_COMPUTER_USE_VISUAL_CURSOR: '0',
   OPEN_COMPUTER_USE_ACTION_READ_BACK: '0', OPEN_COMPUTER_USE_CONFIG_FILE: config };
 for (const key of Object.keys(env)) if (key.startsWith('OPEN_COMPUTER_USE_IMAGE_')) delete env[key];
+delete env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED;
 const text = result => result.content.filter(c => c.type === 'text').map(c => c.text).join('\n');
 const state = () => JSON.parse(readFileSync(path.join(root, 'state.json'), 'utf8'));
 const results = [];
@@ -48,7 +50,7 @@ try {
   await waitFor(() => existsSync(path.join(root, 'state.json')));
   peer = new JsonLinePeer({ command: binary, args: ['mcp'], env });
   await peer.initialize();
-  for (const placement of ['normal', 'right-offscreen', 'left-offscreen']) {
+  for (const placement of displayNoteOnly ? [] : ['normal', 'right-offscreen', 'left-offscreen']) {
     await mode(placement);
     for (const cap of [4096, 300]) await check(`${placement}-${cap}`, async () => {
       writeFileSync(config, JSON.stringify({ image: { format: 'png', maxLongEdgePixels: cap, scaleDownAfterMaxSize: true } }));
@@ -56,6 +58,7 @@ try {
       const result = await call('get_app_state', { text_limit: 'max' });
       const durationMs = Math.round(performance.now() - started);
       writeFileSync(path.join(root, `${placement}-${cap}.txt`), text(result));
+      assert.doesNotMatch(text(result), /--- display note ---/);
       const image = result.content.find(c => c.type === 'image');
       assert.ok(image, text(result));
       const png = Buffer.from(image.data, 'base64');
@@ -81,7 +84,32 @@ try {
       return { screenshot: [width, height], window: [ww, wh], colors, click: side, durationMs };
     });
   }
-  for (const invalid of ['bad-position', 'bad-size']) await check(invalid, async () => {
+  if (displayNoteOnly) await check('visible-window-display-note', async () => {
+    for (const placement of ['normal', 'right-offscreen', 'left-offscreen']) {
+      await mode(placement);
+      const snapshot = text(await call('get_app_state', { include_screenshot: false }));
+      assert.doesNotMatch(snapshot, /--- display note ---/);
+    }
+  });
+  if (!expectRegression) await check('fully-offscreen-display-note', async () => {
+    await mode('fully-offscreen');
+    for (const enabled of [false, true]) {
+      writeFileSync(config, JSON.stringify({ virtualDisplay: { enabled } }));
+      const snapshot = text(await call('get_app_state', { include_screenshot: false }));
+      assert.match(snapshot, /Window:.*\n\n--- display note ---\nThe target window is outside every active display/);
+      assert.equal(snapshot.includes('window_placement=agent_display'), enabled);
+    }
+    return { virtualDisplayOptIn: 'passed' };
+  });
+  if (displayNoteOnly) await check('parked-window-display-note', async () => {
+    try {
+      const parked = text(await call('get_app_state', { window_placement: 'agent_display', include_screenshot: false }));
+      assert.doesNotMatch(parked, /--- display note ---/);
+    } finally {
+      await call('get_app_state', { window_placement: 'restore', include_screenshot: false });
+    }
+  });
+  for (const invalid of displayNoteOnly ? [] : ['bad-position', 'bad-size']) await check(invalid, async () => {
     await mode(invalid);
     const result = await call('get_app_state', { include_screenshot: false, text_limit: 'max' });
     writeFileSync(path.join(root, `${invalid}.txt`), text(result));
