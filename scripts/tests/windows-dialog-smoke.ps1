@@ -9,7 +9,10 @@ $NativePath = (Resolve-Path -LiteralPath $NativePath).Path
 $directory = Join-Path ([System.IO.Path]::GetTempPath()) ("ocu-dialog-" + [Guid]::NewGuid())
 [void](New-Item -ItemType Directory -Path $directory)
 $stateFile = Join-Path $directory "state.json"
-$upload = Join-Path $directory "upload.png"
+# The dialog lists its own folder: the state and command files written next to state.json would change its list.
+$uploadDirectory = Join-Path $directory "upload"
+[void](New-Item -ItemType Directory -Path $uploadDirectory)
+$upload = Join-Path $uploadDirectory "upload.png"
 $fixture = $null
 $native = $null
 $requestId = 0
@@ -71,7 +74,7 @@ try {
     $null = Send-Request "initialize" @{ protocolVersion = "2025-03-26"; capabilities = @{}; clientInfo = @{ name = "windows-dialog-smoke"; version = "1" } }
 
     $script:sequence += 1
-    [System.IO.File]::WriteAllText(($stateFile + ".command"), (@{ sequence = $script:sequence; kind = "open"; directory = $directory } | ConvertTo-Json -Compress), [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText(($stateFile + ".command"), (@{ sequence = $script:sequence; kind = "open"; directory = $uploadDirectory } | ConvertTo-Json -Compress), [System.Text.Encoding]::UTF8)
     Wait-For { -not (Read-State).ownerEnabled } "the Open dialog disables its owner"
     Start-Sleep -Milliseconds 1500
 
