@@ -149,9 +149,12 @@ func (a *appApprovals) check(processName, windowTitle string) string {
 		a.session[key] = "allow"
 		_ = a.remember(key) // Approved for this session even if the file cannot be written.
 		return ""
-	default:
+	case "deny":
 		a.session[key] = "deny"
 		return fmt.Sprintf("The user denied access to %s for this session. Nothing was returned from it.", key)
+	default:
+		// Only an explicit deny holds for the session; an answer without a known choice asks again next time.
+		return fmt.Sprintf("The approval prompt for %s came back without a choice. Nothing was returned from it; ask the user before trying again.", key) + viaFile
 	}
 }
 

@@ -76,6 +76,17 @@ func TestDismissedPromptAsksAgain(t *testing.T) {
 	if !result.IsError || !strings.Contains(result.Content[0].Text, "dismissed") || !strings.Contains(result.Content[0].Text, "approved-apps.txt") || *asked != 2 {
 		t.Fatalf("dismissed prompt: asked %d, %#v", *asked, result)
 	}
+	svc.approvals.ask = func(string, map[string]any) (map[string]any, error) {
+		return map[string]any{"action": "accept", "content": map[string]any{}}, nil
+	}
+	for i := 0; i < 2; i++ {
+		if result := svc.callTool("get_app_state", map[string]any{"app": "fixture"}); !result.IsError || !strings.Contains(result.Content[0].Text, "without a choice") {
+			t.Fatalf("an answer without a choice: %#v", result)
+		}
+	}
+	if svc.approvals.session["fixture"] != "" {
+		t.Fatal("an answer without a choice was kept as a decision")
+	}
 	svc.approvals.ask = func(string, map[string]any) (map[string]any, error) { return nil, errClientRequestTimedOut }
 	if result := svc.callTool("get_app_state", map[string]any{"app": "fixture"}); !result.IsError || !strings.Contains(result.Content[0].Text, "in time") {
 		t.Fatalf("timed-out prompt: %#v", result)
