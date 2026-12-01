@@ -1061,7 +1061,15 @@ private struct TreeRenderer {
             textLimit: context.textLimit
         )
         let linkText = role == "AXLink" ? markdownLinkText(for: root, title: title, label: label, value: value, textLimit: context.textLimit) : nil
-        let displayTitle = linkText ?? title
+        let synthesizedTitle = (linkText ?? title) == nil
+            ? AXLabelAndStaleGuard.synthesizeLabel(
+                role: role,
+                existingTitle: title,
+                existingLabel: label,
+                children: childElements
+            )
+            : nil
+        let displayTitle = linkText ?? title ?? synthesizedTitle
         let inlineRowSummary = outlineRowSummary(for: root, role: role, selectedChildren: childElements)
         let hidesChildren = shouldSuppressChildren(
             role: role,

@@ -1595,6 +1595,13 @@ public final class ComputerUseService {
                 }
             }
 
+            if AXLabelAndStaleGuard.staleLabelGuardEnabled(),
+               let expected = record.title,
+               let live = AXLabelAndStaleGuard.readLiveLabel(of: element),
+               let mismatch = AXLabelAndStaleGuard.staleLabelMismatch(expectedLabel: expected, liveLabel: live) {
+                throw ComputerUseError.stateUnavailable(mismatch)
+            }
+
             if try performAction(named: kAXPressAction as String, on: element, availableActions: record.rawActions, repeatCount: clickCount) {
                 return true
             }
