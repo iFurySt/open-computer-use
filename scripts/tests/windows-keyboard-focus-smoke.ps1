@@ -103,14 +103,14 @@ try {
     Assert ((Read-State).key1 -eq 0) 'Return reached wrong child'
     # Editing chords run as edit commands in the focused field; the clipboard is restored afterwards.
     $savedClipboard = $null
-    try { $savedClipboard = Get-Clipboard -Format Text -Raw } catch { }
+    try { $savedClipboard = Get-Clipboard -Raw } catch { }
     try {
         $original = (Read-State).two
         $chord = Call-Tool "press_key" @{ key = "ctrl+a" }
         Assert (-not $chord.isError -and (Text $chord) -match 'selected all') (Text $chord)
         $chord = Call-Tool "press_key" @{ key = "ctrl+c" }
         Assert (-not $chord.isError -and (Text $chord) -match 'copied') (Text $chord)
-        Assert ((Get-Clipboard -Format Text -Raw) -ceq $original) "ctrl+c did not copy the field's text"
+        Assert ((Get-Clipboard -Raw) -ceq $original) "ctrl+c did not copy the field's text"
         $typed = Call-Tool "type_text" @{ text = "x" }
         Assert (-not $typed.isError) (Text $typed)
         Wait-For { (Read-State).two -eq 'x' } 'typing over the selection made by ctrl+a'

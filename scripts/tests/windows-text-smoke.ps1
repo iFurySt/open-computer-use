@@ -50,7 +50,7 @@ Add-Type 'using System; using System.Runtime.InteropServices; public static clas
 function Selection { $state = Read-State; "$($state.selectionStart),$($state.selectionLength)" }
 
 $savedClipboard = $null
-try { $savedClipboard = Get-Clipboard -Format Text -Raw } catch { }
+try { $savedClipboard = Get-Clipboard -Raw } catch { }
 try {
     $fixtureSource = Join-Path $PSScriptRoot "fixtures/WindowsTextFixture.ps1"
     $fixture = Start-Process powershell.exe -ArgumentList @("-NoProfile", "-STA", "-File", "`"$fixtureSource`"", "-StatePath", "`"$stateFile`"") -PassThru
@@ -89,7 +89,7 @@ try {
     Wait-For { (Selection) -eq "0,16" } "ctrl+a selects all through UI Automation"
     $copied = Call-Tool "press_key" @{ key = "ctrl+c" }
     Assert (-not $copied.isError -and (Text $copied) -match "copied 16") (Text $copied)
-    Assert ((Get-Clipboard -Format Text -Raw) -ceq "alpha beta gamma") "ctrl+c did not copy the selection"
+    Assert ((Get-Clipboard -Raw) -ceq "alpha beta gamma") "ctrl+c did not copy the selection"
     $cut = Call-Tool "press_key" @{ key = "ctrl+x" }
     Assert ($cut.isError -and (Text $cut) -match "no background equivalent") (Text $cut)
     Assert ((Read-State).text -eq "alpha beta gamma") "A refused ctrl+x changed the text"
