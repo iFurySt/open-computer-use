@@ -334,7 +334,6 @@ public static class OCUWin32 {
 
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
-$BM_CLICK = 0x00F5
 $WM_LBUTTONDOWN = 0x0201
 $WM_LBUTTONUP = 0x0202
 $WM_RBUTTONDOWN = 0x0204
@@ -2106,17 +2105,6 @@ try {
                     $handled = $false
                     if ($null -ne $element -and $operation.mouse_button -ne "right" -and $operation.mouse_button -ne "middle") {
                         $handled = Invoke-PreferredClick $element
-                        if (-not $handled -and $null -ne $process.ModalOwner -and [int]$operation.click_count -le 1) {
-                            $handle = Get-NativeWindowHandle $element
-                            if ($handle -ne [IntPtr]::Zero -and [OCUWin32]::IsChild($hwnd, $handle) -and
-                                [OCUWin32]::WindowClass($handle, [uint32]$process.Id) -eq "Button" -and
-                                [OCUWin32]::IsWindowEnabled($handle)) {
-                                if (-not [OCUWin32]::PostMessage($handle, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)) {
-                                    throw "The file dialog button could not be clicked."
-                                }
-                                $handled = $true
-                            }
-                        }
                     }
                     if (-not $handled) {
                         Assert-UsableWindowBounds $windowBounds

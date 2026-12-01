@@ -3,7 +3,7 @@
 Extract the file-dialog fix from #209. A disabled owner can observe and bind
 one standard dialog in another process when the owner HWND matches. Resolve
 the same relationship before input and preserve both integrity checks. Use
-the focused native edit for typing and the observed native button for clicking.
+the existing focused typing and screenshot-coordinate click paths for shell controls.
 
 The Windows smoke uses the author's two-process file dialog fixture. It
 compares main before the fix with this build, types the temporary file path,

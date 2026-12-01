@@ -147,3 +147,6 @@ dialog. A unique standard dialog owned directly by that window can also be
 observed across processes. The observed HWND and process must still match
 when sending input, and both owner and dialog must pass integrity checks.
 `list_windows` includes the verified modal dialog for explicit selection.
+Some file pickers expose the file name and Open controls as generic panes
+without usable UI Automation actions. Use `type_text` with the file name box
+focused and click the Open button in the dialog screenshot.

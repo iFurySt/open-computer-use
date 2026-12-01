@@ -44,11 +44,6 @@ function Call-Tool($tool, $arguments) {
     Send-Request "tools/call" @{ name = $tool; arguments = $arguments }
 }
 function Text($result) { ($result.content | Where-Object type -eq "text" | ForEach-Object text) -join "`n" }
-function Index-Of($result, $pattern) {
-    $found = [regex]::Matches((Text $result), "(?m)^\s*(\d+) $pattern")
-    Assert ($found.Count -ge 1) "No element matches '$pattern':`n$(Text $result)"
-    $found[0].Groups[1].Value
-}
 
 try {
     Add-Type -AssemblyName System.Drawing
@@ -93,8 +88,16 @@ try {
     # A fresh Open dialog focuses its File name edit, so use the normal focused typing path.
     $typed = Call-Tool "type_text" @{ text = $upload }
     Assert (-not $typed.isError) "The File name box did not take the path:`n$(Text $typed)"
-    $open = Index-Of $typed "(?:split button|button|pane) Open(?=\s|$)"
-    $clicked = Call-Tool "click" @{ element_index = $open }
+    # The shell can expose its Open button as a pane with no stable UI Automation identity.
+    # Use the current observed frame to click the button inside the verified dialog.
+    $visible = Call-Tool "get_app_state" @{ window_id = [long]$dialog.window_id }
+    Assert (-not $visible.isError -and ($visible.content | Where-Object type -eq "image")) "The file dialog screenshot was unavailable"
+    $open = [regex]::Matches((Text $visible), '(?m)^\s*\d+ (?:split button|button|pane) Open\s.*?Frame: \{x: (-?\d+), y: (-?\d+), width: (\d+), height: (\d+)\}')
+    Assert ($open.Count -eq 1) "Expected one visible Open button:`n$(Text $visible)"
+    $frame = $open[0].Groups
+    $x = [int]$frame[1].Value + [int]$frame[3].Value / 2
+    $y = [int]$frame[2].Value + [int]$frame[4].Value / 2
+    $clicked = Call-Tool "click" @{ x = $x; y = $y; click_method = "app_post" }
     Assert (-not $clicked.isError) "Open was not pressed:`n$(Text $clicked)"
     Wait-For { (Read-Dialog).result -eq "OK" } "the dialog returns OK"
     Assert ((Read-Dialog).fileName -eq $upload) "The dialog returned $((Read-Dialog).fileName) instead of $upload"
