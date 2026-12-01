@@ -124,6 +124,20 @@ try {
     } finally {
         if ($null -ne $savedClipboard -and $savedClipboard -ne "") { Set-Clipboard -Value $savedClipboard }
     }
+    # select_text in an Edit control: the selection it makes is what typing replaces.
+    $chord = Call-Tool "press_key" @{ key = "ctrl+a" }
+    Assert (-not $chord.isError) (Text $chord)
+    $typed = Call-Tool "type_text" @{ text = "pick this word" }
+    Assert (-not $typed.isError) (Text $typed)
+    Wait-For { (Read-State).two -eq 'pick this word' } 'typing over select-all'
+    $fresh = Call-Tool 'get_app_state' @{ include_screenshot = $false }
+    $fieldMatch = [regex]::Match((Text $fresh), '(?m)^\s*(\d+) [^\r\n]*(Second input|pick this word)')
+    Assert $fieldMatch.Success "The second field is not in the tree:`n$(Text $fresh)"
+    $selected = Call-Tool "select_text" @{ element_index = $fieldMatch.Groups[1].Value; text = "this" }
+    Assert (-not $selected.isError -and (Text $selected) -match 'selected characters 5-9') (Text $selected)
+    $typed = Call-Tool "type_text" @{ text = "that" }
+    Assert (-not $typed.isError) (Text $typed)
+    Wait-For { (Read-State).two -eq 'pick that word' } 'typing replaces the select_text selection'
     $before = Read-State
     $chord = Call-Tool "press_key" @{ key = "ctrl+shift+k" }
     Assert ($chord.isError -and (Text $chord) -match 'cannot carry modifier keys') (Text $chord)

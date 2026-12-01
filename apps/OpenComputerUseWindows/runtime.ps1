@@ -371,6 +371,7 @@ $WM_CHAR = 0x0102
 $EM_SETSEL = 0x00B1
 $EM_REPLACESEL = 0x00C2
 $EM_CANUNDO = 0x00C6
+$EM_SCROLLCARET = 0x00B7
 $WM_CUT = 0x0300
 $WM_COPY = 0x0301
 $WM_PASTE = 0x0302
@@ -985,6 +986,43 @@ function Invoke-AutomationChord($process, [string]$chord, [string]$key) {
     if ($selected.Length -eq 0) { throw "Nothing is selected in the text field, so ctrl+c would do nothing; nothing was copied." }
     Set-Clipboard -Value $selected
     return "ctrl+c: copied $($selected.Length) selected characters to the clipboard through UI Automation."
+}
+
+# Select text inside one element: edit-control messages for an Edit/RichEdit, otherwise UI Automation's text pattern.
+# An empty $text selects everything. Typing then replaces the selection in the field that has keyboard focus.
+function Invoke-SelectText($element, [string]$text) {
+    $handle = Get-NativeWindowHandle $element
+    $className = if ($handle -ne [IntPtr]::Zero) { [OCUWin32]::ClassName($handle) } else { "" }
+    if ($handle -ne [IntPtr]::Zero -and (Test-EditWindowClass $className)) {
+        $content = [OCUWin32]::WindowText($handle)
+        $start = 0; $end = $content.Length
+        if ($text -ne "") {
+            $start = $content.IndexOf($text, [StringComparison]::Ordinal)
+            if ($start -lt 0) { throw "The $className field does not contain the requested text; nothing was selected." }
+            $end = $start + $text.Length
+        }
+        if ($className -match 'RichEdit') {
+            # RichEdit offsets count a line break as one character; WM_GETTEXT returns it as CR LF.
+            $start, $end = @($start, $end) | ForEach-Object { $_ - [regex]::Matches($content.Substring(0, $_), "`r`n").Count }
+        }
+        [void][OCUWin32]::SendMessage($handle, $EM_SETSEL, [IntPtr]$start, [IntPtr]$end)
+        [void][OCUWin32]::SendMessage($handle, $EM_SCROLLCARET, [IntPtr]::Zero, [IntPtr]::Zero)
+        $selection = [OCUWin32]::EditSelection($handle)
+        if ($selection[0] -ne $start -or $selection[1] -ne $end) { return "select_text: sent EM_SETSEL($start, $end) to the $className field, but its selection is $($selection[0])-$($selection[1])." }
+        return "select_text: selected characters $start-$end ($($end - $start) characters) in the $className field (EM_SETSEL)."
+    }
+    $textPattern = Get-CurrentPatternOrNull $element ([Windows.Automation.TextPattern]::Pattern)
+    if ($null -eq $textPattern) { throw "This element is not an Edit or RichEdit control and exposes no UI Automation text pattern, so its text cannot be selected." }
+    $range = $textPattern.DocumentRange
+    if ($text -ne "") {
+        $range = $textPattern.DocumentRange.FindText($text, $false, $false)
+        if ($null -eq $range) { throw "The element does not contain the requested text; nothing was selected." }
+    }
+    $range.Select()
+    $expected = [string]$range.GetText(-1)
+    $selected = (@($textPattern.GetSelection()) | ForEach-Object { [string]$_.GetText(-1) }) -join ""
+    if ($selected -cne $expected) { return "select_text: asked UI Automation to select $($expected.Length) characters, but $($selected.Length) characters are selected." }
+    return "select_text: selected $($expected.Length) characters through UI Automation."
 }
 
 # UIPI can block input to higher-integrity processes; SendInput cannot identify that cause.
@@ -2278,6 +2316,10 @@ try {
                 } else {
                     Send-Key $hwnd $key $operation.key_method
                 }
+            }
+            "select_text" {
+                if ($null -eq $element) { throw "unknown element_index '$($operation.element.index)'" }
+                Add-ActionNote (Invoke-SelectText $element ([string]$operation.text))
             }
             "set_value" {
                 if ($null -eq $element) { throw "unknown element_index '$($operation.element.index)'" }

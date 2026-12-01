@@ -48,3 +48,25 @@ func TestActionNoticeSurvivesAFailedObservation(t *testing.T) {
 		t.Fatalf("delivered action with failed observation: %#v", result)
 	}
 }
+
+func TestSelectTextSendsTheElementAndText(t *testing.T) {
+	svc := newService()
+	var last psRequest
+	svc.runBridge = func(request psRequest) (*psResponse, error) {
+		last = request
+		return &psResponse{OK: true, Snapshot: fixtureSnapshot()}, nil
+	}
+	svc.callTool("get_app_state", map[string]any{"app": "fixture"})
+	if result := svc.callTool("select_text", map[string]any{"app": "fixture", "element_index": "0", "text": "beta"}); result.IsError {
+		t.Fatalf("select_text: %#v", result)
+	}
+	if last.Tool != "select_text" || last.Text != "beta" || last.Element == nil || last.Element.Name != "field" || last.WindowHandle != 777 {
+		t.Fatalf("select_text request: %+v", last)
+	}
+	if result := svc.callTool("select_text", map[string]any{"app": "fixture", "element_index": "0", "text": 5.0}); !result.IsError {
+		t.Fatal("a non-string text was accepted")
+	}
+	if result := svc.callTool("select_text", map[string]any{"app": "fixture"}); !result.IsError {
+		t.Fatal("select_text without element_index was accepted")
+	}
+}

@@ -360,6 +360,12 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 			return textResult(err.Error(), true)
 		}
 		return s.pressKey(requiredString(args, "app"), requiredString(args, "key"), keyMethod)
+	case "select_text":
+		text, ok := args["text"].(string)
+		if _, present := args["text"]; present && !ok {
+			return textResult("select_text text must be a string", true)
+		}
+		return s.selectText(requiredString(args, "app"), requiredElementIndex(args), text)
 	case "set_value":
 		value, ok := args["value"].(string)
 		if !ok {
@@ -628,6 +634,24 @@ func (s *service) setValue(app, elementIndex, value string) toolCallResult {
 		return textResult(err.Error(), true)
 	}
 	return s.actionResult(app, psRequest{Tool: "set_value", App: app, Element: record, Value: value})
+}
+
+func (s *service) selectText(app, elementIndex, text string) toolCallResult {
+	if app == "" {
+		return textResult("Missing required argument: app", true)
+	}
+	if elementIndex == "" {
+		return textResult("Missing required argument: element_index", true)
+	}
+	snapshot := s.currentSnapshot(app)
+	if snapshot == nil {
+		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
+	}
+	record, err := lookupElement(snapshot, elementIndex)
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	return s.actionResult(app, psRequest{Tool: "select_text", App: app, Element: record, Text: text})
 }
 
 func (s *service) actionResult(app string, request psRequest) toolCallResult {
@@ -1115,6 +1139,16 @@ func toolDefinitions() []toolDefinition {
 				"element_index": stringProperty("Element identifier"),
 				"pages":         numberProperty("Number of pages to scroll. Fractional values are supported. Defaults to 1"),
 			}, []string{"app", "element_index", "direction"}),
+		},
+		{
+			Name:        "select_text",
+			Description: "Select text inside a text element, by its first exact match, or all of it when text is omitted, without moving keyboard focus. type_text and press_key act on the field that has keyboard focus, so typing replaces this selection only in that field. This tool is part of plugin `Computer Use`.",
+			Annotations: defaultAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app":           stringProperty("App name or bundle identifier"),
+				"element_index": stringProperty("Element identifier of the text field or document"),
+				"text":          stringProperty("Exact, case-sensitive text to select. Omit to select all text."),
+			}, []string{"app", "element_index"}),
 		},
 		{
 			Name:        "set_value",
