@@ -89,16 +89,17 @@ try {
     $byId = Call-Tool "get_app_state" @{ window_id = [long]$dialog.window_id; include_screenshot = $false }
     Assert (-not $byId.isError -and (Text $byId) -match 'Window: "Open"') "The dialog's window_id was not accepted:`n$(Text $byId)"
 
-    $fileName = Index-Of $byId "edit File name:"
-    $set = Call-Tool "set_value" @{ element_index = $fileName; value = $upload }
-    Assert (-not $set.isError) "The File name box did not take the path:`n$(Text $set)"
-    $open = Index-Of $set "(?:split button|button|pane) Open(?=\s|$)"
+    # The shell's Win32 field may appear as a generic pane in UI Automation.
+    # A fresh Open dialog focuses its File name edit, so use the normal focused typing path.
+    $typed = Call-Tool "type_text" @{ text = $upload }
+    Assert (-not $typed.isError) "The File name box did not take the path:`n$(Text $typed)"
+    $open = Index-Of $typed "(?:split button|button|pane) Open(?=\s|$)"
     $clicked = Call-Tool "click" @{ element_index = $open }
     Assert (-not $clicked.isError) "Open was not pressed:`n$(Text $clicked)"
     Wait-For { (Read-Dialog).result -eq "OK" } "the dialog returns OK"
     Assert ((Read-Dialog).fileName -eq $upload) "The dialog returned $((Read-Dialog).fileName) instead of $upload"
     Wait-For { (Read-State).ownerEnabled } "the owner is enabled again"
-    Write-Output "File name set and Open pressed: the dialog returned the file."
+    Write-Output "Path typed and Open pressed: the dialog returned the file."
     Write-Output "PASS"
 } finally {
     if ($null -ne $native -and -not $native.HasExited) { $native.StandardInput.Close(); if (-not $native.WaitForExit(5000)) { $native.Kill() } }

@@ -334,6 +334,7 @@ public static class OCUWin32 {
 
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
+$BM_CLICK = 0x00F5
 $WM_LBUTTONDOWN = 0x0201
 $WM_LBUTTONUP = 0x0202
 $WM_RBUTTONDOWN = 0x0204
@@ -1109,27 +1110,7 @@ function Assert-WindowResponds([IntPtr]$hwnd, [string]$name) {
     }
 }
 
-function Enable-OwnedDialogProviders {
-    if ($script:ownedDialogProvidersAttempted) { return }
-    $script:ownedDialogProvidersAttempted = $true
-    try {
-        Add-Type -AssemblyName UIAutomationClientsideProviders
-        Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders -TypeDefinition @"
-public static class OCUAutomationProviders {
-    public static void Register() {
-        System.Windows.Automation.ClientSettings.RegisterClientSideProviders(
-            UIAutomationClientsideProviders.UIAutomationClientSideProviders.ClientSideProviderDescriptionTable);
-    }
-}
-"@
-        [OCUAutomationProviders]::Register()
-    } catch {
-        Write-Verbose "Could not register Windows dialog UI Automation providers: $_"
-    }
-}
-
 function Get-MainElement($process) {
-    if ($null -ne $process.ModalOwner) { Enable-OwnedDialogProviders }
     if ($process.MainWindowHandle -ne 0) {
         Assert-WindowResponds ([IntPtr]$process.MainWindowHandle) $process.ProcessName
         if ($process.Hosted) { Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $process.ProcessName }
@@ -2130,7 +2111,7 @@ try {
                             if ($handle -ne [IntPtr]::Zero -and [OCUWin32]::IsChild($hwnd, $handle) -and
                                 [OCUWin32]::WindowClass($handle, [uint32]$process.Id) -eq "Button" -and
                                 [OCUWin32]::IsWindowEnabled($handle)) {
-                                if (-not [OCUWin32]::PostMessage($handle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                                if (-not [OCUWin32]::PostMessage($handle, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)) {
                                     throw "The file dialog button could not be clicked."
                                 }
                                 $handled = $true
