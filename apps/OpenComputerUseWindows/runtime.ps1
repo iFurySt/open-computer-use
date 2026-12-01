@@ -18,9 +18,8 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName UIAutomationClientsideProviders
 
-Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders -TypeDefinition @"
+Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -328,15 +327,7 @@ public static class OCUWin32 {
         }
     }
 }
-// Register the standard Win32 UI Automation providers for the PowerShell client.
-public static class OCUAutomationProviders {
-    public static void Register() {
-        System.Windows.Automation.ClientSettings.RegisterClientSideProviders(
-            UIAutomationClientsideProviders.UIAutomationClientSideProviders.ClientSideProviderDescriptionTable);
-    }
-}
 "@
-try { [OCUAutomationProviders]::Register() } catch { Write-Verbose "Could not register Windows UI Automation providers: $_" }
 
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
@@ -1115,7 +1106,27 @@ function Assert-WindowResponds([IntPtr]$hwnd, [string]$name) {
     }
 }
 
+function Enable-OwnedDialogProviders {
+    if ($script:ownedDialogProvidersAttempted) { return }
+    $script:ownedDialogProvidersAttempted = $true
+    try {
+        Add-Type -AssemblyName UIAutomationClientsideProviders
+        Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders -TypeDefinition @"
+public static class OCUAutomationProviders {
+    public static void Register() {
+        System.Windows.Automation.ClientSettings.RegisterClientSideProviders(
+            UIAutomationClientsideProviders.UIAutomationClientSideProviders.ClientSideProviderDescriptionTable);
+    }
+}
+"@
+        [OCUAutomationProviders]::Register()
+    } catch {
+        Write-Verbose "Could not register Windows dialog UI Automation providers: $_"
+    }
+}
+
 function Get-MainElement($process) {
+    if ($null -ne $process.ModalOwner) { Enable-OwnedDialogProviders }
     if ($process.MainWindowHandle -ne 0) {
         Assert-WindowResponds ([IntPtr]$process.MainWindowHandle) $process.ProcessName
         if ($process.Hosted) { Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $process.ProcessName }
