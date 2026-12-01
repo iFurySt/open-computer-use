@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -190,4 +190,33 @@ test("ocu repl preserves bindings and reset discards them", async t => {
   });
   assert.equal(code, 0, errorOutput.value());
   assert.equal(output.value(), "40\n42\n42\nOpen Computer Use JavaScript session reset\nundefined\n");
+});
+
+test("Windows install-codex-mcp uses the packaged Node helper and preserves config", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ocu Windows installer "));
+  try {
+    const codexHome = path.join(root, "Codex Config");
+    const configPath = path.join(codexHome, "config.toml");
+    mkdirSync(codexHome);
+    const original = 'model = "test-model"\n\n[mcp_servers.existing]\ncommand = "keep-me"\n';
+    writeFileSync(configPath, original);
+    const errors = captureStream();
+    const options = {
+      packageRoot: path.resolve(HERE, "../.."),
+      platformPackages: {},
+      platform: "win32",
+      argv: ["install-codex-mcp"],
+      env: { ...process.env, CODEX_HOME: codexHome },
+      errorOutput: errors.stream,
+    };
+    assert.equal(await main(options), 0, errors.value());
+    const installed = readFileSync(configPath, "utf8");
+    assert.ok(installed.includes(original.trimEnd()));
+    assert.match(installed, /\[mcp_servers\."open-computer-use"\]/);
+    assert.match(installed, /command = "open-computer-use"/);
+    assert.equal(await main(options), 0, errors.value());
+    assert.equal(readFileSync(configPath, "utf8"), installed);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
