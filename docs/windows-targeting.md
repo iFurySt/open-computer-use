@@ -14,7 +14,9 @@ child's client coordinates. They do not use desktop `WindowFromPoint`, which
 would select the occluder. Disabled controls, cross-process descendants,
 out-of-client-area coordinates, stale window/element geometry, child movement between clicks, and failed
 `PostMessage` delivery are refused. Use accessibility actions for window chrome.
-The global pointer path remains explicitly opt-in.
+A posted `drag` sends its whole sequence to the child under the start point, in
+that child's client coordinates, as mouse capture would; once the button-down
+has been attempted, the button-up is sent even if a later message fails. The global pointer path remains explicitly opt-in.
 
 ## Limits
 

@@ -68,6 +68,11 @@ try {
  $expected=if($ExpectOriginal){0}else{1}
  Assert ((State).leftUps -eq $before.leftUps+$expected) 'Child button message delivery mismatch'
  Write-Output "Posted child button: MouseUp delta=$expected"
+ $before=State
+ OK (Call 'drag' @{from_x=$before.panelX;from_y=$before.panelY;to_x=($before.panelX+60);to_y=$before.panelY})
+ Start-Sleep -Milliseconds 300
+ Assert ((State).panelDrags -eq $before.panelDrags+$expected) 'Child drag delivery mismatch'
+ Write-Output "Posted child drag: panel drag delta=$expected"
  Command 'cover'
  $observed=Call 'get_app_state' @{}
  $expectedPixel=if($ExpectOriginal){'220,30,120'}else{'20,80,180'}

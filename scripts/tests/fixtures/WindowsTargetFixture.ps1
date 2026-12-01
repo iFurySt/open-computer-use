@@ -12,7 +12,8 @@ public class OCUClickFixture : Form {
  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
- public int Clicks, LeftUps, RightClicks, PanelClicks;
+ public int Clicks, LeftUps, RightClicks, PanelClicks, PanelDrags;
+ bool panelPressed, panelMoved;
  public Button Target = new Button();
  public Panel Nested = new Panel();
  public OCUClickFixture() {
@@ -22,7 +23,10 @@ public class OCUClickFixture : Form {
   Target.FlatStyle=FlatStyle.System; Target.Text="Count fixture clicks"; Target.Bounds=new Rectangle(30,30,220,70);
   Nested.Controls.Add(Target); Target.Click+=(s,e)=>{Clicks++;};
   Target.MouseUp+=(s,e)=>{if(e.Button==MouseButtons.Right)RightClicks++; if(e.Button==MouseButtons.Left)LeftUps++;};
-  Nested.MouseUp+=(s,e)=>{PanelClicks++;};
+  // A drag is a left press, at least one move, then the release, all on the panel.
+  Nested.MouseDown+=(s,e)=>{panelPressed=e.Button==MouseButtons.Left;panelMoved=false;};
+  Nested.MouseMove+=(s,e)=>{if(panelPressed)panelMoved=true;};
+  Nested.MouseUp+=(s,e)=>{PanelClicks++;if(panelPressed&&panelMoved)PanelDrags++;panelPressed=false;};
  }
 }
 '@
@@ -58,7 +62,7 @@ $timer.Add_Tick({
  }
  $point=$form.Target.PointToScreen((New-Object System.Drawing.Point(110,35)))
  $panelPoint=$form.Nested.PointToScreen((New-Object System.Drawing.Point(400,220)))
- $state.clicks=$form.Clicks; $state.leftUps=$form.LeftUps; $state.rightClicks=$form.RightClicks; $state.panelClicks=$form.PanelClicks
+ $state.clicks=$form.Clicks; $state.leftUps=$form.LeftUps; $state.rightClicks=$form.RightClicks; $state.panelClicks=$form.PanelClicks; $state.panelDrags=$form.PanelDrags
  $state.hwnd=$form.Handle.ToInt64(); $state.foreground=[OCUClickFixture]::GetForegroundWindow().ToInt64()
  $state.cursorX=[System.Windows.Forms.Cursor]::Position.X; $state.cursorY=[System.Windows.Forms.Cursor]::Position.Y
  $state.dpi=[OCUClickFixture]::GetDpiForWindow($form.Handle)

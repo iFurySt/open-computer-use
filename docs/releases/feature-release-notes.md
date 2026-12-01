@@ -4,6 +4,10 @@
 
 | 日期 | 功能域 | 用户价值 | 变更摘要 |
 | --- | --- | --- | --- |
+| 2026-11-29 | Windows 后台拖拽 | posted drag 能送到子窗口（如 WinForms 面板），投递失败会报错而不是假装成功。 | drag 与 click 共用 `ClickTarget`，整段消息发给起点下的子窗口并换算为其客户区坐标；检查每次 `PostMessage`，按下后总会发送抬起。附真实 WinForms 夹具与 v1.1.4 基线对照。 |
+| 2026-11-23 | v1.1.6 补丁发布 | 修复无授权的 Locked Use 旧任务终止后卡在重锁的问题，改善 macOS 文本框和列表点击。 | 包含 #199、#153、#149 及 Homebrew 安装说明。 |
+| 2026-11-23 | Locked Use 中断恢复 | 未获授权的旧任务终止后，重启 Broker 不会让普通桌面操作卡在重锁状态。 | 仅在内核确认记录中的 owner、Guardian 和 watchdog 均退出时清理该恢复记录。见 #198。 |
+| 2026-11-19 | v1.1.5 补丁发布 | 修复 MCP 通知导致客户端断连的问题，并交付近期三平台输入、观察与 macOS 性能修复。 | 包含 #170 的通知与取消处理、密码字段保护、窗口与目标校验、Locked Use 修复，以及 #113/#114/#167/#177；沿用正式签名与公证流程。 |
 | 2026-11-16 | macOS 应用列表提速 | 更快返回应用列表，保留当前使用日期与次数。 | 去掉 Spotlight 文件名通配符；每个结果一次读取当前属性，日期过滤后才读 Info.plist，避免查询缓存陈旧。多副本选最新有效记录，附真实全扫描对照。 |
 | 2026-11-08 | macOS Chrome 网页树 | 新打开的 Chrome 页面第一次 get_app_state 就带网页内容，从约 2.1 s 降到约 0.15 s。 | 写入无障碍 flag 后立即读 app 元素的 AXRole，Chrome 随即建树；附 opt-in 独立 Chrome 实测。 |
 | 2026-11-16 | 三平台 MCP 通知与取消 | 通知不再收到多余回复；取消排队请求会阻止执行，运行中的动作完成一次但不回复，不保证撤销。 | 独立读取通知、串行执行请求；保护初始化，忽略无效取消。macOS 直连与 app-agent 代理、Windows/Linux stdio 行为统一。 |
@@ -26,6 +30,7 @@
 | 2026-11-08 | macOS 密码框 | 往已有内容的密码框 type_text 不再把整个密码换成新输入；set_value 不再误报失败；密码不会进入快照和 query。 | 读取 AXValue 前先看 subrole，`AXSecureTextField` 的值从不读取；type_text 改走键盘输入，set_value 不回读。 |
 | 2026-11-08 | Linux 密码字段 | GTK 4 密码框的明文不再出现在快照里，Windows 同时保护密码值与选区。 | role 为 `password text` 的字段不读取值和选区；修复前 `GtkPasswordEntry` 的密码以明文出现在 `value` 和 tree 行。 |
 | 2026-11-07 | Locked Use 输入监控 | 兼容独占设备时仍检查键盘、指针等输入类别，避免误报健康。 | 逐设备管理回调与清理，热插拔 / 输入错误使当前监控失效；现有回归通过，按维护者决定先合并，Karabiner / Secure Input 接管实测留待发版后贡献者复测。见 [说明](../locked-use-input-monitor.md)。 |
+| 2026-11-06 | macOS 点击语义 | 点搜索框 / 文本框后可直接输入；点 outline / table 的行能真正选中。 | click 对文本框先设 AXFocused、对行设 AXSelected 并核实；方向键接受 `ArrowUp` 写法；REPL click 接受 `{ x, y }`。 |
 | 2026-11-07 | Locked Use 副屏遮罩 | 遮罩从创建时就放在目标屏幕上，避免依赖后续定位修正。 | 初始化改用屏幕局部坐标，保留严格覆盖检查；补物理双屏与左侧虚拟屏的真实前后对照。报告者锁屏环境的最终失败尚未完整复现，见 [验证说明](../locked-use-shield-placement.md)。 |
 | 2026-11-06 | macOS 截图与几何健壮性 | 部分出屏的窗口截图完整、坐标不偏移；AX 给出 NaN frame 时不再崩溃。 | 出屏时改走 ScreenCaptureKit 整窗捕获并校验尺寸；快照、查询与点击重读过滤非法 frame，补真实 AppKit 修复前后对照。见 [验证记录](../macos-snapshot-geometry.md)。 |
 | 2026-11-07 | v1.1.4 补丁发布 | 修复 Locked Use 任务结束和重连后的清理，改善三平台控件观察与写入反馈。 | 包含 #158、#145、#111；正式制品强制签名与公证。Locked Use 真实锁屏验证按维护者决定留待本版发布后。 |

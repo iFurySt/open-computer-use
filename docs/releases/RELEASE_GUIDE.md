@@ -37,6 +37,10 @@ publisher 即使已绑定仓库不可变身份、页面仍显示 Valid，也不�
 - GitHub Release 正文：`docs/releases/github/vX.Y.Z.md`
 - GitHub Release 页面：workflow 使用审核过的英文 notes 文件创建或更新，不直接引用 PR 标题自动生成正文。
 
+## Homebrew cask
+
+[官方 tap](https://github.com/iFurySt/homebrew-open-computer-use) 独立维护 macOS cask。它每小时检查最新正式 GitHub Release，也可以手动运行 tap 的 Update Open Computer Use cask workflow。更新以已发布 manifest 和实际 ZIP 的 SHA-256 为准。缺少资产、校验失败、版本回退或同版本 ZIP 被替换会停止更新，需要复核后再处理。发版后可在 tap 中核对 cask 版本与校验和。
+
 ## 参考资料归档 Release
 
 官方 `computer-use` 原始 ZIP 使用独立的 `reference-bundles` tag / Release 分发，下载入口为 `https://github.com/iFurySt/open-computer-use/releases/download/reference-bundles/<filename>`。它只归档研究输入，不属于下面的 patch / minor 软件发版流程，不 bump plugin / npm / App 版本。
@@ -133,6 +137,8 @@ test "$(find dist/release/github -maxdepth 1 -type f -name 'open-computer-use-cl
 本地 macOS 默认的 Bash 3.2 在 `set -u` 下展开空数组时可能报 `args[@]: unbound variable`，尤其是未显式设置签名 keychain 的 Locked Use 构建。遇到此错误时，将已安装的 Bash 5 所在目录置于该次构建的 PATH 首位，再运行原命令；不要关闭签名或删掉 Locked Use 组件来绕过。CI 使用显式 signing keychain，因此不一定复现本机这条空数组路径。
 
 如果当前 checkout 里已经有和目标版本一致的 `dist/Open Computer Use.app`，也可以临时加 `--skip-build` 跳过重复构建；但在干净 checkout 里不要默认加这个参数，否则 staging 脚本会因为缺少 `dist/Open Computer Use.app` 而失败。
+
+Xcode 27.2 的 `lipo -verify_arch` 在一次传入两个架构时会报 `requires exactly one input file`。构建和验证脚本逐个检查每个目标架构，仍须通过双架构与签名校验。
 
 ### 4. 提交版本 bump
 

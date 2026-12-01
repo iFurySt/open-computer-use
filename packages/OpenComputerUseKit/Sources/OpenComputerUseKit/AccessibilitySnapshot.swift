@@ -153,6 +153,10 @@ public struct AppSnapshot {
     let elements: [Int: ElementRecord]
     var screenshotNote: String? = nil
     var observation: SnapshotObservationOptions = .defaults
+    /// Explains when the window frame is outside every active display. Nil when
+    /// the window is visible, or when the display list is unavailable.
+    var displayNote: String? = nil
+    var windowBound = false
 
     public var renderedText: String {
         renderedText(style: .fullState)
@@ -165,6 +169,11 @@ public struct AppSnapshot {
 
         lines.append("App=\(appReference) (pid \(app.pid))")
         lines.append("Window: \(quoted(displayTitle)), App: \(app.name).")
+        if let displayNote {
+            lines.append("")
+            lines.append(displayNote)
+            lines.append("")
+        }
         lines.append(contentsOf: treeLines)
         if !observation.includeAX {
             lines.append(SnapshotObservationOptions.accessibilityOmittedNote)
@@ -242,7 +251,7 @@ enum SnapshotBuilder {
             WindowCapture.resolve(for: app.pid, exactWindowID: windowID ?? SkyLightSPI.shared.windowID(for: rootWindow), capture: observation.includeScreenshot)
                 ?? (windowID != nil ? nil : WindowCapture.resolve(for: app.pid, titleHint: windowTitle, capture: observation.includeScreenshot))
         }
-        if windowCapture == nil,
+        if windowID == nil, windowCapture == nil,
            recoveryPolicy == .allowActivation,
            recoverVisibleWindow(for: app, appElement: appElement, preferredWindow: rootWindow) {
             focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
@@ -258,6 +267,12 @@ enum SnapshotBuilder {
             throw ComputerUseError.stateUnavailable(computerUseNoWindowFoundMessage)
         }
 
+        let displayNote = windowDisplayNote(
+            windowBounds: windowCapture.bounds,
+            activeDisplayBounds: WindowCaptureGeometry.activeDisplayBounds(),
+            virtualDisplayEnabled: VirtualDisplayConfig.current.enabled
+        )
+
         return buildAccessibilitySnapshot(
             app: app,
             appElement: appElement,
@@ -270,6 +285,7 @@ enum SnapshotBuilder {
             treeLimits: treeLimits,
             lazyWebAccessibility: lazyWebAccessibility,
             observation: observation,
+            displayNote: displayNote,
             windowBound: windowID != nil
         )
     }
@@ -286,7 +302,8 @@ enum SnapshotBuilder {
         treeLimits: AccessibilityTreeLimits,
         lazyWebAccessibility: Bool,
         observation: SnapshotObservationOptions,
-        windowBound: Bool = false
+        displayNote: String?,
+        windowBound: Bool
     ) -> AppSnapshot {
         let windowBounds = windowCapture.bounds
         let screenshot = observation.includeScreenshot ? windowCapture.screenshotResult()
@@ -298,7 +315,7 @@ enum SnapshotBuilder {
                                screenshotData: screenshotData, mode: .accessibility, treeLines: [],
                                focusedSummary: nil, focusedElement: nil, selectedText: nil,
                                windowElement: rootElement, elements: [:], screenshotNote: screenshot.note,
-                               observation: observation)
+                               observation: observation, displayNote: displayNote, windowBound: windowBound)
         }
         var focusedElement = preferredFocusedElement(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
         // A window read by id need not be the key window; focus held in another window is not its
@@ -371,7 +388,9 @@ enum SnapshotBuilder {
             windowElement: rootElement,
             elements: renderer.records,
             screenshotNote: screenshot.note,
-            observation: observation
+            observation: observation,
+            displayNote: displayNote,
+            windowBound: windowBound
         )
     }
 
@@ -852,7 +871,7 @@ enum BlockingAsyncBridge {
 
         if Thread.isMainThread {
             while semaphore.wait(timeout: .now()) == .timedOut {
-                if let deadline, Date() >= deadline {
+                if let deadline, Date().isAtOrAfter(deadline) {
                     return false
                 }
 
@@ -2492,6 +2511,14 @@ extension SnapshotBuilder {
         )
     }
 
+    static func focusedWindowID(pid: pid_t) -> CGWindowID? {
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.1)
+        return copyElement(appElement, attribute: kAXFocusedWindowAttribute).flatMap {
+            SkyLightSPI.shared.windowID(for: $0)
+        }
+    }
+
     /// The app's windows as accessibility lists them on this Space, read-only: the window_id that
     /// get_app_state and query take, title, subrole, whether it is the app's focused window,
     /// whether it is minimized, and its frame in screen points.
@@ -2547,7 +2574,7 @@ extension SnapshotBuilder {
         return (freshContext, fresh)
     }
 
-    private static func belongsToWindow(_ element: AXUIElement, window: AXUIElement) -> Bool {
+    static func belongsToWindow(_ element: AXUIElement, window: AXUIElement) -> Bool {
         if CFEqual(element, window) { return true }
         // AppKit sheet controls can report the enclosing document as AXWindow.
         // A different AXWindow is not decisive: verify the bounded parent chain.
