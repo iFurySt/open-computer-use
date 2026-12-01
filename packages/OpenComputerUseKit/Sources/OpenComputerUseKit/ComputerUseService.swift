@@ -574,7 +574,7 @@ func clickAttributeWasSet(_ result: AXError, attribute: String) throws -> Bool {
     switch result {
     case .success:
         return true
-    case .attributeUnsupported, .actionUnsupported, .illegalArgument, .noValue, .notImplemented, .invalidUIElement:
+    case _ where accessibilityWriteProvesNothingApplied(result):
         return false
     case .failure, .cannotComplete:
         throw ComputerUseError.message(clickMayHaveActedMessage(what: "setting \(attribute)", result: result))
