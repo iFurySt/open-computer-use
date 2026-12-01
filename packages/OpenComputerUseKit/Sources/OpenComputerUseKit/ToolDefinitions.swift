@@ -181,7 +181,7 @@ public enum ToolDefinitions {
                     "y": numberProperty(description: "Optional Y coordinate in screenshot pixel coordinates (must be paired with x)"),
                     "pages": numberProperty(description: "Number of pages to scroll. Fractional values are supported. Defaults to 1"),
                     "scroll_mode": stringProperty(
-                        description: "Scroll event mode: line (default, discrete wheel lines) or continuous (trackpad-like pixel units with isContinuous=1).",
+                        description: "macOS scroll event mode: line (default, discrete wheel lines) or continuous (phased trackpad-like pixel gesture with isContinuous=1).",
                         enumValues: ScrollMode.allCases.map(\.rawValue)
                     ),
                 ],

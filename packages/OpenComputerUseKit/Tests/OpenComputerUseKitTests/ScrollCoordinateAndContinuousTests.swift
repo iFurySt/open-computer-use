@@ -24,42 +24,56 @@ final class ScrollCoordinateAndContinuousTests: XCTestCase {
         XCTAssertThrowsError(try parseScrollMode("smooth"))
     }
 
-    func testScrollRejectsHalfCoordinatePair() {
+    func testScrollRejectsHalfCoordinatePairAndMutuallyExclusiveArguments() {
         let dispatcher = ComputerUseToolDispatcher()
-        let result = dispatcher.callToolAsResult(
+        let half = dispatcher.callToolAsResult(
             name: "scroll",
             arguments: ["app": "Finder", "direction": "down", "x": 100]
         )
-        XCTAssertTrue(result.isError)
-        XCTAssertTrue(result.primaryText?.contains("both x and y") == true)
+        XCTAssertTrue(half.isError)
+        XCTAssertTrue(half.primaryText?.contains("both x and y") == true)
+
+        let both = dispatcher.callToolAsResult(
+            name: "scroll",
+            arguments: ["app": "Finder", "direction": "down", "element_index": "1", "x": 100, "y": 200]
+        )
+        XCTAssertTrue(both.isError)
+        XCTAssertTrue(both.primaryText?.contains("not both") == true)
     }
 
-    func testMakeScrollEventContinuousSetsPixelUnitsAndContinuousFlag() throws {
-        let lineEvent = try InputSimulation.makeScrollEvent(
+    func testMakeScrollEventsContinuousEmitsPhasedGestureAndScalesToViewport() throws {
+        let lineEvents = try InputSimulation.makeScrollEvents(
             at: CGPoint(x: 200, y: 300),
             direction: "down",
             pages: 1.0,
             mode: .line
         )
-        XCTAssertEqual(lineEvent.getIntegerValueField(.scrollWheelEventIsContinuous), 0)
-        XCTAssertEqual(lineEvent.getIntegerValueField(.scrollWheelEventDeltaAxis1), -12)
+        XCTAssertEqual(lineEvents.count, 1)
+        XCTAssertEqual(lineEvents[0].getIntegerValueField(.scrollWheelEventIsContinuous), 0)
+        XCTAssertEqual(lineEvents[0].getIntegerValueField(.scrollWheelEventDeltaAxis1), -12)
 
-        let continuousEvent = try InputSimulation.makeScrollEvent(
+        let continuousEvents = try InputSimulation.makeScrollEvents(
             at: CGPoint(x: 200, y: 300),
             direction: "down",
             pages: 0.5,
-            mode: .continuous
+            mode: .continuous,
+            viewportExtent: 1000
         )
-        XCTAssertEqual(continuousEvent.getIntegerValueField(.scrollWheelEventIsContinuous), 1)
-        XCTAssertEqual(continuousEvent.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), -210)
-        XCTAssertEqual(continuousEvent.location.x, 200, accuracy: 0.5)
-        XCTAssertEqual(continuousEvent.location.y, 300, accuracy: 0.5)
+        XCTAssertEqual(continuousEvents.count, 3)
+        XCTAssertEqual(continuousEvents[0].getIntegerValueField(.scrollWheelEventScrollPhase), 1) // began
+        XCTAssertEqual(continuousEvents[1].getIntegerValueField(.scrollWheelEventScrollPhase), 2) // changed
+        XCTAssertEqual(continuousEvents[2].getIntegerValueField(.scrollWheelEventScrollPhase), 4) // ended
+        XCTAssertEqual(continuousEvents[1].getIntegerValueField(.scrollWheelEventIsContinuous), 1)
+        // 1000 * 0.7 * 0.5 = 350
+        XCTAssertEqual(continuousEvents[1].getIntegerValueField(.scrollWheelEventPointDeltaAxis1), -350)
     }
 
-    func testPixelScrollDirections() {
+    func testPixelScrollDirectionsAndMinimumClamp() {
         XCTAssertEqual(InputSimulation.pixelWheel1(direction: "up", pages: 1), 420)
-        XCTAssertEqual(InputSimulation.pixelWheel1(direction: "down", pages: 1), -420)
-        XCTAssertEqual(InputSimulation.pixelWheel2(direction: "left", pages: 0.5), 210)
-        XCTAssertEqual(InputSimulation.pixelWheel2(direction: "right", pages: 0.5), -210)
+        XCTAssertEqual(InputSimulation.pixelWheel1(direction: "down", pages: 1, viewportExtent: 800), -560)
+        // Small popover (60 px tall) clamps basePerPage to 80 px
+        XCTAssertEqual(InputSimulation.pixelWheel1(direction: "down", pages: 1, viewportExtent: 60), -80)
+        XCTAssertEqual(InputSimulation.pixelWheel2(direction: "left", pages: 0.5, viewportExtent: 1000), 350)
+        XCTAssertEqual(InputSimulation.pixelWheel2(direction: "right", pages: 0.5, viewportExtent: 1000), -350)
     }
 }

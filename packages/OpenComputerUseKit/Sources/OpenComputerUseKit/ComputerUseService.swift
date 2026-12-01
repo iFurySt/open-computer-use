@@ -1042,6 +1042,11 @@ public final class ComputerUseService {
         if (x == nil) != (y == nil) {
             throw ComputerUseError.invalidArguments("scroll requires both x and y when scrolling by coordinates")
         }
+        if elementIndex != nil && (x != nil || y != nil) {
+            throw ComputerUseError.invalidArguments("scroll accepts either element_index or x/y coordinates, not both")
+        }
+
+        let isHorizontal = normalized == "left" || normalized == "right"
 
         if let elementIndex {
             let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
@@ -1055,6 +1060,9 @@ public final class ComputerUseService {
                 Thread.sleep(forTimeInterval: 0.15)
                 return try actionResult(for: query)
             }
+
+            let targetFrame = record.localFrame ?? snapshot.windowBounds
+            let viewportExtent = targetFrame.map { isHorizontal ? $0.width : $0.height }
 
             if scrollMode == .line,
                let repeatCount = integralScrollPageCount(pages),
@@ -1071,6 +1079,7 @@ public final class ComputerUseService {
                     direction: normalized,
                     pages: pages,
                     scrollMode: scrollMode,
+                    viewportExtent: viewportExtent,
                     targetDescription: "element_index=\(elementIndex)",
                     snapshot: snapshot
                 )
@@ -1082,12 +1091,13 @@ public final class ComputerUseService {
         }
 
         let snapshot = try currentSnapshot(for: query)
+        let windowExtent = snapshot.windowBounds.map { isHorizontal ? $0.width : $0.height }
         if let x, let y {
             guard snapshot.observation.includeScreenshot else {
                 throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
             }
             if snapshot.mode == .fixture {
-                try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: "fixture-scroll-area", x: x, y: y, direction: normalized, pages: pages))
+                try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: "fixture-scroll-view", x: x, y: y, direction: normalized, pages: pages))
                 Thread.sleep(forTimeInterval: 0.15)
                 return try actionResult(for: query)
             }
@@ -1097,6 +1107,7 @@ public final class ComputerUseService {
                 direction: normalized,
                 pages: pages,
                 scrollMode: scrollMode,
+                viewportExtent: windowExtent,
                 targetDescription: "coords=(\(Int(x)), \(Int(y)))",
                 snapshot: snapshot
             )
@@ -1104,7 +1115,7 @@ public final class ComputerUseService {
         }
 
         if snapshot.mode == .fixture {
-            try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: "fixture-scroll-area", direction: normalized, pages: pages))
+            try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: "fixture-scroll-view", direction: normalized, pages: pages))
             Thread.sleep(forTimeInterval: 0.15)
             return try actionResult(for: query)
         }
@@ -1117,6 +1128,7 @@ public final class ComputerUseService {
             direction: normalized,
             pages: pages,
             scrollMode: scrollMode,
+            viewportExtent: windowExtent,
             targetDescription: "window_center",
             snapshot: snapshot
         )
@@ -2706,6 +2718,7 @@ public final class ComputerUseService {
         direction: String,
         pages: Double,
         scrollMode: ScrollMode = .line,
+        viewportExtent: CGFloat? = nil,
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
@@ -2721,11 +2734,11 @@ public final class ComputerUseService {
                 snapshot: snapshot
             )
             InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
-            try InputSimulation.scrollGlobally(at: eventPoint, direction: direction, pages: pages, mode: scrollMode)
+            try InputSimulation.scrollGlobally(at: eventPoint, direction: direction, pages: pages, mode: scrollMode, viewportExtent: viewportExtent)
             return
         }
 
-        try InputSimulation.scrollTargeted(at: eventPoint, direction: direction, pages: pages, mode: scrollMode, pid: snapshot.app.pid)
+        try InputSimulation.scrollTargeted(at: eventPoint, direction: direction, pages: pages, mode: scrollMode, viewportExtent: viewportExtent, pid: snapshot.app.pid)
     }
 
     private func performDragEvent(
