@@ -18,6 +18,8 @@ on:
       - 'scripts/tests/windows-text-smoke.ps1'
       - 'scripts/tests/windows-screen.test.ps1'
       - 'scripts/tests/windows-approval-smoke.ps1'
+      - 'scripts/tests/windows-dialog-smoke.ps1'
+      - 'scripts/tests/fixtures/WindowsDialogFixture.ps1'
       - 'scripts/tests/fixtures/WindowsTextFixture.ps1'
       - 'scripts/tests/fixtures/WindowsPopupFixture.ps1'
       - 'scripts/tests/windows-elevated-target.test.ps1'
@@ -99,6 +101,8 @@ jobs:
         run: ./scripts/tests/windows-input-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: Real WPF popups and window targeting through MCP
         run: ./scripts/tests/windows-popup-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
+      - name: Real cross-process file dialog through MCP
+        run: ./scripts/tests/windows-dialog-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: Real per-app approval prompts through MCP
         run: ./scripts/tests/windows-approval-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: Real WPF text selection and editing chords through MCP

@@ -21,8 +21,9 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClientsideProviders
 
-Add-Type -TypeDefinition @"
+Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -362,7 +363,23 @@ public static class OCUWin32 {
         }
     }
 }
+
+// The managed UI Automation client loads its providers for Win32 controls (Edit, Button, ComboBox, list views...)
+// on first use, but that load fails when the caller is PowerShell's dynamic code, and every such control then shows
+// as a bare pane without patterns. Registering the same providers through the public API from compiled code works.
+public static class OCUAutomationProviders {
+    public static bool Register() {
+        try {
+            System.Windows.Automation.ClientSettings.RegisterClientSideProviders(
+                UIAutomationClientsideProviders.UIAutomationClientSideProviders.ClientSideProviderDescriptionTable);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+}
 "@
+[void][OCUAutomationProviders]::Register()
 
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
@@ -382,6 +399,7 @@ $EM_SETSEL = 0x00B1
 $EM_REPLACESEL = 0x00C2
 $EM_CANUNDO = 0x00C6
 $EM_SCROLLCARET = 0x00B7
+$BM_CLICK = 0x00F5
 $WM_CUT = 0x0300
 $WM_COPY = 0x0301
 $WM_PASTE = 0x0302
@@ -1110,11 +1128,19 @@ function Resolve-App([string]$query) {
     }
     $windows = @(Get-AppWindows)
     $pidValue = 0
-    $isPid = [int]::TryParse($normalized, [ref]$pidValue)
+    $wideNumber = [long]0
+    $isPid = [int]::TryParse($normalized, [ref]$pidValue) -or [long]::TryParse($normalized, [ref]$wideNumber)
     $match = $null
     # A numeric PID is an identity, never a fallback title or executable name.
     if ($isPid) {
         $match = $windows | Where-Object { $_.Id -eq $pidValue } | Select-Object -First 1
+        if ($null -eq $match) {
+            # A process whose only windows are owned dialogs (a browser's file dialog), or a window_id from
+            # list_windows given as the app.
+            $long = [long]0; [void][long]::TryParse($normalized, [ref]$long)
+            $allWindows = @(Get-AppWindows -IncludeOwned)
+            $match = @($allWindows | Where-Object { $_.Id -eq $pidValue -and $_.Enabled }) + @($allWindows | Where-Object { [long]$_.MainWindowHandle -eq $long }) | Select-Object -First 1
+        }
         if ($null -eq $match) { throw "appNotFound(`"$query`")" }
     } else {
         $match = Get-TaskbarWindows $windows | Where-Object { $_.TaskbarName -ieq $normalized } | Select-Object -First 1
@@ -1206,10 +1232,15 @@ function Resolve-ModalWindow($match) {
         $key = [long]$match.MainWindowHandle
         if ($depth -ge 32 -or $seen.ContainsKey($key)) { throw "Modal window chain changed; observe the app again." }
         $seen[$key] = $true
-        $dialog = $windows | Where-Object {
-            $_.Owner -eq $match.MainWindowHandle -and $_.ProcessId -eq $match.Id
-        } | Select-Object -First 1
+        # The app's own dialog first; otherwise a dialog another process shows for it, as Chromium browsers do
+        # with the file dialog. Observation and input then go to that dialog and its process.
+        $owned = @($windows | Where-Object { $_.Owner -eq $match.MainWindowHandle })
+        $dialog = @($owned | Where-Object { $_.ProcessId -eq $match.Id }) + @($owned | Where-Object { $_.ProcessId -ne $match.Id -and $_.Enabled }) | Select-Object -First 1
         if ($null -eq $dialog) { break }
+        if ([int]$dialog.ProcessId -ne $match.Id) {
+            $match.Id = [int]$dialog.ProcessId
+            try { $match.ProcessName = (Get-Process -Id $dialog.ProcessId -ErrorAction Stop).ProcessName } catch { }
+        }
         $match.MainWindowHandle = $dialog.Handle
         $match.MainWindowTitle = $dialog.Title
         $match.Enabled = $dialog.Enabled
@@ -1265,6 +1296,14 @@ function Resolve-WindowById([string]$query, [long]$windowId) {
     if (-not $belongs) {
         # The app may be named by another of its windows, such as its main window's title.
         try { $belongs = (Resolve-App $query).Id -eq $window.Id } catch { }
+    }
+    # A window another process shows for the app (a browser's file dialog) is owned by one of the app's windows.
+    $owner = $window
+    for ($depth = 0; -not $belongs -and $owner.Owner -ne 0 -and $depth -lt 8; $depth++) {
+        $owner = $windows | Where-Object { [long]$_.MainWindowHandle -eq [long]$owner.Owner } | Select-Object -First 1
+        if ($null -eq $owner) { break }
+        $belongs = ([string]$owner.Id -eq $normalized) -or ($owner.ProcessName -ieq $processQuery) -or
+            (-not [string]::IsNullOrEmpty($owner.MainWindowTitle) -and ([string]$owner.MainWindowTitle).IndexOf($normalized, [StringComparison]::OrdinalIgnoreCase) -ge 0)
     }
     if (-not $belongs) { throw "Window $windowId belongs to $($window.ProcessName) (pid $($window.Id)), not '$query'." }
     return (Resolve-ModalWindow $window)
@@ -2197,6 +2236,16 @@ function Invoke-PreferredClick($element) {
     if ($null -ne $toggle) {
         Invoke-VerifiedToggle $toggle
         return $true
+    }
+    # A Win32 button that UI Automation shows without a pattern, such as the split Open button of a file dialog.
+    $handle = Get-NativeWindowHandle $element
+    if ($handle -ne [IntPtr]::Zero) {
+        $className = [OCUWin32]::ClassName($handle)
+        if ($className -match '(^|\.)BUTTON(\.|$)' -and [OCUWin32]::IsWindowEnabled($handle)) {
+            if (-not [OCUWin32]::PostMessage($handle, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "PostMessage BM_CLICK delivery failed." }
+            Add-ActionNote "click: sent BM_CLICK to the $className window, which has no UI Automation pattern."
+            return $true
+        }
     }
     return $false
 }
