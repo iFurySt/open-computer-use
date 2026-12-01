@@ -150,6 +150,11 @@ final class AgentDisplay: @unchecked Sendable {
         parked[windowID] = ParkedWindow(pid: pid, element: window, originalPosition: position)
         installExitHookIfNeeded()
         waitForWindow(windowID, toLandOn: displaySpaceIDs, or: bounds)
+        if AgentDisplayBrowserIsolation.shouldFitParkedWindow(),
+           let landedFrame = Self.windowFrame(windowID),
+           AgentDisplayBrowserIsolation.needsResizeRetry(windowFrame: landedFrame, displayBounds: bounds) {
+            AgentDisplayBrowserIsolation.placeAndResizeWindow(window, in: bounds)
+        }
         TimingLog.log("agent_display.park", since: start)
         return bounds
     }

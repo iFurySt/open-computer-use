@@ -3,6 +3,21 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
+/// Metadata describing an on-screen window candidate returned by `CGWindowListCopyWindowInfo`.
+public struct BrowserWindowCandidate: Equatable, Sendable {
+    public let id: CGWindowID
+    public let pid: pid_t
+    public let layer: Int
+    public let bounds: CGRect
+
+    public init(id: CGWindowID, pid: pid_t, layer: Int, bounds: CGRect) {
+        self.id = id
+        self.pid = pid
+        self.layer = layer
+        self.bounds = bounds
+    }
+}
+
 /// Safe browser window isolation and delayed resize handling for `agent_display`.
 ///
 /// When a URL is opened in an already-running macOS browser via `NSWorkspace.open`,
@@ -10,9 +25,10 @@ import Foundation
 /// tab pollution on the user's screen or moving the user's window onto `agent_display`.
 /// This helper:
 /// 1. Generates an AppleScript command to open a dedicated window for 7 major macOS browsers.
-/// 2. Diffs pre-existing vs. post-open `CGWindowID`s so only the newly created window is moved.
-/// 3. Retries AX sizing when a newly placed window keeps the main monitor's dimensions
-///    (macOS can ignore initial resize requests on virtual displays for the first few seconds).
+/// 2. Filters post-open `CGWindowID`s strictly by `pid`, `layer == 0`, and minimum standard window size
+///    so sheets, popovers, or helper windows are never selected.
+/// 3. Retries AX positioning AND sizing (verifying both `kAXPositionAttribute` and `kAXSizeAttribute`)
+///    when a newly placed window keeps the main monitor's dimensions on `agent_display`.
 public enum AgentDisplayBrowserIsolation {
     /// Bundle identifiers for macOS browsers that support creating an isolated window via AppleScript.
     public static let scriptableBrowserBundleIDs: Set<String> = [
@@ -30,10 +46,29 @@ public enum AgentDisplayBrowserIsolation {
         return scriptableBrowserBundleIDs.contains(bundleID)
     }
 
-    /// Returns the first newly created window ID not present in `before`, or nil if no new window appeared.
-    /// Ensures an existing user window is never mistaken for a freshly opened agent window.
-    public static func newlyCreatedWindowID(before: Set<CGWindowID>, after: [CGWindowID]) -> CGWindowID? {
-        after.first { !before.contains($0) }
+    public static func shouldFitParkedWindow(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        guard let raw = environment["OPEN_COMPUTER_USE_AGENT_DISPLAY_FIT_WINDOW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    /// Returns the first newly created top-level window matching `targetPID`, `layer == 0`,
+    /// and standard minimum dimensions (`>= 60×60`), ignoring sheets, popovers, and other PIDs.
+    public static func newlyCreatedWindowID(
+        forPID targetPID: pid_t,
+        before: Set<CGWindowID>,
+        after: [BrowserWindowCandidate]
+    ) -> CGWindowID? {
+        after.first { candidate in
+            candidate.pid == targetPID
+                && candidate.layer == 0
+                && candidate.bounds.width >= 60
+                && candidate.bounds.height >= 60
+                && !before.contains(candidate.id)
+        }?.id
     }
 
     /// Determines whether a window frame on `displayBounds` needs a delayed AX resize retry
@@ -51,8 +86,8 @@ public enum AgentDisplayBrowserIsolation {
             .replacingOccurrences(of: "\r", with: "")
     }
 
-    /// Builds an AppleScript snippet that opens `url` in a dedicated window positioned at `bounds`
-    /// without stealing focus from the user's active browser window.
+    /// Builds an AppleScript snippet that opens `url` in a dedicated window positioned at `bounds`.
+    /// For Safari, references the window owning the newly created document rather than blindly using `front window`.
     public static func newWindowAppleScript(bundleID: String, url: URL, bounds: CGRect) -> String? {
         guard isScriptableBrowser(bundleID: bundleID) else { return nil }
         let address = escapeAppleScriptString(url.absoluteString)
@@ -62,8 +97,9 @@ public enum AgentDisplayBrowserIsolation {
             let appName = bundleID == "com.apple.Safari" ? "Safari" : "Safari Technology Preview"
             return """
             tell application "\(appName)"
-                make new document with properties {URL:"\(address)"}
-                set bounds of front window to \(box)
+                set newDoc to make new document with properties {URL:"\(address)"}
+                set targetWin to first window whose document is newDoc
+                set bounds of targetWin to \(box)
             end tell
             """
         case "com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac", "com.vivaldi.Vivaldi":
@@ -94,7 +130,34 @@ public enum AgentDisplayBrowserIsolation {
         }
     }
 
-    /// Retries positioning and sizing an AX window onto `bounds` until it lands or `maxAttempts` is exhausted.
+    /// Retries positioning AND sizing a window onto `bounds`, verifying both origin and size
+    /// before succeeding. Uses injectable closures for deterministic unit testing.
+    @discardableResult
+    public static func placeAndResizeWindow(
+        in bounds: CGRect,
+        maxAttempts: Int = 3,
+        retryDelay: TimeInterval = 0.15,
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        applyFrame: (CGPoint, CGSize) -> Void,
+        readFrame: () -> CGRect?
+    ) -> Bool {
+        let desiredOrigin = CGPoint(x: bounds.minX, y: bounds.minY)
+        let desiredSize = CGSize(width: bounds.width, height: bounds.height)
+        for attempt in 0..<max(1, maxAttempts) {
+            applyFrame(desiredOrigin, desiredSize)
+            if let current = readFrame(),
+               bounds.contains(CGPoint(x: current.minX + 1, y: current.minY + 1)),
+               !needsResizeRetry(windowFrame: current, displayBounds: bounds) {
+                return true
+            }
+            if attempt + 1 < maxAttempts {
+                sleep(retryDelay)
+            }
+        }
+        return false
+    }
+
+    /// Convenience AXUIElement overload for `placeAndResizeWindow`.
     @discardableResult
     public static func placeAndResizeWindow(
         _ window: AXUIElement,
@@ -102,25 +165,38 @@ public enum AgentDisplayBrowserIsolation {
         maxAttempts: Int = 3,
         retryDelay: TimeInterval = 0.15
     ) -> Bool {
-        for _ in 0..<max(1, maxAttempts) {
-            var origin = CGPoint(x: bounds.minX, y: bounds.minY)
-            if let posVal = AXValueCreate(.cgPoint, &origin) {
-                _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
-            }
-            var size = CGSize(width: bounds.width, height: bounds.height)
-            if let sizeVal = AXValueCreate(.cgSize, &size) {
-                _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
-            }
-            var posRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
-               let posRef, CFGetTypeID(posRef) == AXValueGetTypeID() {
-                var current = CGPoint.zero
-                if AXValueGetValue(posRef as! AXValue, .cgPoint, &current), bounds.contains(current) {
-                    return true
+        placeAndResizeWindow(
+            in: bounds,
+            maxAttempts: maxAttempts,
+            retryDelay: retryDelay,
+            applyFrame: { origin, size in
+                var mutableOrigin = origin
+                if let posVal = AXValueCreate(.cgPoint, &mutableOrigin) {
+                    _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posVal)
                 }
+                var mutableSize = size
+                if let sizeVal = AXValueCreate(.cgSize, &mutableSize) {
+                    _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeVal)
+                }
+            },
+            readFrame: {
+                var posRef: CFTypeRef?
+                var sizeRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
+                      AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                      let posRef, let sizeRef,
+                      CFGetTypeID(posRef) == AXValueGetTypeID(),
+                      CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+                    return nil
+                }
+                var origin = CGPoint.zero
+                var size = CGSize.zero
+                guard AXValueGetValue(posRef as! AXValue, .cgPoint, &origin),
+                      AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else {
+                    return nil
+                }
+                return CGRect(origin: origin, size: size)
             }
-            Thread.sleep(forTimeInterval: retryDelay)
-        }
-        return false
+        )
     }
 }
