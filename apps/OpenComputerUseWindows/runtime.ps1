@@ -1787,11 +1787,12 @@ if ($Serve) {
     $stdout = [Console]::Out
     $stdout.WriteLine($responsePrefix + '{"ok":true,"ready":true}')
     $stdout.Flush()
-    while ($null -ne ($operationJson = $stdin.ReadLine())) {
-        if ([string]::IsNullOrWhiteSpace($operationJson)) { continue }
+    # A name of its own: tests load the definitions that come before the one-shot operation line below.
+    while ($null -ne ($requestLine = $stdin.ReadLine())) {
+        if ([string]::IsNullOrWhiteSpace($requestLine)) { continue }
         $response = $null
         try {
-            $operation = $operationJson | ConvertFrom-Json
+            $operation = $requestLine | ConvertFrom-Json
             # Discard stray pipeline output so only the response line reaches the bridge.
             . $dispatchBlock | Out-Null
         } catch {
