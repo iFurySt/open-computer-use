@@ -369,6 +369,15 @@ enum SnapshotBuilder {
         }
 
         var treeLines = renderer.lines
+        var elementRecords = renderer.records
+        if observation.includeAX {
+            _ = VisionOCRFallback.augmentSparseSnapshot(
+                records: &elementRecords,
+                treeLines: &treeLines,
+                screenshotData: screenshotData,
+                windowBounds: windowBounds
+            )
+        }
         if let occlusionNote {
             treeLines.append(occlusionNote)
         }
@@ -386,7 +395,7 @@ enum SnapshotBuilder {
             focusedElement: focusedElement,
             selectedText: selectedText,
             windowElement: rootElement,
-            elements: renderer.records,
+            elements: elementRecords,
             screenshotNote: screenshot.note,
             observation: observation,
             displayNote: displayNote,
