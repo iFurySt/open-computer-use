@@ -1,7 +1,7 @@
-param([Parameter(Mandatory = $true)][string]$NativePath)
+param([Parameter(Mandatory = $true)][string]$NativePath, [switch]$ExpectOriginal)
 # A standard Open dialog shown by another process and owned by the app's window, as in Chromium browsers, through
 # native MCP: observing the app reaches the dialog, its File name box takes a value, and Open returns that file.
-# The dialog is also reachable by its window_id passed as the app.
+# An explicit window_id must still belong to the owner app or its verified modal dialog.
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "windows-fixture-state.ps1")
 if ($env:OS -ne "Windows_NT") { throw "Windows desktop required" }
@@ -9,10 +9,7 @@ $NativePath = (Resolve-Path -LiteralPath $NativePath).Path
 $directory = Join-Path ([System.IO.Path]::GetTempPath()) ("ocu-dialog-" + [Guid]::NewGuid())
 [void](New-Item -ItemType Directory -Path $directory)
 $stateFile = Join-Path $directory "state.json"
-# The dialog lists its own folder: the state and command files written next to state.json would change its list.
-$uploadDirectory = Join-Path $directory "upload"
-[void](New-Item -ItemType Directory -Path $uploadDirectory)
-$upload = Join-Path $uploadDirectory "upload.png"
+$upload = Join-Path $directory "upload.png"
 $fixture = $null
 $native = $null
 $requestId = 0
@@ -47,11 +44,6 @@ function Call-Tool($tool, $arguments) {
     Send-Request "tools/call" @{ name = $tool; arguments = $arguments }
 }
 function Text($result) { ($result.content | Where-Object type -eq "text" | ForEach-Object text) -join "`n" }
-function Index-Of($result, $pattern) {
-    $found = [regex]::Matches((Text $result), "(?m)^\s*(\d+) $pattern")
-    Assert ($found.Count -ge 1) "No element matches '$pattern':`n$(Text $result)"
-    $found[0].Groups[1].Value
-}
 
 try {
     Add-Type -AssemblyName System.Drawing
@@ -74,32 +66,49 @@ try {
     $null = Send-Request "initialize" @{ protocolVersion = "2025-03-26"; capabilities = @{}; clientInfo = @{ name = "windows-dialog-smoke"; version = "1" } }
 
     $script:sequence += 1
-    [System.IO.File]::WriteAllText(($stateFile + ".command"), (@{ sequence = $script:sequence; kind = "open"; directory = $uploadDirectory } | ConvertTo-Json -Compress), [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText(($stateFile + ".command"), (@{ sequence = $script:sequence; kind = "open"; directory = $directory } | ConvertTo-Json -Compress), [System.Text.Encoding]::UTF8)
     Wait-For { -not (Read-State).ownerEnabled } "the Open dialog disables its owner"
     Start-Sleep -Milliseconds 1500
 
     # The owner is disabled behind a dialog of another process: observing the app reaches the dialog.
     $observed = Call-Tool "get_app_state" @{ include_screenshot = $false }
+    if ($ExpectOriginal) {
+        Assert (-not $observed.isError -and (Text $observed) -match 'Window: "OCU Dialog Owner"') "Baseline did not observe the blocked owner"
+        Write-Output "PASS: baseline observes the blocked owner while the cross-process dialog is open."
+        return
+    }
     Assert (-not $observed.isError -and (Text $observed) -match 'Window: "Open"') "The app was not observed through its dialog:`n$(Text $observed)"
-    $listed = Text (Call-Tool "list_windows" @{})
-    $dialog = @(($listed | ConvertFrom-Json).windows | Where-Object { $_.title -eq "Open" -and $_.class -eq "#32770" })
-    Assert ($dialog.Count -eq 1) "list_windows did not list the dialog:`n$listed"
-    $dialogId = [string]$dialog[0].window_id
-    $byId = Call-Tool "get_app_state" @{ app = $dialogId; include_screenshot = $false }
-    Assert (-not $byId.isError -and (Text $byId) -match 'Window: "Open"') "The dialog's window_id was not accepted as the app:`n$(Text $byId)"
-    Write-Output "Cross-process dialog: observed through its owner and by its window_id."
+    $listed = (Text (Call-Tool "list_windows" @{})) | ConvertFrom-Json
+    $dialog = $listed.windows | Where-Object { $_.title -eq "Open" -and $_.class -eq "#32770" } | Select-Object -First 1
+    Assert ($null -ne $dialog -and $dialog.owner_window_id -eq (Read-State).handle) "list_windows did not report the verified owned dialog"
+    $byId = Call-Tool "get_app_state" @{ window_id = [long]$dialog.window_id; include_screenshot = $false }
+    Assert (-not $byId.isError -and (Text $byId) -match 'Window: "Open"') "The dialog's window_id was not accepted:`n$(Text $byId)"
 
-    $fileName = Index-Of $observed "edit File name:"
-    $set = Call-Tool "set_value" @{ app = $dialogId; element_index = $fileName; value = $upload }
-    Assert (-not $set.isError) "The File name box did not take the path:`n$(Text $set)"
-    # The split Open button has no UI Automation pattern; the click falls back to BM_CLICK.
-    $open = Index-Of $set "(?:split button|button|pane) Open(?=\s|$)"
-    $clicked = Call-Tool "click" @{ app = $dialogId; element_index = $open }
-    Assert ((Text $clicked) -match "BM_CLICK|was delivered") "Open was not pressed:`n$(Text $clicked)"
-    Wait-For { (Read-Dialog).result -eq "OK" } "the dialog returns OK"
+    # The shell's Win32 field may appear as a generic pane in UI Automation.
+    # A fresh Open dialog focuses its File name edit, so use the normal focused typing path.
+    $typed = Call-Tool "type_text" @{ text = $upload }
+    Assert (-not $typed.isError) "The File name box did not take the path:`n$(Text $typed)"
+    Wait-For { (Read-WindowsFixtureState ($stateFile + ".edit.json")).text -ceq $upload } "the file name edit contains the requested path"
+    Write-Output "The native edit contains the requested path."
+    # The shell can expose its Open button as a pane with no stable UI Automation identity.
+    # Use the current observed frame to click the button inside the verified dialog.
+    $visible = Call-Tool "get_app_state" @{ window_id = [long]$dialog.window_id }
+    Assert (-not $visible.isError -and ($visible.content | Where-Object type -eq "image")) "The file dialog screenshot was unavailable"
+    $open = [regex]::Matches((Text $visible), '(?m)^\s*\d+ (?:split button|button|pane) Open\s.*?Frame: \{x: (-?\d+), y: (-?\d+), width: (\d+), height: (\d+)\}')
+    Assert ($open.Count -eq 1) "Expected one visible Open button:`n$(Text $visible)"
+    $frame = $open[0].Groups
+    $x = [int]$frame[1].Value + [int]$frame[3].Value / 2
+    $y = [int]$frame[2].Value + [int]$frame[4].Value / 2
+    $clicked = Call-Tool "click" @{ x = $x; y = $y; click_method = "app_post" }
+    Assert (-not $clicked.isError) "Open was not pressed:`n$(Text $clicked)"
+    try { Wait-For { (Read-Dialog).result -eq "OK" } "the dialog returns OK" }
+    catch {
+        Write-Output (Text (Call-Tool "get_app_state" @{ include_screenshot = $false }))
+        throw
+    }
     Assert ((Read-Dialog).fileName -eq $upload) "The dialog returned $((Read-Dialog).fileName) instead of $upload"
     Wait-For { (Read-State).ownerEnabled } "the owner is enabled again"
-    Write-Output "File name set and Open pressed: the dialog returned the file."
+    Write-Output "Path typed and Open pressed: the dialog returned the file."
     Write-Output "PASS"
 } finally {
     if ($null -ne $native -and -not $native.HasExited) { $native.StandardInput.Close(); if (-not $native.WaitForExit(5000)) { $native.Kill() } }

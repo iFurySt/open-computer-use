@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RuntimePath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Get-TaskbarWindows", "Resolve-WindowById", "Test-OwnedByProcess", "Test-PopupWindow", "Test-PopupOwner", "Get-PopupWindows", "List-Windows")
+$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Get-TaskbarWindows", "Resolve-WindowById", "Test-PopupWindow", "Test-PopupOwner", "Get-PopupWindows", "List-Windows")
 $functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $true)
 if ($functions.Count -ne $names.Count) { throw "Production resolution functions missing: $($names | Where-Object { $_ -notin @($functions | ForEach-Object Name) })" }
 foreach ($function in $functions) { Invoke-Expression $function.Extent.Text }
@@ -141,11 +141,7 @@ Assert ($listed.Count -eq 7 -and $listed[0].window_id -eq 2004 -and $listed[0].k
     $find.kind -eq 'owned' -and $find.title -eq 'Find' -and $find.owner_window_id -eq 2000 -and
     $secondWindow.kind -eq 'window' -and $secondWindow.bounds.w -eq 400 -and
     @($listed | Where-Object window_id -eq 3000).Count -eq 0) "list_windows did not return the app's windows"
-# A dialog another process shows for the app (a browser's file dialog) is owned by one of the app's windows.
-[OCUWin32]::Add(3100, 960, "Open", 2000, $true, "#32770", $WS_OVERLAPPEDWINDOW, 0)
-Assert ((ResolveId "fixture" 3100).MainWindowHandle -eq [IntPtr]3100) "A dialog another process shows for the app was not resolved by window_id"
-Assert (@(((List-Windows "fixture") | ConvertFrom-Json).windows | Where-Object window_id -eq 3100).Count -eq 1) "list_windows did not list a dialog another process shows for the app"
-Write-Output "Windows: window_id by title, pid and owned window, a dialog from another process, other-app refusal, missing id, popup classification and list_windows passed."
+Write-Output "Windows: window_id by title, pid and owned window, other-app refusal, missing id, popup classification and list_windows passed."
 
 # Production dispatch must never post to the host frame when it is mapped to another app.
 $dispatch=@($ast.EndBlock.Statements|Where-Object{$_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -match '\$operation\.tool'})

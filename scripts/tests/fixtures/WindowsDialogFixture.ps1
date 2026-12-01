@@ -12,12 +12,50 @@ function Write-State($path, $state) {
 }
 
 if ($OwnerHandle -ne 0) {
-    Add-Type -TypeDefinition 'using System; public class ForeignOwner : System.Windows.Forms.IWin32Window { public ForeignOwner(IntPtr h) { Handle = h; } public IntPtr Handle { get; private set; } }' -ReferencedAssemblies System.Windows.Forms
+    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class ForeignOwner : System.Windows.Forms.IWin32Window {
+    public ForeignOwner(IntPtr handle) { Handle = handle; }
+    public IntPtr Handle { get; private set; }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetFocus();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int length);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int length);
+
+    public static string ReadFocusedEdit() {
+        IntPtr hwnd = GetFocus();
+        var type = new StringBuilder(256);
+        GetClassName(hwnd, type, type.Capacity);
+        if (type.ToString() != "Edit") return null;
+        var text = new StringBuilder(1024);
+        GetWindowText(hwnd, text, text.Capacity);
+        return text.ToString();
+    }
+}
+"@
     $dialog = New-Object Windows.Forms.OpenFileDialog
     $dialog.Title = 'Open'
     $dialog.InitialDirectory = $Directory
     $dialog.Filter = 'PNG images (*.png)|*.png|All files (*.*)|*.*'
-    $result = $dialog.ShowDialog((New-Object ForeignOwner ([IntPtr]$OwnerHandle)))
+    $script:lastEditText = $null
+    $editProbe = New-Object Windows.Forms.Timer
+    $editProbe.Interval = 100
+    $editProbe.Add_Tick({
+        $text = [ForeignOwner]::ReadFocusedEdit()
+        if ($null -ne $text -and $text -cne $script:lastEditText) {
+            Write-State ($StatePath + '.edit.json') @{ text = $text }
+            $script:lastEditText = $text
+        }
+    })
+    $editProbe.Start()
+    try { $result = $dialog.ShowDialog((New-Object ForeignOwner ([IntPtr]$OwnerHandle))) }
+    finally { $editProbe.Dispose() }
     Write-State ($StatePath + '.dialog.json') ([ordered]@{ result = [string]$result; fileName = $dialog.FileName })
     return
 }
