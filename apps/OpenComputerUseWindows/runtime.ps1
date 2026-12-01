@@ -856,7 +856,7 @@ function Assert-InputAllowed($process) {
     }
 }
 
-function Resolve-App([string]$query) {
+function Resolve-App([string]$query, [switch]$NoLaunch) {
     $normalized = $query.Trim()
     if ([string]::IsNullOrWhiteSpace($normalized)) { throw "app query must not be empty" }
     $processQuery = $normalized
@@ -887,7 +887,7 @@ function Resolve-App([string]$query) {
         return (Resolve-ModalWindow $match)
     }
 
-    if (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH") {
+    if (-not $NoLaunch -and (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH")) {
         try {
             $started = Start-Process -FilePath $normalized -PassThru
             for ($i = 0; $i -lt 20; $i++) {
@@ -1004,25 +1004,13 @@ function Get-AppWindows([switch]$IncludeOwned) {
     }
 }
 
-# A window_id names one top-level window, owned windows included. The app query must name the same process: its
-# pid, process name, the window's own title or taskbar name, or anything that resolves to that process.
+# Resolve the app independently so a title on another process cannot claim its name.
 function Resolve-WindowById([string]$query, [long]$windowId) {
-    $windows = @(Get-AppWindows -IncludeOwned)
-    $window = $windows | Where-Object { [long]$_.MainWindowHandle -eq $windowId } | Select-Object -First 1
+    $window = Get-AppWindows -IncludeOwned | Where-Object { [long]$_.MainWindowHandle -eq $windowId } | Select-Object -First 1
     if ($null -eq $window) { throw "windowNotFound($windowId): the window is closed or hidden. Run list_windows again." }
-    $normalized = $query.Trim()
-    $processQuery = $normalized
-    if ($processQuery.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase)) { $processQuery = $processQuery.Substring(0, $processQuery.Length - 4) }
-    $taskbar = @(Get-TaskbarWindows @($windows | Where-Object { $_.Owner -eq 0 }) | Where-Object { [long]$_.MainWindowHandle -eq $windowId })
-    $belongs = ([string]$window.Id -eq $normalized) -or ($window.ProcessName -ieq $processQuery) -or
-        (-not [string]::IsNullOrEmpty($window.MainWindowTitle) -and ([string]$window.MainWindowTitle).IndexOf($normalized, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-        ($taskbar.Count -gt 0 -and $taskbar[0].TaskbarName -ieq $normalized)
-    if (-not $belongs) {
-        # The app may be named by another of its windows, such as its main window's title.
-        try { $belongs = (Resolve-App $query).Id -eq $window.Id } catch { }
-    }
-    if (-not $belongs) { throw "Window $windowId belongs to $($window.ProcessName) (pid $($window.Id)), not '$query'." }
-    return (Resolve-ModalWindow $window)
+    $app = Resolve-App $query -NoLaunch
+    if ($window.Id -ne $app.Id) { throw "Window $windowId belongs to $($window.ProcessName) (pid $($window.Id)), not '$query'." }
+    return $window
 }
 
 # Windows the user just opened over an app: its menus, dropdown lists, tool windows and other popups. They are
@@ -1049,37 +1037,56 @@ function Get-VisiblePopupFrame([IntPtr]$hwnd) {
     return $frame
 }
 
+function Test-PopupOwner($window, [long]$targetHandle, $windowsByHandle) {
+    $owner = $window.Owner
+    for ($depth = 0; $owner -ne 0 -and $depth -lt 16; $depth++) {
+        if ($owner -eq $targetHandle) { return $true }
+        $parent = $windowsByHandle[$owner]
+        if ($null -eq $parent -or $parent.Id -ne $window.Id) { return $false }
+        $owner = $parent.Owner
+    }
+    return $false
+}
+
 function Get-PopupWindows($process) {
-    $main = [long]$process.MainWindowHandle
-    $popups = @(Get-AppWindows -IncludeOwned | Where-Object {
-        $_.Id -eq $process.Id -and [long]$_.MainWindowHandle -ne $main -and -not (Test-TaskbarClass $_.WindowClass) -and (Test-PopupWindow $_)
-    } | Where-Object { $null -ne (Get-VisiblePopupFrame ([IntPtr]$_.MainWindowHandle)) })
-    return @($popups | Select-Object -First 6)
+    $targetHandle = [long]$process.MainWindowHandle
+    $windows = @(Get-AppWindows -IncludeOwned | Where-Object { $_.Id -eq $process.Id })
+    $windowsByHandle = @{}
+    foreach ($window in $windows) { $windowsByHandle[[long]$window.MainWindowHandle] = $window }
+    return @($windows | Where-Object {
+        [long]$_.MainWindowHandle -ne $targetHandle -and (Test-PopupWindow $_) -and
+            (Test-PopupOwner $_ $targetHandle $windowsByHandle) -and
+            $null -ne (Get-VisiblePopupFrame ([IntPtr]$_.MainWindowHandle))
+    } | Select-Object -First 6)
 }
 
 function List-Windows([string]$query) {
-    $lines = New-Object System.Collections.Generic.List[string]
-    $pidFilter = 0
-    if (-not [string]::IsNullOrWhiteSpace($query)) { $pidFilter = (Resolve-App $query).Id }
+    $entries = New-Object System.Collections.Generic.List[object]
+    $pidFilter = (Resolve-App $query -NoLaunch).Id
     $windows = @(Get-AppWindows -IncludeOwned)
     $taskbars = @{}
-    foreach ($taskbar in @(Get-TaskbarWindows @($windows | Where-Object { $_.Owner -eq 0 }))) { $taskbars[[long]$taskbar.MainWindowHandle] = $taskbar.TaskbarName }
-    foreach ($window in $windows) {
-        if ($pidFilter -ne 0 -and $window.Id -ne $pidFilter) { continue }
-        $isPopup = Test-PopupWindow $window
-        $frame = if ($isPopup) { Get-VisiblePopupFrame ([IntPtr]$window.MainWindowHandle) } else { Get-CapturableWindowFrame ([IntPtr]$window.MainWindowHandle) }
-        if ($null -eq $frame) { continue }
-        $title = $taskbars[[long]$window.MainWindowHandle]
-        if ([string]::IsNullOrWhiteSpace($title)) { $title = $window.MainWindowTitle }
-        if ([string]::IsNullOrWhiteSpace($title)) { $title = "untitled" }
-        $kind = if ($taskbars.ContainsKey([long]$window.MainWindowHandle)) { "taskbar" } elseif ($isPopup) { "popup" } elseif ($window.Owner -ne 0) { "owned" } else { "window" }
-        $owner = if ($window.Owner -ne 0) { " owner=$($window.Owner)" } else { "" }
-        $disabled = if ($window.Enabled) { "" } else { ", disabled" }
-        $lines.Add(("window_id={0} -- {1} [pid={2}, {3}, title={4}, class={5}{6}, at {7},{8} {9}x{10}{11}]" -f
-            [long]$window.MainWindowHandle, $window.ProcessName, $window.Id, $kind, (Limit-Text $title 120), $window.WindowClass, $owner,
-            $frame.x, $frame.y, $frame.width, $frame.height, $disabled))
+    foreach ($taskbar in @(Get-TaskbarWindows @($windows | Where-Object { $_.Owner -eq 0 }))) {
+        $taskbars[[long]$taskbar.MainWindowHandle] = $taskbar.TaskbarName
     }
-    return ($lines -join "`n")
+    foreach ($window in $windows) {
+        if ($window.Id -ne $pidFilter) { continue }
+        $isPopup = Test-PopupWindow $window
+        $handle = [long]$window.MainWindowHandle
+        $frame = if ($isPopup) { Get-VisiblePopupFrame ([IntPtr]$handle) } else { Get-CapturableWindowFrame ([IntPtr]$handle) }
+        if ($null -eq $frame) { continue }
+        $kind = if ($taskbars.ContainsKey($handle)) { "taskbar" } elseif ($isPopup) { "popup" } elseif ($window.Owner -ne 0) { "owned" } else { "window" }
+        $entries.Add([ordered]@{
+            window_id = $handle
+            title = (Limit-Text $window.MainWindowTitle 120)
+            pid = [int]$window.Id
+            kind = $kind
+            class = [string]$window.WindowClass
+            owner_window_id = [long]$window.Owner
+            enabled = [bool]$window.Enabled
+            bounds = @{ x = $frame.x; y = $frame.y; w = $frame.width; h = $frame.height }
+        })
+    }
+    return (@{ windows = @($entries.ToArray()) } | ConvertTo-Json -Depth 5 -Compress)
 }
 
 # A window whose thread has stopped pumping messages holds every UI Automation call and SendMessage made on it, so
@@ -1472,10 +1479,19 @@ function Capture-WindowPngBase64($bounds, [IntPtr]$hwnd, $popups = @()) {
     }
 }
 
-function Get-FocusedSummary($processId, $TextLimit = $script:DefaultTextLimit) {
+function Test-FocusInWindow($focused, $root) {
+    if ($null -eq $root) { return $true }
+    for ($depth = 0; $null -ne $focused -and $depth -lt 64; $depth++) {
+        if ($root.Equals($focused)) { return $true }
+        $focused = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($focused)
+    }
+    return $false
+}
+
+function Get-FocusedSummary($processId, $TextLimit = $script:DefaultTextLimit, $root = $null) {
     try {
         $focused = [Windows.Automation.AutomationElement]::FocusedElement
-        if ($null -ne $focused -and $focused.Current.ProcessId -eq $processId) {
+        if ($null -ne $focused -and $focused.Current.ProcessId -eq $processId -and (Test-FocusInWindow $focused $root)) {
             $role = $focused.Current.LocalizedControlType
             $name = Limit-Text $focused.Current.Name $TextLimit
             if ([string]::IsNullOrWhiteSpace($name)) {
@@ -1512,7 +1528,7 @@ function Read-SafeSelectedText($focused, $TextLimit) {
     return $null
 }
 
-function Get-SelectedText($processId, $TextLimit = $script:DefaultTextLimit) {
+function Get-SelectedText($processId, $TextLimit = $script:DefaultTextLimit, $root = $null) {
     # Chromium and Electron UIA providers raise an uncatchable AccessViolationException
     # inside TextPatternRange.GetText, which terminates the PowerShell runspace and
     # fails every observation/action for that app. Skip the selection read for them.
@@ -1521,7 +1537,7 @@ function Get-SelectedText($processId, $TextLimit = $script:DefaultTextLimit) {
     }
     try {
         $focused = [Windows.Automation.AutomationElement]::FocusedElement
-        if ($null -eq $focused -or $focused.Current.ProcessId -ne $processId) {
+        if ($null -eq $focused -or $focused.Current.ProcessId -ne $processId -or -not (Test-FocusInWindow $focused $root)) {
             return $null
         }
         return Read-SafeSelectedText $focused $TextLimit
@@ -1554,7 +1570,8 @@ function Build-Snapshot([string]$query, $TextLimit = $script:DefaultTextLimit, [
         try { $process = Resolve-WindowById $query $WindowId }
         catch { if (-not $FallBackToApp -or $_.Exception.Message -notmatch '^windowNotFound') { throw } }
     }
-    if ($null -eq $process) { $process = Resolve-App $query }
+    $windowBound = $null -ne $process
+    if (-not $windowBound) { $process = Resolve-App $query }
     $element = Get-MainElement $process
     $bounds = Get-WindowBounds $process $element
     $rendered = @{ lines = @(); records = @() }
@@ -1609,8 +1626,9 @@ function Build-Snapshot([string]$query, $TextLimit = $script:DefaultTextLimit, [
             }
         }
         $rendered = @{ lines = $lines.ToArray(); records = $records.ToArray() }
-        $focus = Get-FocusedSummary $process.Id $TextLimit
-        $selection = Get-SelectedText $process.Id $TextLimit
+        $focusRoot = if ($windowBound) { $element } else { $null }
+        $focus = Get-FocusedSummary $process.Id $TextLimit $focusRoot
+        $selection = Get-SelectedText $process.Id $TextLimit $focusRoot
     }
     if ($IncludeScreenshot) { $image = Capture-WindowPngBase64 $bounds ([IntPtr]$process.MainWindowHandle) $popups }
     [pscustomobject]@{
@@ -1620,6 +1638,7 @@ function Build-Snapshot([string]$query, $TextLimit = $script:DefaultTextLimit, [
             pid = [int]$process.Id
         }
         windowHandle = [long]$process.MainWindowHandle
+        windowBound = $windowBound
         windowTitle = Limit-Text $process.MainWindowTitle $TextLimit
         windowBounds = $bounds
         screenshotPngBase64 = $image

@@ -51,3 +51,12 @@ Key files: `apps/OpenComputerUseWindows/runtime.ps1`,
 `scripts/tests/windows-popup-smoke.ps1`,
 `scripts/tests/fixtures/WindowsPopupFixture.ps1`,
 `scripts/tests/windows-app-resolution.test.ps1`.
+
+### Maintainer review on 2026-12-01
+
+Integrated the Windows window and popup change after #204. The squash diff
+excludes #205's prewarmed runtime. The `list_windows` response shares the
+macOS JSON shape for ID, title, and bounds. Exact selection checks the app's
+resolved PID and binds read-back to the observed HWND. Popup composition
+and input require a proven owner chain to the target. A bound snapshot
+omits focus and selection from other windows of the same process.
