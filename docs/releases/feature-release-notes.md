@@ -4,6 +4,7 @@
 
 | 日期 | 功能域 | 用户价值 | 变更摘要 |
 | --- | --- | --- | --- |
+| 2026-11-30 | Windows 按应用授权 | 代理第一次使用某个应用前会先问用户（本次会话允许、始终允许或拒绝）；终端、密码管理器、Windows 安全中心和登录提示始终拒绝。 | `get_app_state` 首次观察应用时通过 MCP elicitation 询问，在缓存任何内容前拦截；“始终允许”写入 `%APPDATA%open-computer-useapproved-apps.txt`，不支持弹窗的客户端与 CLI 也通过该文件授权。传输层支持服务器向客户端发请求（取消、断开或 100 s 后停止等待）；协商 2025-06-18 / 2025-11-25 协议。`OPEN_COMPUTER_USE_APP_APPROVALS=off` 关闭询问。补 `windows-approval-smoke.ps1`。 |
 | 2026-11-30 | Windows 输入工具与全屏截图 | 不动真实鼠标键盘也能全选/复制/粘贴/撤销、选中文字、悬停、一次执行多步，并能看整个屏幕；投递的鼠标输入会说明送到了哪个窗口。 | `press_key` 在后台把 ctrl+a/c/x/v/z 作为编辑命令执行（Edit/RichEdit 消息或 UIA 文本模式），先检查后发送，结果说明实际做了什么；新增 `select_text`、`hover`、`perform_actions`（最多 20 步，基于调用前的观察，失败即停并报告已送达的步骤）、`screenshot`（全部或单个显示器，长边 ≤1600 px）与 `zoom`；终端、密码管理器、Windows 安全中心和登录提示在截图中涂黑。投递的点击/滚动/拖拽/悬停报告接收窗口类，WPF 坐标点击回退改为发送前拒绝。补 `windows-text-smoke.ps1`、`windows-screen.test.ps1` 与 WPF 文本夹具。 |
 | 2026-11-30 | Windows 窗口定位与弹出菜单 | 可以列出并观察指定窗口（第二个窗口、工具窗口）；打开的右键菜单、下拉列表会出现在 get_app_state 里并可按元素操作，截图里也能看到。 | 新增 `list_windows`（含 window_id、类型、位置）；`get_app_state` 支持 `window_id`，后续动作作用于最近观察的窗口；弹出窗口以 `Popup window` 段附加并预留节点预算，已在 UIA 树中的不重复，元素标记弹出窗口 HWND 供投递；截图按位置叠加弹出窗口。补 `windows-popup-smoke.ps1` 与 WPF 夹具并接入 Windows CI。 |
 | 2026-11-30 | Windows 调用提速 | 工具调用不再每次等 PowerShell 启动：`list_apps` 约 500 → 190 ms，`get_app_state` 约 900 → 500 ms（调用间隔 1.5 s）。 | runtime 新增 `-Serve` 模式，复用同一段 dispatch；MCP 服务预先启动下一个 runtime 进程，每个进程只处理一次操作，保持 UI Automation 状态新鲜。启动失败或空闲进程退出时回退到一次性进程；`OPEN_COMPUTER_USE_WINDOWS_ONESHOT_RUNTIME=1` 恢复旧行为。 |
