@@ -858,6 +858,9 @@ public final class ComputerUseService {
 
         if let elementIndex {
             let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+            if clickMethod == .accessibility, VisionOCRFallback.isSyntheticOCRRecord(record) {
+                throw ComputerUseError.invalidArguments("element \(elementIndex) is an OCR fallback text target with no backing AX element; use click_method=auto/app_post/sky_click/global")
+            }
             try refuseDisabledControl(record, elementIndex: elementIndex)
             guard let windowPoint = clickPoint(for: record, snapshot: snapshot) else {
                 throw ComputerUseError.stateUnavailable("element \(elementIndex) has no clickable frame")
@@ -1009,6 +1012,9 @@ public final class ComputerUseService {
         }
 
         guard let element = record.element else {
+            if VisionOCRFallback.isSyntheticOCRRecord(record) {
+                throw ComputerUseError.invalidArguments("element \(elementIndex) is an OCR fallback text target and does not support set_value; click it first and use type_text")
+            }
             throw ComputerUseError.stateUnavailable("element \(elementIndex) has no backing accessibility object")
         }
         try refuseDisabledControl(record, elementIndex: elementIndex)
@@ -1213,6 +1219,9 @@ public final class ComputerUseService {
         }
 
         guard let element = record.element else {
+            if VisionOCRFallback.isSyntheticOCRRecord(record) {
+                throw ComputerUseError.invalidArguments("element \(elementIndex) is an OCR fallback text target and does not support set_value; click it first and use type_text")
+            }
             throw ComputerUseError.stateUnavailable("element \(elementIndex) has no backing accessibility object")
         }
 
@@ -1288,6 +1297,9 @@ public final class ComputerUseService {
 
         try requireUsableComputerUseSession()
         guard let element = record.element else {
+            if VisionOCRFallback.isSyntheticOCRRecord(record) {
+                throw ComputerUseError.invalidArguments("element \(elementIndex) is an OCR fallback text target and does not support set_value; click it first and use type_text")
+            }
             throw ComputerUseError.stateUnavailable("element \(elementIndex) has no backing accessibility object")
         }
         guard let value = stringValue(of: element, attribute: kAXValueAttribute) else {
