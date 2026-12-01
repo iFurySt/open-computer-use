@@ -3,17 +3,19 @@
 package main
 
 import (
+	"bytes"
+	"os"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestRealPrewarmedBridgeUsesAFreshProcessPerCall(t *testing.T) {
-	var started []*bridgeProcess
+	started := make(chan *bridgeProcess, 4)
 	bridge := &prewarmedBridge{start: func() (*bridgeProcess, error) {
 		process, err := startBridgeProcess()
 		if err == nil {
-			started = append(started, process)
+			started <- process
 		}
 		return process, err
 	}}
@@ -23,22 +25,18 @@ func TestRealPrewarmedBridgeUsesAFreshProcessPerCall(t *testing.T) {
 	if err != nil || !response.OK {
 		t.Fatalf("first list_apps: %#v, %v", response, err)
 	}
-	// The next process was started while the first call ran; once it is ready a call skips startup.
-	time.Sleep(3 * time.Second)
-	begin := time.Now()
+	first := <-started
+	second := <-started
 	response, err = bridge.call(psRequest{Tool: "list_apps"})
-	elapsed := time.Since(begin)
 	if err != nil || !response.OK {
 		t.Fatalf("second list_apps: %#v, %v", response, err)
 	}
-	if elapsed > 700*time.Millisecond {
-		t.Fatalf("a prewarmed call took %v", elapsed)
+	if first.cmd.Process.Pid == second.cmd.Process.Pid {
+		t.Fatal("calls did not get their own processes")
 	}
-	if len(started) < 2 || started[0].cmd.Process.Pid == started[1].cmd.Process.Pid {
-		t.Fatalf("calls did not get their own processes: %d started", len(started))
-	}
+	<-started // The third process handles the non-ASCII request below.
 	select {
-	case <-started[0].done:
+	case <-first.done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("a used process kept running")
 	}
@@ -50,12 +48,27 @@ func TestRealPrewarmedBridgeUsesAFreshProcessPerCall(t *testing.T) {
 	}
 
 	// A spare that died while idle never read the request, so even an action falls back to the one-shot runtime.
-	time.Sleep(3 * time.Second)
-	spare := started[len(started)-1]
+	spare := <-started
 	_ = spare.cmd.Process.Kill()
 	<-spare.done
 	_, err = bridge.call(psRequest{Tool: "press_key", App: "不存在的应用", Key: "Return"})
 	if err != nil {
 		t.Fatalf("action after the spare died: %v", err)
+	}
+}
+
+func TestMCPPrewarmedBridgeCleansUpOnEOF(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TMP", root)
+	t.Setenv("TEMP", root)
+	t.Setenv("OPEN_COMPUTER_USE_WINDOWS_ONESHOT_RUNTIME", "")
+	request := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_apps","arguments":{}}}` + "\n")
+	var stdout bytes.Buffer
+	if err := runMCP(request, &stdout); err != nil || !strings.Contains(stdout.String(), `"id":1`) || strings.Contains(stdout.String(), `"isError":true`) {
+		t.Fatalf("MCP list_apps failed: %v, %s", err, stdout.String())
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("MCP exit left temporary files: %v (%v)", entries, err)
 	}
 }

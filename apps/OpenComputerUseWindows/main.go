@@ -284,7 +284,7 @@ type service struct {
 }
 
 func newService() *service {
-	return &service{snapshots: map[string]*appSnapshot{}, runBridge: runWindowsRuntime}
+	return &service{snapshots: map[string]*appSnapshot{}, runBridge: runPowerShell}
 }
 
 func (s *service) callTool(name string, args map[string]any) toolCallResult {
@@ -1716,7 +1716,13 @@ func readJSONSource(inline, file string) (string, error) {
 }
 
 func runMCP(stdin io.Reader, stdout io.Writer) error {
-	return runMCPWithService(stdin, stdout, newService(), approvalsFilePath())
+	svc := newService()
+	if runtime.GOOS == "windows" && !envFlagEnabled("OPEN_COMPUTER_USE_WINDOWS_ONESHOT_RUNTIME") {
+		bridge := &prewarmedBridge{start: startBridgeProcess}
+		defer bridge.close()
+		svc.runBridge = bridge.call
+	}
+	return runMCPWithService(stdin, stdout, svc, approvalsFilePath())
 }
 
 func runMCPWithService(stdin io.Reader, stdout io.Writer, svc *service, approvalsPath string) error {
