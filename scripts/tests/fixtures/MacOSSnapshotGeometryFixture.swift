@@ -77,7 +77,13 @@ Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { _ in
     if let next = try? String(contentsOf: root.appendingPathComponent("command"), encoding: .utf8), next != mode {
         mode = next
         invalid.mode = next
-        let x: CGFloat = next == "right-offscreen" ? screen.maxX - 300 : next == "left-offscreen" ? screen.minX - 300 : 120
+        let x: CGFloat
+        switch next {
+        case "right-offscreen": x = screen.maxX - 300
+        case "left-offscreen": x = screen.minX - 300
+        case "fully-offscreen": x = (NSScreen.screens.map(\.frame.maxX).max() ?? screen.maxX) + 600
+        default: x = 120
+        }
         window.setFrameOrigin(NSPoint(x: x, y: screen.midY - 200))
         NSAccessibility.post(element: invalid, notification: .layoutChanged)
     }
