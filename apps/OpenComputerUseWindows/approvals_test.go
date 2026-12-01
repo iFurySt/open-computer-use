@@ -39,7 +39,7 @@ func accept(decision string) func() (map[string]any, error) {
 }
 
 func TestApprovalForTheSessionAsksOnce(t *testing.T) {
-	svc, asked, path := approvalService(t, accept("session"))
+	svc, asked, path := approvalService(t, accept("allow"))
 	for i := 0; i < 2; i++ {
 		if result := svc.callTool("get_app_state", map[string]any{"app": "fixture"}); result.IsError {
 			t.Fatalf("get_app_state %d: %#v", i, result)
@@ -69,8 +69,40 @@ func TestDeniedAppLeavesNoObservation(t *testing.T) {
 	}
 }
 
-func TestDismissedPromptAsksAgain(t *testing.T) {
+func TestDeclinedPromptHoldsForTheSession(t *testing.T) {
 	svc, asked, _ := approvalService(t, func() (map[string]any, error) { return map[string]any{"action": "decline"}, nil })
+	for i := 0; i < 2; i++ {
+		result := svc.callTool("get_app_state", map[string]any{"app": "fixture"})
+		if !result.IsError || !strings.Contains(result.Content[0].Text, "denied access to fixture") {
+			t.Fatalf("declined get_app_state %d: %#v", i, result)
+		}
+	}
+	if *asked != 1 {
+		t.Fatalf("asked %d times", *asked)
+	}
+}
+
+// T3 Code fills the form itself: on Approve it picks the enum value that reads as plain approval
+// ("allow", "accept", "approve", "once") and cancels the prompt unseen if none does.
+func TestPromptOffersAPlainApproveValue(t *testing.T) {
+	var schema map[string]any
+	svc, _, _ := approvalService(t, accept("allow"))
+	svc.approvals.ask = func(message string, s map[string]any) (map[string]any, error) {
+		schema = s
+		return map[string]any{"action": "accept", "content": map[string]any{"decision": "allow"}}, nil
+	}
+	if result := svc.callTool("get_app_state", map[string]any{"app": "fixture"}); result.IsError {
+		t.Fatalf("get_app_state: %#v", result)
+	}
+	decision := schema["properties"].(map[string]any)["decision"].(map[string]any)
+	values := decision["enum"].([]string)
+	if values[0] != "allow" || decision["default"] != nil {
+		t.Fatalf("enum %v, default %v", values, decision["default"])
+	}
+}
+
+func TestDismissedPromptAsksAgain(t *testing.T) {
+	svc, asked, _ := approvalService(t, func() (map[string]any, error) { return map[string]any{"action": "cancel"}, nil })
 	svc.callTool("get_app_state", map[string]any{"app": "fixture"})
 	result := svc.callTool("get_app_state", map[string]any{"app": "fixture"})
 	if !result.IsError || !strings.Contains(result.Content[0].Text, "dismissed") || !strings.Contains(result.Content[0].Text, "approved-apps.txt") || *asked != 2 {
@@ -185,7 +217,7 @@ func TestApprovalPromptOverMCP(t *testing.T) {
 	if prompt["method"] != "elicitation/create" || prompt["id"] == nil {
 		t.Fatalf("expected a prompt, got %v", prompt)
 	}
-	send(`{"jsonrpc":"2.0","id":"` + prompt["id"].(string) + `","result":{"action":"accept","content":{"decision":"session"}}}`)
+	send(`{"jsonrpc":"2.0","id":"` + prompt["id"].(string) + `","result":{"action":"accept","content":{"decision":"allow"}}}`)
 	answer := read()
 	if answer["id"] != float64(2) || answer["result"].(map[string]any)["isError"] == true {
 		t.Fatalf("tool call after approval: %v", answer)
@@ -196,7 +228,7 @@ func TestApprovalPromptOverMCP(t *testing.T) {
 	send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_app_state","arguments":{"app":"fixture"}}}`)
 	prompt = read()
 	send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}`)
-	send(`{"jsonrpc":"2.0","id":"` + prompt["id"].(string) + `","result":{"action":"accept","content":{"decision":"session"}}}`)
+	send(`{"jsonrpc":"2.0","id":"` + prompt["id"].(string) + `","result":{"action":"accept","content":{"decision":"allow"}}}`)
 	send(`{"jsonrpc":"2.0","id":4,"method":"ping"}`)
 	if pong := read(); pong["id"] != float64(4) {
 		t.Fatalf("expected only the ping answer after a cancelled prompt, got %v", pong)

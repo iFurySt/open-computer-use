@@ -4,6 +4,7 @@
 
 | 日期 | 功能域 | 用户价值 | 变更摘要 |
 | --- | --- | --- | --- |
+| 2026-11-30 | Windows 授权弹窗兼容自动填表的客户端 | T3 Code 等只显示“批准 / 拒绝”的客户端现在会显示授权卡片，不再静默取消。 | 本次会话允许的取值由 `session` 改为 `allow`（T3 Code 批准时按该类取值填表）；客户端返回 `decline` 视为本次会话拒绝，`cancel` 仍视为未作答。 |
 | 2026-11-30 | Windows 跨进程对话框与 Win32 控件 | 浏览器的“打开文件”对话框可以观察、填写文件名并按“打开”；Win32/WinForms 控件不再显示为空白 pane。 | 应用窗口被禁用时跟随其拥有的对话框进入其他进程（Chromium 文件对话框）；`window_id` 可作为 app 传入，也接受应用窗口拥有的窗口；启动时通过公开的 `ClientSettings.RegisterClientSideProviders` 注册 UIA 客户端 provider，Edit/Button/ComboBox 等获得真实控件类型与模式；无模式的 Win32 按钮点击改用 `BM_CLICK`；动作工具支持 `return_state=false`；`get_app_state` 标明窗口屏幕位置。补 `windows-dialog-smoke.ps1` 与跨进程对话框夹具。 |
 | 2026-11-30 | Windows 按应用授权 | 代理第一次使用某个应用前会先问用户（本次会话允许、始终允许或拒绝）；终端、密码管理器、Windows 安全中心和登录提示始终拒绝。 | `get_app_state` 首次观察应用时通过 MCP elicitation 询问，在缓存任何内容前拦截；“始终允许”写入 `%APPDATA%open-computer-useapproved-apps.txt`，不支持弹窗的客户端与 CLI 也通过该文件授权。传输层支持服务器向客户端发请求（取消、断开或 100 s 后停止等待）；协商 2025-06-18 / 2025-11-25 协议。`OPEN_COMPUTER_USE_APP_APPROVALS=off` 关闭询问。补 `windows-approval-smoke.ps1`。 |
 | 2026-11-30 | Windows 输入工具与全屏截图 | 不动真实鼠标键盘也能全选/复制/粘贴/撤销、选中文字、悬停、一次执行多步，并能看整个屏幕；投递的鼠标输入会说明送到了哪个窗口。 | `press_key` 在后台把 ctrl+a/c/x/v/z 作为编辑命令执行（Edit/RichEdit 消息或 UIA 文本模式），先检查后发送，结果说明实际做了什么；新增 `select_text`、`hover`、`perform_actions`（最多 20 步，基于调用前的观察，失败即停并报告已送达的步骤）、`screenshot`（全部或单个显示器，长边 ≤1600 px）与 `zoom`；终端、密码管理器、Windows 安全中心和登录提示在截图中涂黑。投递的点击/滚动/拖拽/悬停报告接收窗口类，WPF 坐标点击回退改为发送前拒绝。补 `windows-text-smoke.ps1`、`windows-screen.test.ps1` 与 WPF 文本夹具。 |

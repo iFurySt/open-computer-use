@@ -116,9 +116,10 @@ func (a *appApprovals) check(processName, windowTitle string) string {
 			"type": "object",
 			"properties": map[string]any{
 				"decision": map[string]any{
-					"type":      "string",
-					"title":     "Access to " + key,
-					"enum":      []string{"session", "always", "deny"},
+					"type":  "string",
+					"title": "Access to " + key,
+					// Hosts that show only Approve/Decline (T3 Code) answer Approve with the value "allow".
+					"enum":      []string{"allow", "always", "deny"},
 					"enumNames": []string{"Allow for this session", "Always allow", "Deny"},
 				},
 			},
@@ -136,13 +137,19 @@ func (a *appApprovals) check(processName, windowTitle string) string {
 	action, _ := result["action"].(string)
 	content, _ := result["content"].(map[string]any)
 	choice, _ := content["decision"].(string)
+	if action == "decline" { // The user said no; cancel means the prompt was closed.
+		a.mu.Lock()
+		a.session[key] = "deny"
+		a.mu.Unlock()
+		return fmt.Sprintf("The user denied access to %s for this session. Nothing was returned from it.", key)
+	}
 	if action != "accept" {
 		return fmt.Sprintf("The approval prompt for %s was dismissed. Nothing was returned from it; ask the user before trying again.", key) + viaFile
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch choice {
-	case "session":
+	case "allow":
 		a.session[key] = "allow"
 		return ""
 	case "always":
