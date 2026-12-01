@@ -236,6 +236,7 @@ type psRequest struct {
 	TextLimit         any            `json:"text_limit,omitempty"`
 	MaxTreeNodes      int            `json:"max_tree_nodes,omitempty"`
 	MaxTreeDepth      int            `json:"max_tree_depth,omitempty"`
+	SkipObservation   bool           `json:"skip_observation,omitempty"`
 }
 
 type textLimit struct {
@@ -265,6 +266,8 @@ type psResponse struct {
 type service struct {
 	snapshots map[string]*appSnapshot
 	runBridge func(psRequest) (*psResponse, error)
+	// skipObservation is set while perform_actions runs a step that is not its last.
+	skipObservation bool
 }
 
 func newService() *service {
@@ -327,6 +330,8 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 			defaultString(optionalString(args, "mouse_button"), "left"),
 			clickMethod,
 		)
+	case "perform_actions":
+		return s.performActions(requiredString(args, "app"), args["actions"])
 	case "hover":
 		return s.hover(requiredString(args, "app"), optionalElementIndex(args), optionalFloat(args, "x"), optionalFloat(args, "y"))
 	case "perform_secondary_action":
@@ -688,6 +693,7 @@ func (s *service) actionResult(app string, request psRequest) toolCallResult {
 		// Act on the observed window, even when another window of the app is now on top.
 		request.WindowID = previous.WindowHandle
 	}
+	request.SkipObservation = s.skipObservation
 	snapshot, result := s.refreshSnapshot(app, request)
 	if result.IsError || snapshot == nil {
 		return result
@@ -742,6 +748,12 @@ func (s *service) refreshSnapshot(app string, request psRequest) (*appSnapshot, 
 			delivered = response.Notice + "\n" + delivered
 		}
 		return nil, textResult(delivered+", but reading "+app+" afterwards failed: "+response.ObservationError+"\nRun get_app_state before the next action instead of repeating this one.", false)
+	}
+	if request.SkipObservation && response.Snapshot == nil {
+		if response.Notice != "" {
+			return nil, textResult(response.Notice, false)
+		}
+		return nil, textResult("delivered.", false)
 	}
 	if response.Snapshot == nil {
 		s.invalidateSnapshot(app)
@@ -1146,6 +1158,25 @@ func toolDefinitions() []toolDefinition {
 			InputSchema: objectSchema(map[string]any{
 				"app": stringProperty("Optional app name, title or pid to list only that app's windows"),
 			}, nil),
+		},
+		{
+			Name:        "perform_actions",
+			Description: "Run several actions on one app in order in a single call. Each step is an object with tool (click, hover, type_text, press_key, set_value, select_text, scroll, drag, perform_secondary_action or wait) and that tool's arguments without app; wait takes ms (at most 5000). element_index values and screenshot coordinates refer to the get_app_state observed before this call, so an element that appears during the batch (a menu opened by an earlier step) cannot be targeted: end the batch there and observe again. The first failing step stops the batch; steps before it were delivered. Returns what each step did and the state after the last step. This tool is part of plugin `Computer Use`.",
+			Annotations: defaultAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app": stringProperty("App name or bundle identifier"),
+				"actions": map[string]any{
+					"type":        "array",
+					"minItems":    1,
+					"maxItems":    maxBatchSteps,
+					"description": "Steps to run in order",
+					"items": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{"tool": enumStringProperty("Action to run", batchStepTools)},
+						"required":   []string{"tool"},
+					},
+				},
+			}, []string{"app", "actions"}),
 		},
 		{
 			Name:        "perform_secondary_action",

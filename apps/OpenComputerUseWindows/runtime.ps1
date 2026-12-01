@@ -2404,10 +2404,15 @@ try {
         Start-Sleep -Milliseconds 120
         # The action has been delivered. Failing to read the window afterwards (the click closed it) does not
         # undo it, and reporting the action as failed invites a retry that acts twice.
-        try {
-            $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app -WindowId ([long]$operation.window_id) -FallBackToApp) }
-        } catch {
-            $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
+        if ($operation.skip_observation -eq $true) {
+            # A step inside perform_actions: only the last step observes the window.
+            $response = [pscustomobject]@{ ok = $true }
+        } else {
+            try {
+                $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app -WindowId ([long]$operation.window_id) -FallBackToApp) }
+            } catch {
+                $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
+            }
         }
         if ($script:ActionNotes.Count -gt 0) { $response | Add-Member -NotePropertyName notice -NotePropertyValue ($script:ActionNotes -join "`n") }
     }

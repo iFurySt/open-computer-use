@@ -91,6 +91,20 @@ try {
     Assert ($cut.isError -and (Text $cut) -match "no background equivalent") (Text $cut)
     Assert ((Read-State).text -eq "alpha beta gamma") "A refused ctrl+x changed the text"
     Write-Output "Chords through UI Automation: select all and copy ran, cut refused."
+    # perform_actions: steps run in order on the starting observation, and the result reports each one.
+    $observed = Call-Tool "get_app_state" @{ include_screenshot = $false }
+    $field = Index-Of $observed "edit Text field"
+    $batch = Call-Tool "perform_actions" @{ actions = @(
+        @{ tool = "select_text"; element_index = $field; text = "gamma" },
+        @{ tool = "wait"; ms = 50 },
+        @{ tool = "select_text"; element_index = $field; text = "alpha" }) }
+    $batchText = Text $batch
+    Assert (-not $batch.isError -and $batchText -match "Step 1 select_text: select_text: selected 5" -and $batchText -match "Step 2 wait: waited 50 ms" -and $batchText -match "Step 3 select_text: done") $batchText
+    Wait-For { (Selection) -eq "0,5" } "the last batch step's selection"
+    $refused = Call-Tool "perform_actions" @{ actions = @(@{ tool = "select_text"; element_index = $field; text = "beta" }, @{ tool = "select_text"; element_index = $field; text = "delta" }) }
+    Assert ($refused.isError -and (Text $refused) -match "Step 2 select_text failed" -and (Text $refused) -match "Steps 1-1 were delivered") (Text $refused)
+    Wait-For { (Selection) -eq "6,4" } "the step before the failure was delivered"
+    Write-Output "perform_actions: steps ran in order, a failing step stopped the batch and reported what was delivered."
     # A coordinate click would fall back to posted messages, which WPF ignores: refused rather than a false success.
     $shot = Call-Tool "get_app_state" @{}
     Assert (-not $shot.isError) (Text $shot)
