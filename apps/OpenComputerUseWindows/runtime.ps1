@@ -205,6 +205,29 @@ public static class OCUWin32 {
     public static extern IntPtr SendMessage(IntPtr hWnd, UInt32 msg, IntPtr wParam, string lParam);
 
     [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessageOut(IntPtr hWnd, UInt32 msg, out int wParam, out int lParam);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageBuffer(IntPtr hWnd, UInt32 msg, IntPtr wParam, System.Text.StringBuilder lParam);
+
+    // EM_GETSEL through pointers, so offsets past 65535 are not cut to 16 bits.
+    public static int[] EditSelection(IntPtr hwnd) {
+        int start, end;
+        SendMessageOut(hwnd, 0x00B0, out start, out end);
+        return new int[] { start, end };
+    }
+
+    public static string WindowText(IntPtr hwnd) {
+        int length = (int)SendMessage(hwnd, 0x000E /* WM_GETTEXTLENGTH */, IntPtr.Zero, IntPtr.Zero);
+        var buffer = new System.Text.StringBuilder(length + 1);
+        SendMessageBuffer(hwnd, 0x000D /* WM_GETTEXT */, (IntPtr)(length + 1), buffer);
+        return buffer.ToString();
+    }
+
+    [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
     private static extern bool IsHungAppWindow(IntPtr hWnd);
@@ -347,6 +370,11 @@ $WM_KEYUP = 0x0101
 $WM_CHAR = 0x0102
 $EM_SETSEL = 0x00B1
 $EM_REPLACESEL = 0x00C2
+$EM_CANUNDO = 0x00C6
+$WM_CUT = 0x0300
+$WM_COPY = 0x0301
+$WM_PASTE = 0x0302
+$WM_UNDO = 0x0304
 $GWL_STYLE = -16
 $ES_READONLY = 0x0800
 
@@ -511,6 +539,9 @@ function Get-ScreenPoint($localFrame, $windowBounds) {
 # Set while an action targets a popup (a menu or dropdown list): popups are often below the size an app window
 # needs for a screenshot, so they are held to the visibility check that found them instead.
 $script:PopupTargetHwnd = [IntPtr]::Zero
+# What an action actually did, when that differs from what the tool name says; returned beside the snapshot.
+$script:ActionNotes = New-Object System.Collections.Generic.List[string]
+function Add-ActionNote([string]$note) { if (-not [string]::IsNullOrWhiteSpace($note)) { $script:ActionNotes.Add($note) } }
 
 function Test-PopupTarget([IntPtr]$hwnd) {
     return [long]$script:PopupTargetHwnd -ne 0 -and [long]$hwnd -eq [long]$script:PopupTargetHwnd
@@ -840,6 +871,120 @@ function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto") {
     finally {
         if (-not [OCUWin32]::PostMessage($target, $WM_KEYUP, [IntPtr]$vk, [IntPtr]::Zero)) { throw "PostMessage key release failed." }
     }
+}
+
+# A posted ctrl+a arrives as a plain "a", so the common editing chords are carried out as the commands they stand
+# for: edit-control messages in a focused Edit/RichEdit, otherwise UI Automation's text pattern. Checks that can fail
+# run before anything is sent; once a command is sent, a failed verification is reported as a note, never as an
+# error that would invite a second delivery.
+$BackgroundChords = @("ctrl+a", "ctrl+c", "ctrl+x", "ctrl+v", "ctrl+z")
+
+function ConvertTo-ChordName([string]$key) {
+    $parts = @($key.ToLowerInvariant() -split '\+' | ForEach-Object { $_.Trim() } | ForEach-Object { if ($_ -eq "control") { "ctrl" } else { $_ } })
+    return ($parts -join "+")
+}
+
+function Get-ClipboardText {
+    try { return [string](Get-Clipboard -Format Text -Raw) } catch { return "" }
+}
+
+function Invoke-BackgroundChord($process, [IntPtr]$hwnd, [string]$key) {
+    $chord = ConvertTo-ChordName $key
+    if ($BackgroundChords -notcontains $chord) {
+        throw "Window messages cannot carry modifier keys, so '$key' would arrive as its last key alone. Without key_method=global, press_key carries out $($BackgroundChords -join ', ') as editing commands; other combinations need key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+    }
+    $focus = Get-PostedKeyTarget $hwnd
+    if ($focus -ne $hwnd) {
+        $className = [OCUWin32]::ClassName($focus)
+        if (-not (Test-EditWindowClass $className)) {
+            throw "The focused control ($className) is not a text field, so '$key' has no background equivalent; nothing was sent. Use key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+        }
+        return (Invoke-EditChord $focus $chord $className)
+    }
+    return (Invoke-AutomationChord $process $chord $key)
+}
+
+function Invoke-EditChord([IntPtr]$edit, [string]$chord, [string]$className) {
+    $readOnly = ([OCUWin32]::GetWindowLong($edit, $GWL_STYLE) -band $ES_READONLY) -ne 0
+    $before = [OCUWin32]::WindowText($edit)
+    $selection = [OCUWin32]::EditSelection($edit)
+    $field = "the focused $className field"
+    switch ($chord) {
+        "ctrl+a" {
+            [void][OCUWin32]::SendMessage($edit, $EM_SETSEL, [IntPtr]0, [IntPtr](-1))
+            $after = [OCUWin32]::EditSelection($edit)
+            # RichEdit counts a line break as one character; WM_GETTEXT returns it as CR LF.
+            $lengths = @($before.Length, ($before.Length - [regex]::Matches($before, "`r`n").Count))
+            if ($after[0] -ne 0 -or $lengths -notcontains $after[1]) { return "ctrl+a: sent select-all (EM_SETSEL) to $field, but its selection is $($after[0])-$($after[1]) of $($before.Length) characters." }
+            return "ctrl+a: selected all $($after[1]) characters in $field (EM_SETSEL)."
+        }
+        { $_ -eq "ctrl+c" -or $_ -eq "ctrl+x" } {
+            if ($selection[0] -eq $selection[1]) { throw "Nothing is selected in $field, so $chord would do nothing; nothing was sent." }
+            if ($chord -eq "ctrl+x" -and $readOnly) { throw "The focused text field is read-only; nothing was cut." }
+            $sequence = [OCUWin32]::GetClipboardSequenceNumber()
+            $message = if ($chord -eq "ctrl+c") { $WM_COPY } else { $WM_CUT }
+            [void][OCUWin32]::SendMessage($edit, $message, [IntPtr]::Zero, [IntPtr]::Zero)
+            $count = $selection[1] - $selection[0]
+            if ([OCUWin32]::GetClipboardSequenceNumber() -eq $sequence) { return "${chord}: sent to $field, but the clipboard did not change (password fields refuse to copy)." }
+            if ($chord -eq "ctrl+c") { return "ctrl+c: copied $count selected characters from $field to the clipboard (WM_COPY)." }
+            return "ctrl+x: cut $count selected characters from $field to the clipboard (WM_CUT)."
+        }
+        "ctrl+v" {
+            if ($readOnly) { throw "The focused text field is read-only; nothing was pasted." }
+            $clipboard = Get-ClipboardText
+            if ([string]::IsNullOrEmpty($clipboard)) { throw "The clipboard holds no text; nothing was pasted." }
+            [void][OCUWin32]::SendMessage($edit, $WM_PASTE, [IntPtr]::Zero, [IntPtr]::Zero)
+            if ([OCUWin32]::WindowText($edit) -ceq $before) { return "ctrl+v: sent paste (WM_PASTE) to $field, but its text did not change." }
+            return "ctrl+v: pasted $($clipboard.Length) characters from the clipboard into $field (WM_PASTE)."
+        }
+        "ctrl+z" {
+            if ($readOnly) { throw "The focused text field is read-only; nothing was undone." }
+            if ([OCUWin32]::SendMessage($edit, $EM_CANUNDO, [IntPtr]::Zero, [IntPtr]::Zero) -eq [IntPtr]::Zero) { throw "$field has nothing to undo; nothing was sent." }
+            [void][OCUWin32]::SendMessage($edit, $WM_UNDO, [IntPtr]::Zero, [IntPtr]::Zero)
+            return "ctrl+z: undid the last edit in $field (WM_UNDO)."
+        }
+    }
+}
+
+# Without a focused child window (WPF, browsers, other UIA-only surfaces) the text pattern selects and reads text.
+function Find-ChordTextElement($process, [string]$key) {
+    $focused = $null
+    try { $focused = [Windows.Automation.AutomationElement]::FocusedElement } catch { }
+    if ($null -ne $focused -and $focused.Current.ProcessId -eq $process.Id) { return $focused }
+    $fields = @(Get-AllElements (Get-MainElement $process) | Where-Object { (Get-ElementControlTypeName $_) -match "Edit|Document" })
+    if ($fields.Count -ne 1) {
+        throw "$($process.ProcessName) has $($fields.Count) text fields and none has keyboard focus, so '$key' cannot tell which one to act on; nothing was sent. Click the field first."
+    }
+    return $fields[0]
+}
+
+function Invoke-AutomationChord($process, [string]$chord, [string]$key) {
+    if ($chord -eq "ctrl+v") {
+        $clipboard = Get-ClipboardText
+        if ([string]::IsNullOrEmpty($clipboard)) { throw "The clipboard holds no text; nothing was pasted." }
+        if (-not (Invoke-TypeText $process $clipboard)) { throw "No text field to paste into was found; nothing was pasted. Click the field first, or use key_method=global." }
+        return "ctrl+v: typed the clipboard's $($clipboard.Length) characters into the text field."
+    }
+    if ($chord -ne "ctrl+a" -and $chord -ne "ctrl+c") {
+        throw "'$key' has no background equivalent outside an Edit or RichEdit control; nothing was sent. Use key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+    }
+    $element = Find-ChordTextElement $process $key
+    $textPattern = Get-CurrentPatternOrNull $element ([Windows.Automation.TextPattern]::Pattern)
+    if ($null -eq $textPattern) {
+        throw "The text field exposes no UI Automation text pattern, so '$key' has no background equivalent; nothing was sent. Use key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+    }
+    if ($chord -eq "ctrl+a") {
+        $textPattern.DocumentRange.Select()
+        $all = [string]$textPattern.DocumentRange.GetText(-1)
+        $selected = (@($textPattern.GetSelection()) | ForEach-Object { [string]$_.GetText(-1) }) -join ""
+        if ($selected -cne $all) { return "ctrl+a: sent select-all through UI Automation, but $($selected.Length) of $($all.Length) characters are selected." }
+        return "ctrl+a: selected all $($all.Length) characters through UI Automation."
+    }
+    if (Test-PasswordElement $element) { throw "Refusing to copy from a password field; nothing was copied." }
+    $selected = (@($textPattern.GetSelection()) | ForEach-Object { [string]$_.GetText(-1) }) -join ""
+    if ($selected.Length -eq 0) { throw "Nothing is selected in the text field, so ctrl+c would do nothing; nothing was copied." }
+    Set-Clipboard -Value $selected
+    return "ctrl+c: copied $($selected.Length) selected characters to the clipboard through UI Automation."
 }
 
 # UIPI can block input to higher-integrity processes; SendInput cannot identify that cause.
@@ -2127,7 +2272,12 @@ try {
             }
             "press_key" {
                 if ($process.Hosted -and $operation.key_method -ne "global") { throw "Posted keys to a hosted app frame are unsupported; use key_method=global with global input explicitly enabled." }
-                Send-Key $hwnd $operation.key $operation.key_method
+                $key = [string]$operation.key
+                if ($operation.key_method -ne "global" -and $key.Length -gt 1 -and $key.Contains("+")) {
+                    Add-ActionNote (Invoke-BackgroundChord $process $hwnd $key)
+                } else {
+                    Send-Key $hwnd $key $operation.key_method
+                }
             }
             "set_value" {
                 if ($null -eq $element) { throw "unknown element_index '$($operation.element.index)'" }
@@ -2150,6 +2300,7 @@ try {
         } catch {
             $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
         }
+        if ($script:ActionNotes.Count -gt 0) { $response | Add-Member -NotePropertyName notice -NotePropertyValue ($script:ActionNotes -join "`n") }
     }
 } catch {
     $message = $_.Exception.Message

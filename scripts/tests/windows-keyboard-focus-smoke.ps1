@@ -101,8 +101,31 @@ try {
     Assert (-not $key.isError) (Text $key)
     Wait-For { (Read-State).key2 -gt 0 } 'Return reaches focused second child'
     Assert ((Read-State).key1 -eq 0) 'Return reached wrong child'
+    # Editing chords run as edit commands in the focused field; the clipboard is restored afterwards.
+    $savedClipboard = $null
+    try { $savedClipboard = Get-Clipboard -Format Text -Raw } catch { }
+    try {
+        $original = (Read-State).two
+        $chord = Call-Tool "press_key" @{ key = "ctrl+a" }
+        Assert (-not $chord.isError -and (Text $chord) -match 'selected all') (Text $chord)
+        $chord = Call-Tool "press_key" @{ key = "ctrl+c" }
+        Assert (-not $chord.isError -and (Text $chord) -match 'copied') (Text $chord)
+        Assert ((Get-Clipboard -Format Text -Raw) -ceq $original) "ctrl+c did not copy the field's text"
+        $typed = Call-Tool "type_text" @{ text = "x" }
+        Assert (-not $typed.isError) (Text $typed)
+        Wait-For { (Read-State).two -eq 'x' } 'typing over the selection made by ctrl+a'
+        $chord = Call-Tool "press_key" @{ key = "ctrl+v" }
+        Assert (-not $chord.isError -and (Text $chord) -match 'pasted') (Text $chord)
+        Wait-For { (Read-State).two -eq ('x' + $original) } 'ctrl+v pastes the copied text'
+        $chord = Call-Tool "press_key" @{ key = "ctrl+z" }
+        Assert (-not $chord.isError -and (Text $chord) -match 'undid') (Text $chord)
+        # An Edit control keeps one undo step and merges adjacent insertions, so undo may also revert the typed x.
+        Wait-For { @('x', $original) -contains (Read-State).two } 'ctrl+z undoes the paste'
+    } finally {
+        if ($null -ne $savedClipboard -and $savedClipboard -ne "") { Set-Clipboard -Value $savedClipboard }
+    }
     $before = Read-State
-    $chord = Call-Tool "press_key" @{ key = "ctrl+a" }
+    $chord = Call-Tool "press_key" @{ key = "ctrl+shift+k" }
     Assert ($chord.isError -and (Text $chord) -match 'cannot carry modifier keys') (Text $chord)
     Assert ((Read-State).two -eq $before.two -and (Read-State).key2 -eq $before.key2) 'Refused chord delivered input'
     foreach ($kind in @('focus-button','readonly')) {
