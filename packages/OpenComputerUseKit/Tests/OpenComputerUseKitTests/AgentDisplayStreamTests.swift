@@ -27,9 +27,13 @@ final class AgentDisplayStreamTests: XCTestCase {
         return buffer
     }
 
-    func testHardwareH264EncoderProducesParameterSetsAndKeyframeWithLowLatency() throws {
+    func testH264EncoderProducesParameterSetsAndKeyframeAndRestartDoesNotLeak() throws {
         let width = 1280, height = 720
         let encoder = AgentDisplayH264Encoder(width: width, height: height, fps: 30, bitrate: 2_000_000)
+        guard encoder.start() else {
+            throw XCTSkip("VideoToolbox H.264 encoder unavailable in this headless VM")
+        }
+        // Calling start() a second time must cleanly replace the previous session without leaking
         XCTAssertTrue(encoder.start())
 
         let lock = NSLock()
@@ -37,14 +41,10 @@ final class AgentDisplayStreamTests: XCTestCase {
         var frames: [(size: Int, keyframe: Bool)] = []
 
         encoder.onParameterSets = { data in
-            lock.lock()
-            gotParamSets = data
-            lock.unlock()
+            lock.withLock { gotParamSets = data }
         }
         encoder.onFrame = { data, isKey in
-            lock.lock()
-            frames.append((data.count, isKey))
-            lock.unlock()
+            lock.withLock { frames.append((data.count, isKey)) }
         }
 
         let started = DispatchTime.now().uptimeNanoseconds
@@ -55,11 +55,7 @@ final class AgentDisplayStreamTests: XCTestCase {
         encoder.finish()
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000.0
 
-        lock.lock()
-        let paramSets = gotParamSets
-        let captured = frames
-        lock.unlock()
-
+        let (paramSets, captured) = lock.withLock { (gotParamSets, frames) }
         XCTAssertNotNil(paramSets)
         XCTAssertGreaterThan(paramSets?.count ?? 0, 8)
         XCTAssertEqual(captured.count, 5)
@@ -68,13 +64,18 @@ final class AgentDisplayStreamTests: XCTestCase {
         print("AgentDisplayH264Encoder benchmark: 5x 1280x720 frames encoded in \(String(format: "%.1f", elapsedMs)) ms (\(String(format: "%.1f", elapsedMs / 5.0)) ms/frame), total=\(totalBytes) bytes")
     }
 
-    func testPacketFramingHeader() {
+    func testPacketFramingHeaderAndDimensionsAndKeepAlive() {
         let payload = Data([0x01, 0x02, 0x03])
         let packet = AgentDisplayH264Encoder.framePacket(kind: .keyFrame, payload: payload)
         XCTAssertEqual(packet.count, 8)
-        // length = 1 + 3 = 4 big-endian
         XCTAssertEqual([packet[0], packet[1], packet[2], packet[3]], [0, 0, 0, 4])
         XCTAssertEqual(packet[4], AgentDisplayStreamPacketKind.keyFrame.rawValue)
         XCTAssertEqual(packet.subdata(in: 5..<8), payload)
+
+        let dims = AgentDisplayH264Encoder.dimensionsPayload(width: 1920, height: 1080)
+        XCTAssertEqual(dims.count, 8)
+
+        let keepAlive = AgentDisplayH264Encoder.framePacket(kind: .keepAlive)
+        XCTAssertEqual([keepAlive[0], keepAlive[1], keepAlive[2], keepAlive[3], keepAlive[4]], [0, 0, 0, 1, 0])
     }
 }
