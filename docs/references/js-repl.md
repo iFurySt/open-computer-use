@@ -91,7 +91,9 @@ activate the application. Linux/Windows report the native unsupported-tool error
 On macOS, `await app.listWindows()` returns the app's windows as
 `[{ window_id, title, subrole, focused, minimized, bounds }]`, and
 `app.getAXState({ windowId })` reads one of them instead of the key window; later
-actions stay on it until a state read without `windowId`.
+actions stay on it until a state read without `windowId`. Auto keyboard input
+requires that window to hold focus. Use `keyMethod: "sky_key"` for a window-directed
+key, or `clickMethod: "sky_click"` for a window-directed pointer click.
 
 Discovery is available through `await cua.getState()` and
 `await cua.listApps()`. `listApps()` normalizes the native human-readable app

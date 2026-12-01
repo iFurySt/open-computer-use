@@ -207,17 +207,18 @@ ocu call --calls '[
 for the windows accessibility reports on the current Space; `bounds` is in screen points. It only
 reads running apps and never launches, activates or raises them. `query` takes the same `window_id`.
 
-With `window_id`, the tree, screenshot, focus and selection come from that window, which is not
-activated or raised. Element and coordinate actions then target it, and their read-back stays on it,
-until `get_app_state` is called without `window_id` or the window closes (the read-back then returns
-the key window). A named window is that window or an error, never the focused or main window in its
-place: a closed window, another app's window, or a window with no accessibility window that is it
-(matched by window number, else by frame within 2 pt and title) each return an error. Keyboard input
-follows the app's keyboard focus: `type_text` refuses when the focused field is in another window,
-and `key_method: "sky_key"` delivers keys to the bound window. A coordinate click on a part of the
-window covered by another window of the same app needs `click_method: "sky_click"`. In JavaScript:
-`await app.listWindows()` and `await app.getAXState({ windowId })`. Linux and Windows do not
-implement `list_windows`, and reject `window_id`.
+With `window_id`, the tree, screenshot, focus and selection come from the selected window.
+Action read-back stays on it while it remains open. Call `get_app_state` without
+`window_id` to resume observing the app's focused window. A stale or foreign window ID returns an error.
+
+On macOS, `type_text` and `press_key` in auto mode require the observed window to
+hold keyboard focus. Use `key_method: "sky_key"` to address the observed window
+directly. Use accessibility actions or `click_method: "sky_click"` for clicks.
+Scrolling with a window ID requires an accessibility scroll action. To use
+app-wide pointer methods such as drag, first observe the app without a window ID.
+
+In JavaScript, use `await app.listWindows()` and
+`await app.getAXState({ windowId })`. At present Linux and Windows reject `window_id`.
 
 ## Choosing a Click Method
 
