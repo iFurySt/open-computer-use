@@ -141,3 +141,9 @@ windows and nested modal dialogs, plus two actual processes with hosted Win32
 frame/content HWNDs. The latter validates enumeration, class filtering and
 refusal of posted keys, and hung-content refusal/recovery. It does **not** establish compatibility with every
 packaged UWP application or renderer.
+
+When a parent window is disabled, the runtime prefers its same-process modal
+dialog. A unique standard dialog owned directly by that window can also be
+observed across processes. The observed HWND and process must still match
+when sending input, and both owner and dialog must pass integrity checks.
+`list_windows` includes the verified modal dialog for explicit selection.
