@@ -2411,6 +2411,7 @@ if ($Serve) {
         if ($null -eq $response) { $response = [pscustomobject]@{ ok = $false; error = "The operation produced no response" } }
         $stdout.WriteLine($responsePrefix + ($response | ConvertTo-Json -Depth 50 -Compress))
         $stdout.Flush()
+        break
     }
     exit 0
 }
