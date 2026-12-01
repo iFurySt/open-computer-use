@@ -2,11 +2,11 @@
 // - Stuck detection (same action repeated with no screen change)
 // - Circling detection (actions returning to previously seen screens >= 3 times)
 // - Reverse-empty-scroll heuristic (flip scroll direction when list hits boundary)
-// - Settle-aware state polling (normalizing volatile digits/timestamps)
+// - Settle-aware state polling (normalizing only clock/timer timestamps, preserving page numbers/counts)
 
 export function normalizeScreenSignature(treeText) {
   return String(treeText ?? "")
-    .replace(/\d+/g, "#")
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "##:##")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -18,7 +18,7 @@ export function reverseScrollDirection(direction) {
 
 export function createLoopGuard({ maxSameTap = 2, maxCycleRepeats = 3 } = {}) {
   const seenScreens = new Set();
-  const tapCounts = new Map();
+  const tapCounts = new Map(); // keyed by `${beforeSig}::${actionKey}` so renumbered indices on new screens never false-trigger
   let lastActionKey = null;
   let lastChanged = true;
   let cycleRepeats = 0;
@@ -27,7 +27,8 @@ export function createLoopGuard({ maxSameTap = 2, maxCycleRepeats = 3 } = {}) {
     /**
      * Records a step outcome and returns `{ status: "ok" | "stuck" | "circling" | "repeat_limit", suggestion? }`.
      */
-    record({ actionKey, beforeTree, afterTree, scrollDirection = null }) {
+    record({ actionKey = "", beforeTree, afterTree, scrollDirection = null } = {}) {
+      const key = String(actionKey ?? "");
       const beforeSig = normalizeScreenSignature(beforeTree);
       const afterSig = normalizeScreenSignature(afterTree);
       const changed = beforeSig !== afterSig;
@@ -35,7 +36,7 @@ export function createLoopGuard({ maxSameTap = 2, maxCycleRepeats = 3 } = {}) {
       seenScreens.add(beforeSig);
 
       if (!changed && scrollDirection) {
-        lastActionKey = actionKey;
+        lastActionKey = key;
         lastChanged = false;
         return {
           status: "stuck",
@@ -44,20 +45,21 @@ export function createLoopGuard({ maxSameTap = 2, maxCycleRepeats = 3 } = {}) {
         };
       }
 
-      if (!changed && actionKey === lastActionKey && !lastChanged) {
+      if (!changed && key && key === lastActionKey && !lastChanged) {
         return {
           status: "stuck",
-          reason: `Action '${actionKey}' repeated with no screen change.`,
+          reason: `Action '${key}' repeated with no screen change.`,
         };
       }
 
-      if (actionKey.startsWith("click:")) {
-        const count = (tapCounts.get(actionKey) ?? 0) + 1;
-        tapCounts.set(actionKey, count);
+      if (key.startsWith("click:")) {
+        const scopedKey = `${beforeSig}::${key}`;
+        const count = (tapCounts.get(scopedKey) ?? 0) + 1;
+        tapCounts.set(scopedKey, count);
         if (count > maxSameTap) {
           return {
             status: "repeat_limit",
-            reason: `Action '${actionKey}' exceeded max identical clicks (${maxSameTap}).`,
+            reason: `Action '${key}' exceeded max identical clicks (${maxSameTap}) on the same screen.`,
           };
         }
       }
@@ -75,7 +77,7 @@ export function createLoopGuard({ maxSameTap = 2, maxCycleRepeats = 3 } = {}) {
       }
 
       seenScreens.add(afterSig);
-      lastActionKey = actionKey;
+      lastActionKey = key;
       lastChanged = changed;
       return { status: "ok", changed };
     },
@@ -109,8 +111,8 @@ export async function waitForSettledState(
   while (now() - start < maxMs) {
     await sleep(pollMs);
     polls += 1;
-    const t = now();
     const tree = await readTree();
+    const t = now();
     const sig = normalizeScreenSignature(tree);
     lastTree = tree;
 

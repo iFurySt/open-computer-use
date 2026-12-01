@@ -428,6 +428,7 @@ function copyInstallerScripts(packageRoot) {
   for (const scriptName of [
     "open-computer-use-cli.mjs",
     "ocu-config.mjs",
+    "loop-guard.mjs",
     "open-computer-use-repl.mjs",
     "open-computer-use-kernel.mjs",
   ]) {
@@ -439,6 +440,10 @@ function copyInstallerScripts(packageRoot) {
   cpSync(
     path.join(repoRoot, "scripts", "node-repl", "ocu-config.mjs"),
     path.join(packageRoot, "plugins", "open-computer-use", "scripts", "ocu-config.mjs")
+  );
+  cpSync(
+    path.join(repoRoot, "scripts", "node-repl", "loop-guard.mjs"),
+    path.join(packageRoot, "plugins", "open-computer-use", "scripts", "loop-guard.mjs")
   );
   cpSync(
     path.join(repoRoot, "scripts", "node-repl", "open-computer-use-repl.mjs"),
