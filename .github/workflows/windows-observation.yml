@@ -14,6 +14,8 @@ on:
       - 'scripts/tests/fixtures/WindowsTreeBudgetFixture.ps1'
       - 'scripts/tests/windows-fixture-state.ps1'
       - 'scripts/tests/windows-app-resolution.test.ps1'
+      - 'scripts/tests/windows-popup-smoke.ps1'
+      - 'scripts/tests/fixtures/WindowsPopupFixture.ps1'
       - 'scripts/tests/windows-elevated-target.test.ps1'
       - 'scripts/tests/windows-pattern-readback.test.ps1'
       - 'scripts/tests/windows-hung-window.test.ps1'
@@ -84,6 +86,8 @@ jobs:
         run: ./scripts/tests/windows-observation-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: Real Windows scroll, DPI and physical input
         run: ./scripts/tests/windows-input-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
+      - name: Real WPF popups and window targeting through MCP
+        run: ./scripts/tests/windows-popup-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: Production tree budget regression
         run: ./scripts/tests/windows-tree-budget.test.ps1 -RuntimePath apps/OpenComputerUseWindows/runtime.ps1
       - name: Real WPF tree budget and visibility

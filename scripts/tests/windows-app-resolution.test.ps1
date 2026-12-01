@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RuntimePath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Get-TaskbarWindows")
+$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Get-TaskbarWindows", "Resolve-WindowById", "Test-PopupWindow", "Test-PopupOwner", "Get-PopupWindows", "List-Windows")
 $functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $true)
 if ($functions.Count -ne $names.Count) { throw "Production resolution functions missing: $($names | Where-Object { $_ -notin @($functions | ForEach-Object Name) })" }
 foreach ($function in $functions) { Invoke-Expression $function.Extent.Text }
@@ -13,12 +13,13 @@ Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
 public static class OCUWin32 {
- public class TopWindow { public IntPtr Handle, Owner, ContentHandle; public uint ProcessId, HostProcessId; public bool Enabled, Hosted; public string Title, ClassName; }
+ public class TopWindow { public IntPtr Handle, Owner, ContentHandle; public uint ProcessId, HostProcessId; public bool Enabled, Hosted; public string Title, ClassName; public uint Style, ExStyle; }
  public static List<TopWindow> windows = new List<TopWindow>();
  public static List<TopWindow> TopLevelWindows() { return windows; }
  public static void Add(long handle, uint processId, string title, long owner, bool enabled) { Add(handle, processId, title, owner, enabled, ""); }
- public static void Add(long handle, uint processId, string title, long owner, bool enabled, string className) {
-  TopWindow w = new TopWindow(); w.Handle = (IntPtr)handle; w.ProcessId = processId; w.Title = title; w.Owner = (IntPtr)owner; w.Enabled = enabled; w.ClassName = className;
+ public static void Add(long handle, uint processId, string title, long owner, bool enabled, string className) { Add(handle, processId, title, owner, enabled, className, 0, 0); }
+ public static void Add(long handle, uint processId, string title, long owner, bool enabled, string className, uint style, uint exStyle) {
+  TopWindow w = new TopWindow(); w.Handle = (IntPtr)handle; w.ProcessId = processId; w.Title = title; w.Owner = (IntPtr)owner; w.Enabled = enabled; w.ClassName = className; w.Style = style; w.ExStyle = exStyle;
   windows.Add(w);
  }
 }
@@ -101,6 +102,46 @@ Assert ((Resolve "explorer").MainWindowHandle -eq [IntPtr]1001) "explorer with n
 $apps = (List-Apps) -split "`n"
 Assert ($apps.Count -eq 3 -and $apps[0] -match "^Taskbar -- explorer .*window=Taskbar at 0,1032 1920x48" -and $apps[1] -match "^Taskbar 2 " -and $apps[2] -match "^Taskbar 3 ") "list_apps did not list the taskbars on their own: $($apps -join ' | ')"
 Write-Output "Taskbars: named primary first then left to right, explorer prefers a usable window then the taskbar, list_apps lists them."
+
+# Windows of one app: a main window, a second top-level window, an owned tool window, an owned WPF-style popup, a
+# #32768 menu, an unowned topmost popup, a tooltip and a hidden-size popup. Another app owns window 3000.
+function Limit-Text($text, $limit) { [string]$text }
+function Get-VisiblePopupFrame($hwnd) { if ([int64]$hwnd -eq 2007) { return $null }; [pscustomobject]@{ x = 10; y = 10; width = 120; height = 60 } }
+$script:frames = @{}
+function Get-CapturableWindowFrame($hwnd) { [pscustomobject]@{ x = 0; y = 0; width = 400; height = 300 } }
+function Get-Process {
+    @([pscustomobject]@{ Id = 950; ProcessName = "fixture"; MainWindowHandle = [IntPtr]2000; MainWindowTitle = "Fixture Main" },
+      [pscustomobject]@{ Id = 960; ProcessName = "other"; MainWindowHandle = [IntPtr]3000; MainWindowTitle = "Other" })
+}
+$WS_POPUP = [uint32]2147483648; $WS_OVERLAPPEDWINDOW = [uint32]0x00CF0000
+[OCUWin32]::windows.Clear()
+[OCUWin32]::Add(2004, 950, "", 0, $true, "#32768", $WS_POPUP, 0)
+[OCUWin32]::Add(2003, 950, "", 2000, $true, "HwndWrapper[popup]", $WS_POPUP, 0)
+[OCUWin32]::Add(2005, 950, "", 2001, $true, "Chrome_WidgetWin_2", $WS_POPUP, 0x8)
+[OCUWin32]::Add(2006, 950, "", 2000, $true, "tooltips_class32", $WS_POPUP, 0x8)
+[OCUWin32]::Add(2007, 950, "", 2000, $true, "HwndWrapper[tiny]", $WS_POPUP, 0)
+[OCUWin32]::Add(2002, 950, "Find", 2000, $true, "#32770", $WS_OVERLAPPEDWINDOW, 0)
+[OCUWin32]::Add(2001, 950, "Fixture Second", 0, $true, "HwndWrapper[second]", $WS_OVERLAPPEDWINDOW, 0)
+[OCUWin32]::Add(2000, 950, "Fixture Main", 0, $true, "HwndWrapper[main]", $WS_OVERLAPPEDWINDOW, 0)
+[OCUWin32]::Add(3000, 960, "fixture - Other", 0, $true, "OtherClass", $WS_OVERLAPPEDWINDOW, 0)
+function ResolveId($query, $id) { try { Resolve-WindowById $query $id } catch { $_.Exception.Message } }
+Assert ((ResolveId "Fixture Main" 2001).MainWindowHandle -eq [IntPtr]2001) "A second window was not resolved when the app was named by its main window's title"
+Assert ((ResolveId "fixture" 2002).MainWindowHandle -eq [IntPtr]2002) "An owned window was not resolved by window_id"
+Assert ((ResolveId "950" 2001).MainWindowHandle -eq [IntPtr]2001) "A window was not resolved by pid"
+Assert ((ResolveId "other" 2001) -match "belongs to fixture") "A window of another app was accepted"
+Assert ((ResolveId "fixture" 3000) -match "belongs to other") "A title containing an app name overrode process identity"
+Assert ((ResolveId "fixture" 9999) -match '^windowNotFound') "A missing window_id was not reported"
+$main = Resolve-App "Fixture Main"
+$popups = @(Get-PopupWindows $main | ForEach-Object { [long]$_.MainWindowHandle })
+Assert (($popups -join ",") -eq "2003") "Included a popup without proven ownership of the target window: $($popups -join ',')"
+$listed = @(((List-Windows "fixture") | ConvertFrom-Json).windows)
+$find = $listed | Where-Object window_id -eq 2002
+$secondWindow = $listed | Where-Object window_id -eq 2001
+Assert ($listed.Count -eq 7 -and $listed[0].window_id -eq 2004 -and $listed[0].kind -eq 'popup' -and
+    $find.kind -eq 'owned' -and $find.title -eq 'Find' -and $find.owner_window_id -eq 2000 -and
+    $secondWindow.kind -eq 'window' -and $secondWindow.bounds.w -eq 400 -and
+    @($listed | Where-Object window_id -eq 3000).Count -eq 0) "list_windows did not return the app's windows"
+Write-Output "Windows: window_id by title, pid and owned window, other-app refusal, missing id, popup classification and list_windows passed."
 
 # Production dispatch must never post to the host frame when it is mapped to another app.
 $dispatch=@($ast.EndBlock.Statements|Where-Object{$_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -match '\$operation\.tool'})
