@@ -357,6 +357,7 @@ public static class OCUWin32 {
 
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
+$WM_MOUSEHOVER = 0x02A1
 $WM_LBUTTONDOWN = 0x0201
 $WM_LBUTTONUP = 0x0202
 $WM_RBUTTONDOWN = 0x0204
@@ -686,6 +687,45 @@ function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$b
         }
         Start-Sleep -Milliseconds 50
     }
+}
+
+# WPF reads the real pointer rather than posted mouse messages, so a posted click there does nothing yet reports
+# success. Some other surfaces often ignore posted mouse input too; for those the result says so.
+function Test-PostedMouseIgnoredClass([string]$className) { return $className -like 'HwndWrapper*' }
+
+function Get-PostedMouseNote([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$what) {
+    $className = [OCUWin32]::ClassName([OCUWin32]::ClickTarget($hwnd, $screenX, $screenY))
+    $note = "${what}: posted as window messages to a $className window at screen ($screenX, $screenY)."
+    if (Test-PostedMouseIgnoredClass $className) {
+        $note += " WPF windows ignore posted mouse input, so it probably had no effect."
+    } elseif ($className -match '^(Chrome_RenderWidgetHostHWND|Chrome_WidgetWin_\d+|Windows\.UI\.Core\.CoreWindow|UnityWndClass|SDL_app|GLFW30|MozillaWindowClass)$') {
+        $note += " Windows of this kind often ignore posted mouse input; check the screenshot before relying on it."
+    }
+    return $note
+}
+
+function Assert-PostedClickReceived([IntPtr]$hwnd, [int]$screenX, [int]$screenY) {
+    $className = [OCUWin32]::ClassName([OCUWin32]::ClickTarget($hwnd, $screenX, $screenY))
+    if (Test-PostedMouseIgnoredClass $className) {
+        throw "This point is in a WPF window ($className), which ignores posted mouse clicks, so nothing was sent. Use element_index on an element with an Invoke, Toggle or SelectionItem pattern, or click_method global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+    }
+}
+
+# Hover without the real pointer: mouse moves posted to the child under the point, then the hover message that
+# TrackMouseEvent would have produced. Apps that react only to the real pointer will not notice.
+function Send-MouseHover([IntPtr]$hwnd, [int]$screenX, [int]$screenY, $bounds) {
+    Assert-CurrentWindowBounds $hwnd $bounds
+    $target = [OCUWin32]::ClickTarget($hwnd, $screenX, $screenY)
+    $point = New-Object OCUWin32+POINT
+    $point.X = $screenX
+    $point.Y = $screenY
+    if (-not [OCUWin32]::ScreenToClient($target, [ref]$point)) { throw "ScreenToClient failed for hover target." }
+    foreach ($dx in @(1, 0)) {
+        if (-not [OCUWin32]::PostMessage($target, $WM_MOUSEMOVE, [IntPtr]::Zero, (ConvertTo-LParam ($point.X + $dx) $point.Y))) { throw "PostMessage mouse move delivery failed." }
+        Start-Sleep -Milliseconds 30
+    }
+    Start-Sleep -Milliseconds 400
+    if (-not [OCUWin32]::PostMessage($target, $WM_MOUSEHOVER, [IntPtr]::Zero, (ConvertTo-LParam $point.X $point.Y))) { throw "PostMessage hover delivery failed." }
 }
 
 function Send-Drag([IntPtr]$hwnd, [int]$fromX, [int]$fromY, [int]$toX, [int]$toY, $bounds) {
@@ -2236,6 +2276,7 @@ try {
                     }
                     if ($null -ne $operation.element) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
                     Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds
+                    Add-ActionNote (Get-PostedMouseNote $hwnd $point.x $point.y "click")
                 } elseif ($clickMethod -eq "global") {
                     if (-not (Test-GlobalPointerFallbackEnabled)) {
                         throw "click_method 'global' requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 because it may move the system pointer and change foreground focus"
@@ -2274,7 +2315,9 @@ try {
                         } else {
                             if ($null -ne $operation.element) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
                             if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use accessibility or explicitly enabled global input." }
+                            Assert-PostedClickReceived $hwnd $point.x $point.y
                             Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds
+                            Add-ActionNote (Get-PostedMouseNote $hwnd $point.x $point.y "click")
                         }
                     }
                 } else {
@@ -2296,11 +2339,35 @@ try {
                     if (Test-GlobalPointerFallbackEnabled) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
                     if ($process.Hosted -and -not (Test-GlobalPointerFallbackEnabled)) { throw "Posted scroll to a hosted app frame is unsupported; use a ScrollPattern element or explicitly enabled global input." }
                     Send-Scroll $hwnd $point.x $point.y $operation.direction ([double]$operation.pages) $windowBounds
+                    if (-not (Test-GlobalPointerFallbackEnabled)) { Add-ActionNote (Get-PostedMouseNote $hwnd $point.x $point.y "scroll") }
                 }
             }
             "drag" {
                 Assert-UsableWindowBounds $windowBounds
-                Send-Drag $hwnd ([int][math]::Round($windowBounds.x + [double]$operation.from_x)) ([int][math]::Round($windowBounds.y + [double]$operation.from_y)) ([int][math]::Round($windowBounds.x + [double]$operation.to_x)) ([int][math]::Round($windowBounds.y + [double]$operation.to_y)) $windowBounds
+                $fromX = [int][math]::Round($windowBounds.x + [double]$operation.from_x); $fromY = [int][math]::Round($windowBounds.y + [double]$operation.from_y)
+                Send-Drag $hwnd $fromX $fromY ([int][math]::Round($windowBounds.x + [double]$operation.to_x)) ([int][math]::Round($windowBounds.y + [double]$operation.to_y)) $windowBounds
+                if (-not (Test-GlobalPointerFallbackEnabled)) { Add-ActionNote (Get-PostedMouseNote $hwnd $fromX $fromY "drag") }
+            }
+            "hover" {
+                Assert-UsableWindowBounds $windowBounds
+                if ($null -ne $operation.element) {
+                    if ($null -eq $element) { throw "unknown element_index '$($operation.element.index)'" }
+                    $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds
+                } else {
+                    $point = [pscustomobject]@{
+                        x = [int][math]::Round($windowBounds.x + [double]$operation.x)
+                        y = [int][math]::Round($windowBounds.y + [double]$operation.y)
+                    }
+                }
+                if (Test-GlobalPointerFallbackEnabled) {
+                    Send-GlobalMouseMove $hwnd $point.x $point.y $windowBounds
+                    Start-Sleep -Milliseconds 500
+                    Add-ActionNote "hover: moved the real pointer to screen ($($point.x), $($point.y))."
+                } else {
+                    if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use explicitly enabled global input." }
+                    Send-MouseHover $hwnd $point.x $point.y $windowBounds
+                    Add-ActionNote (Get-PostedMouseNote $hwnd $point.x $point.y "hover")
+                }
             }
             "type_text" {
                 if (-not (Invoke-TypeText $process $operation.text)) {

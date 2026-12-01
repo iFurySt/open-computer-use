@@ -91,6 +91,12 @@ try {
     Assert ($cut.isError -and (Text $cut) -match "no background equivalent") (Text $cut)
     Assert ((Read-State).text -eq "alpha beta gamma") "A refused ctrl+x changed the text"
     Write-Output "Chords through UI Automation: select all and copy ran, cut refused."
+    # A coordinate click would fall back to posted messages, which WPF ignores: refused rather than a false success.
+    $shot = Call-Tool "get_app_state" @{}
+    Assert (-not $shot.isError) (Text $shot)
+    $posted = Call-Tool "click" @{ x = 120; y = 70 }
+    Assert ($posted.isError -and (Text $posted) -match "ignores posted mouse clicks") (Text $posted)
+    Write-Output "Posted click to WPF refused."
     Write-Output "PASS"
 } finally {
     if ($null -ne $savedClipboard -and $savedClipboard -ne "") { Set-Clipboard -Value $savedClipboard }

@@ -70,3 +70,26 @@ func TestSelectTextSendsTheElementAndText(t *testing.T) {
 		t.Fatal("select_text without element_index was accepted")
 	}
 }
+
+func TestHoverTargetsAnElementOrScreenshotPoint(t *testing.T) {
+	svc := newService()
+	var last psRequest
+	svc.runBridge = func(request psRequest) (*psResponse, error) {
+		last = request
+		return &psResponse{OK: true, Snapshot: fixtureSnapshot()}, nil
+	}
+	svc.callTool("get_app_state", map[string]any{"app": "fixture", "include_screenshot": false})
+	if result := svc.callTool("hover", map[string]any{"app": "fixture", "element_index": "0"}); result.IsError {
+		t.Fatalf("hover by element: %#v", result)
+	}
+	if last.Tool != "hover" || last.Element == nil || last.WindowBounds == nil || last.WindowHandle != 777 {
+		t.Fatalf("hover request: %+v", last)
+	}
+	svc.callTool("get_app_state", map[string]any{"app": "fixture", "include_screenshot": false})
+	if result := svc.callTool("hover", map[string]any{"app": "fixture", "x": 10.0, "y": 20.0}); !result.IsError {
+		t.Fatal("hover by coordinates was accepted without a screenshot")
+	}
+	if result := svc.callTool("hover", map[string]any{"app": "fixture"}); !result.IsError {
+		t.Fatal("hover without a target was accepted")
+	}
+}

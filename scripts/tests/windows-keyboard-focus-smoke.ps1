@@ -138,6 +138,13 @@ try {
     $typed = Call-Tool "type_text" @{ text = "that" }
     Assert (-not $typed.isError) (Text $typed)
     Wait-For { (Read-State).two -eq 'pick that word' } 'typing replaces the select_text selection'
+    # hover: posted movement and hover messages reach the WinForms button, and the result names the receiver.
+    $fresh = Call-Tool 'get_app_state' @{ include_screenshot = $false }
+    $buttonMatch = [regex]::Match((Text $fresh), '(?m)^\s*(\d+) [^\r\n]*No text focus')
+    Assert $buttonMatch.Success "The button is not in the tree:`n$(Text $fresh)"
+    $hovered = Call-Tool "hover" @{ element_index = $buttonMatch.Groups[1].Value }
+    Assert (-not $hovered.isError -and (Text $hovered) -match 'hover: posted as window messages to a WindowsForms10\.BUTTON') (Text $hovered)
+    Wait-For { (Read-State).moves -gt 0 -and (Read-State).hovers -gt 0 } 'posted hover reaches the button'
     $before = Read-State
     $chord = Call-Tool "press_key" @{ key = "ctrl+shift+k" }
     Assert ($chord.isError -and (Text $chord) -match 'cannot carry modifier keys') (Text $chord)

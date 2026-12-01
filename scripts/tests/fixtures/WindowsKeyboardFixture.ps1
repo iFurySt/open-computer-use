@@ -13,7 +13,8 @@ $two.Multiline=$true;$two.AcceptsReturn=$true
 $one.SetBounds(20,20,400,30);$two.SetBounds(20,70,400,70)
 $button=New-Object Windows.Forms.Button;$button.Text='No text focus';$button.SetBounds(20,160,200,40)
 $form.Controls.AddRange(@($one,$two,$button))
-$state=@{sequence=0;one='first';two='second';key1=0;key2=0}
+$state=@{sequence=0;one='first';two='second';key1=0;key2=0;moves=0;hovers=0}
+$button.Add_MouseMove({$state.moves++});$button.Add_MouseHover({$state.hovers++})
 foreach($field in @($one,$two)){$field.Add_KeyDown({param($sender,$event) $state[$sender.Tag]++})}
 $timer=New-Object Windows.Forms.Timer;$timer.Interval=30
 $encoding=New-Object Text.UTF8Encoding($false)

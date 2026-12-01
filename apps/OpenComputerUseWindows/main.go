@@ -327,6 +327,8 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 			defaultString(optionalString(args, "mouse_button"), "left"),
 			clickMethod,
 		)
+	case "hover":
+		return s.hover(requiredString(args, "app"), optionalElementIndex(args), optionalFloat(args, "x"), optionalFloat(args, "y"))
 	case "perform_secondary_action":
 		return s.performSecondaryAction(
 			requiredString(args, "app"),
@@ -497,6 +499,31 @@ func (s *service) click(app, elementIndex string, x, y *float64, clickCount int,
 		ClickMethod:  clickMethod,
 		WindowBounds: snapshot.WindowBounds,
 	}
+	if elementIndex != "" {
+		record, err := lookupElement(snapshot, elementIndex)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		request.Element = record
+	}
+	return s.actionResult(app, request)
+}
+
+func (s *service) hover(app, elementIndex string, x, y *float64) toolCallResult {
+	if app == "" {
+		return textResult("Missing required argument: app", true)
+	}
+	if elementIndex == "" && (x == nil || y == nil) {
+		return textResult("hover requires either element_index or x/y", true)
+	}
+	snapshot := s.currentSnapshot(app)
+	if snapshot == nil {
+		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
+	}
+	if elementIndex == "" && !snapshot.hasUsableScreenshot() {
+		return screenshotCoordinatesUnavailableResult(app)
+	}
+	request := psRequest{Tool: "hover", App: app, X: x, Y: y, WindowBounds: snapshot.WindowBounds}
 	if elementIndex != "" {
 		record, err := lookupElement(snapshot, elementIndex)
 		if err != nil {
@@ -1093,6 +1120,17 @@ func toolDefinitions() []toolDefinition {
 				"max_tree_nodes":     positiveIntegerProperty("Maximum accessibility tree nodes to render. Defaults to 1200."),
 				"max_tree_depth":     positiveIntegerProperty("Maximum accessibility tree depth to render. Defaults to 64."),
 				"window_id":          positiveIntegerProperty("A window_id from list_windows: observe that window of the app instead of its main window. Later actions on the app act on the window observed last."),
+			}, []string{"app"}),
+		},
+		{
+			Name:        "hover",
+			Description: "Move the mouse over an element by index or pixel coordinates from screenshot, to reveal tooltips or hover menus, and return the state after a short wait. By default the movement is posted as window messages and the real pointer does not move; the result names the window that received it. With OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 the real pointer moves. This tool is part of plugin `Computer Use`.",
+			Annotations: defaultAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app":           stringProperty("App name or bundle identifier"),
+				"element_index": stringProperty("Element index to hover over"),
+				"x":             numberProperty("X coordinate in screenshot pixel coordinates"),
+				"y":             numberProperty("Y coordinate in screenshot pixel coordinates"),
 			}, []string{"app"}),
 		},
 		{

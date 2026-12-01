@@ -11,8 +11,8 @@ import (
 )
 
 func TestToolDefinitionCount(t *testing.T) {
-	if got := len(toolDefinitions()); got != 11 {
-		t.Fatalf("toolDefinitions() count = %d, want 11", got)
+	if got := len(toolDefinitions()); got != 12 {
+		t.Fatalf("toolDefinitions() count = %d, want 12", got)
 	}
 }
 
