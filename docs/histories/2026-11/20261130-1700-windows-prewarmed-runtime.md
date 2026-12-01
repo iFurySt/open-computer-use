@@ -39,3 +39,12 @@ text through stdin, and the fallback after an idle process dies.
 
 Key files: `apps/OpenComputerUseWindows/prewarmed_bridge.go`,
 `apps/OpenComputerUseWindows/runtime.ps1`, `apps/OpenComputerUseWindows/main.go`.
+
+### Maintainer review
+
+Synced with the window-selection changes. Each MCP session owns its spare
+process and waits for cleanup at shutdown. CLI calls use the one-shot
+runtime. A write or response error after attempting an action preserves
+the existing uncertain-delivery result. The 30-second limit covers both
+request writes and response reads. Read-only `list_windows` can use the
+same safe retry path as other observations.

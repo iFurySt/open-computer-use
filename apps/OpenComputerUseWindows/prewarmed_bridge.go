@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -75,17 +74,6 @@ func (b *lockedBuffer) String() string {
 	return strings.TrimSpace(b.buf.String())
 }
 
-var defaultPrewarmedBridge = &prewarmedBridge{start: startBridgeProcess}
-
-// runWindowsRuntime is the service's bridge: the persistent runtime unless
-// OPEN_COMPUTER_USE_WINDOWS_ONESHOT_RUNTIME=1 asks for a process per call.
-func runWindowsRuntime(request psRequest) (*psResponse, error) {
-	if runtime.GOOS != "windows" || envFlagEnabled("OPEN_COMPUTER_USE_WINDOWS_ONESHOT_RUNTIME") {
-		return runPowerShell(request)
-	}
-	return defaultPrewarmedBridge.call(request)
-}
-
 func envFlagEnabled(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
 	case "1", "true", "yes", "on":
@@ -129,19 +117,21 @@ func (b *prewarmedBridge) call(request psRequest) (*psResponse, error) {
 		return runPowerShell(request)
 	}
 	process := spare.process
-	defer func() { go process.stop() }()
+	defer process.stop()
 
 	line, err := encodeBridgeRequest(request)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := process.stdin.Write(line); err != nil {
-		// The spare died while idle and never read the request.
+	select {
+	case <-process.done:
+		// This process exited before we attempted any write.
 		return runPowerShell(request)
+	default:
 	}
-	output, err := process.nextResponse(bridgeCallTimeout)
+	output, err := process.exchange(line, bridgeCallTimeout)
 	if err != nil {
-		readOnly := request.Tool == "list_apps" || request.Tool == "get_app_state"
+		readOnly := request.Tool == "list_apps" || request.Tool == "list_windows" || request.Tool == "get_app_state"
 		if errors.Is(err, errBridgeTimeout) {
 			if !readOnly {
 				return nil, errors.New("Windows runtime timed out after 30s; the " + request.Tool + " action may already have been delivered. Run get_app_state before retrying it.")
@@ -162,6 +152,29 @@ func (b *prewarmedBridge) call(request psRequest) (*psResponse, error) {
 }
 
 var errBridgeTimeout = errors.New("Windows runtime call timed out")
+
+func (p *bridgeProcess) exchange(line []byte, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	written := make(chan error, 1)
+	go func() {
+		n, err := p.stdin.Write(line)
+		if err == nil && n != len(line) {
+			err = io.ErrShortWrite
+		}
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		if err != nil {
+			return "", err
+		}
+	case <-timer.C:
+		return "", errBridgeTimeout
+	}
+	return p.nextResponse(time.Until(deadline))
+}
 
 func (p *bridgeProcess) nextResponse(timeout time.Duration) (string, error) {
 	timer := time.NewTimer(timeout)
@@ -231,8 +244,8 @@ func launchBridgeProcess(cmd *exec.Cmd, dir string) (*bridgeProcess, error) {
 		return nil, err
 	}
 	process := &bridgeProcess{cmd: cmd, stdin: stdin, lines: make(chan string, 1), stderr: stderr, dir: dir, done: make(chan struct{})}
-	go process.readResponses(stdout)
 	go func() {
+		process.readResponses(stdout)
 		_ = cmd.Wait()
 		close(process.done)
 	}()
