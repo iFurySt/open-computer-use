@@ -78,19 +78,20 @@ try {
     # The owner is disabled behind a dialog of another process: observing the app reaches the dialog.
     $observed = Call-Tool "get_app_state" @{ include_screenshot = $false }
     Assert (-not $observed.isError -and (Text $observed) -match 'Window: "Open"') "The app was not observed through its dialog:`n$(Text $observed)"
-    $listed = Text (Call-Tool "list_windows" @{ app = "" })
-    $dialogLine = [regex]::Match($listed, "window_id=(\d+) -- [^\n]*title=Open,[^\n]*class=#32770")
-    Assert $dialogLine.Success "list_windows did not list the dialog:`n$listed"
-    $byId = Call-Tool "get_app_state" @{ app = $dialogLine.Groups[1].Value; include_screenshot = $false }
+    $listed = Text (Call-Tool "list_windows" @{})
+    $dialog = @(($listed | ConvertFrom-Json).windows | Where-Object { $_.title -eq "Open" -and $_.class -eq "#32770" })
+    Assert ($dialog.Count -eq 1) "list_windows did not list the dialog:`n$listed"
+    $dialogId = [string]$dialog[0].window_id
+    $byId = Call-Tool "get_app_state" @{ app = $dialogId; include_screenshot = $false }
     Assert (-not $byId.isError -and (Text $byId) -match 'Window: "Open"') "The dialog's window_id was not accepted as the app:`n$(Text $byId)"
     Write-Output "Cross-process dialog: observed through its owner and by its window_id."
 
     $fileName = Index-Of $observed "edit File name:"
-    $set = Call-Tool "set_value" @{ app = $dialogLine.Groups[1].Value; element_index = $fileName; value = $upload }
+    $set = Call-Tool "set_value" @{ app = $dialogId; element_index = $fileName; value = $upload }
     Assert (-not $set.isError) "The File name box did not take the path:`n$(Text $set)"
     # The split Open button has no UI Automation pattern; the click falls back to BM_CLICK.
     $open = Index-Of $set "(?:split button|button|pane) Open(?=\s|$)"
-    $clicked = Call-Tool "click" @{ app = $dialogLine.Groups[1].Value; element_index = $open }
+    $clicked = Call-Tool "click" @{ app = $dialogId; element_index = $open }
     Assert ((Text $clicked) -match "BM_CLICK|was delivered") "Open was not pressed:`n$(Text $clicked)"
     Wait-For { (Read-Dialog).result -eq "OK" } "the dialog returns OK"
     Assert ((Read-Dialog).fileName -eq $upload) "The dialog returned $((Read-Dialog).fileName) instead of $upload"

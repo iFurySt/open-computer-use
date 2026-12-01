@@ -2,12 +2,11 @@ package main
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 )
 
 func TestWindowIDArgument(t *testing.T) {
-	for _, value := range []any{float64(123), json.Number("123"), "123"} {
+	for _, value := range []any{123, float64(123), json.Number("123")} {
 		id, err := optionalWindowID(map[string]any{"window_id": value})
 		if err != nil || id != 123 {
 			t.Fatalf("window_id %#v = %d, %v", value, id, err)
@@ -16,7 +15,7 @@ func TestWindowIDArgument(t *testing.T) {
 	if id, err := optionalWindowID(map[string]any{}); err != nil || id != 0 {
 		t.Fatalf("absent window_id = %d, %v", id, err)
 	}
-	for _, value := range []any{float64(1.5), float64(0), "-4", "abc", true} {
+	for _, value := range []any{float64(1.5), float64(0), "123", true, float64(4294967296), nil} {
 		if _, err := optionalWindowID(map[string]any{"window_id": value}); err == nil {
 			t.Fatalf("window_id %#v was accepted", value)
 		}
@@ -31,6 +30,7 @@ func TestActionsTargetTheObservedWindow(t *testing.T) {
 		return &psResponse{OK: true, Snapshot: &appSnapshot{
 			App:          appDescriptor{Name: "fixture", PID: 42},
 			WindowHandle: 777,
+			WindowBound:  request.WindowID == 777,
 			WindowBounds: &frame{Width: 400, Height: 300},
 			Elements:     []elementRecord{{Index: 0, WindowHandle: 778}},
 		}}, nil
@@ -53,6 +53,13 @@ func TestActionsTargetTheObservedWindow(t *testing.T) {
 	if requests[2].Element == nil || requests[2].Element.WindowHandle != 778 {
 		t.Fatalf("a popup element lost its window handle: %+v", requests[2].Element)
 	}
+
+	if result := svc.callTool("get_app_state", map[string]any{"app": "42"}); result.IsError {
+		t.Fatalf("reset to default window: %#v", result)
+	}
+	if result := svc.callTool("press_key", map[string]any{"app": "42", "key": "Return"}); result.IsError || requests[4].WindowID != 0 {
+		t.Fatalf("default window action remains window-bound: %#v, %+v", result, requests[4])
+	}
 }
 
 func TestListWindowsTool(t *testing.T) {
@@ -60,14 +67,17 @@ func TestListWindowsTool(t *testing.T) {
 	var request psRequest
 	svc.runBridge = func(r psRequest) (*psResponse, error) {
 		request = r
-		return &psResponse{OK: true, Text: "window_id=1 -- fixture [pid=42, window, title=Main]"}, nil
+		return &psResponse{OK: true, Text: `{"windows":[{"window_id":1,"title":"Main","pid":42}]}`}, nil
 	}
 	result := svc.callTool("list_windows", map[string]any{"app": "fixture"})
-	if result.IsError || request.Tool != "list_windows" || request.App != "fixture" || !strings.Contains(result.Content[0].Text, "window_id=1") {
+	if result.IsError || request.Tool != "list_windows" || request.App != "fixture" || !json.Valid([]byte(result.Content[0].Text)) {
 		t.Fatalf("list_windows: %#v, %+v", result, request)
 	}
 	tool := findToolDefinition(t, "list_windows")
-	if tool.InputSchema["required"] != nil {
-		t.Fatalf("list_windows requires arguments: %#v", tool.InputSchema["required"])
+	if required, ok := tool.InputSchema["required"].([]string); !ok || len(required) != 1 || required[0] != "app" {
+		t.Fatalf("list_windows must require app: %#v", tool.InputSchema["required"])
+	}
+	if result := svc.callTool("list_windows", nil); !result.IsError {
+		t.Fatal("list_windows without app was accepted")
 	}
 }

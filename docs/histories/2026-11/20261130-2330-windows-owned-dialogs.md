@@ -38,7 +38,8 @@ Changes:
   runtime follows the dialog it owns into another process. It prefers the
   app's own dialogs. Observation and input then go to the dialog and its
   process.
-- **window_id:** `window_id` accepts a window owned by one of the app's windows.
+- **window_id:** `window_id` accepts a window owned by one of the app's windows,
+  and `list_windows` for the app lists it.
   A numeric app may be a window id from `list_windows`, or a pid whose only
   windows are owned dialogs.
 - **BM_CLICK fallback:** a click on a Win32 button that UI Automation shows

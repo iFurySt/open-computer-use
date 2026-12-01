@@ -88,6 +88,14 @@ verification throw through `js`. Verification still reads the applied range when
 action read-back is disabled. The tool does not use keyboard/pointer fallback or
 activate the application. Linux/Windows report the native unsupported-tool error.
 
+On macOS and Windows, `await app.listWindows()` returns entries with
+`window_id`, `title`, and `bounds` when available. Pass one ID to
+`app.getAXState({ windowId })` to select that window for observation and actions.
+A read without `windowId` restores the runtime's default window selection.
+macOS auto keyboard input requires the selected window to hold focus.
+Use `keyMethod: "sky_key"` or `clickMethod: "sky_click"` for a window-directed
+keyboard event or left click on macOS. Windows reports its bounds in physical pixels.
+
 Discovery is available through `await cua.getState()` and
 `await cua.listApps()`. `listApps()` normalizes the native human-readable app
 catalog into an array of `{ id, displayName, lastUsedDate?, useCount?,
