@@ -722,8 +722,20 @@ public final class ComputerUseService {
 
     /// An action's result reads the window back, so the app gets a beat to redraw
     /// first. Without read-back nothing is read, so there is no wait.
-    private func pauseBeforeReadBack(_ interval: TimeInterval) {
+    /// When `OPEN_COMPUTER_USE_EVENT_SETTLE=1` is set and a target `pid` is known,
+    /// waits for structural stability instead of a blind sleep.
+    private func pauseBeforeReadBack(_ interval: TimeInterval, pid: pid_t? = nil, initialSignature: String? = nil) {
         guard actionReadBack else {
+            return
+        }
+
+        if UISettleDetector.isEnabled(), let pid {
+            let baseline = initialSignature ?? UISettleDetector.liveProbe(pid: pid).signature
+            _ = UISettleDetector.waitUntilSettled(
+                initialSignature: baseline,
+                config: .defaults,
+                probe: { UISettleDetector.liveProbe(pid: pid) }
+            )
             return
         }
 
