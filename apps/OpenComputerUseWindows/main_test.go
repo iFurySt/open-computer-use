@@ -11,8 +11,8 @@ import (
 )
 
 func TestToolDefinitionCount(t *testing.T) {
-	if got := len(toolDefinitions()); got != 9 {
-		t.Fatalf("toolDefinitions() count = %d, want 9", got)
+	if got := len(toolDefinitions()); got != 10 {
+		t.Fatalf("toolDefinitions() count = %d, want 10", got)
 	}
 }
 
@@ -491,10 +491,6 @@ func TestWindowsWindowPlacementSchemaAndUnsupportedAgentDisplay(t *testing.T) {
 	result := newService().callTool("get_app_state", map[string]any{"app": "Notepad", "window_placement": "agent_display"})
 	if !result.IsError || result.Content[0].Text != "window_placement 'agent_display' is not supported on Windows" {
 		t.Fatalf("agent_display result = %#v", result)
-	}
-	result = newService().callTool("get_app_state", map[string]any{"app": "Notepad", "window_id": 41})
-	if !result.IsError || result.Content[0].Text != "window_id is not supported on Windows" {
-		t.Fatalf("window_id result = %#v", result)
 	}
 }
 

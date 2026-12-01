@@ -38,7 +38,7 @@ const (
 //go:embed runtime.ps1
 var windowsRuntimeScript string
 
-const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key always uses window messages, sent to the control that has keyboard focus, and refuses key combinations because window messages cannot carry modifier keys. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
+const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows returns JSON for the selected app's visible windows with their window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key always uses window messages, sent to the control that has keyboard focus, and refuses key combinations because window messages cannot carry modifier keys. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -91,12 +91,14 @@ type elementRecord struct {
 	ClassName            string   `json:"className,omitempty"`
 	Value                string   `json:"value,omitempty"`
 	NativeWindowHandle   int64    `json:"nativeWindowHandle,omitempty"`
+	WindowHandle         int64    `json:"windowHandle,omitempty"`
 	Frame                *frame   `json:"frame,omitempty"`
 	Actions              []string `json:"actions,omitempty"`
 }
 
 type appSnapshot struct {
 	WindowHandle        int64           `json:"windowHandle,omitempty"`
+	WindowBound         bool            `json:"windowBound,omitempty"`
 	ScreenshotOmitted   bool            `json:"-"`
 	App                 appDescriptor   `json:"app"`
 	WindowTitle         string          `json:"windowTitle,omitempty"`
@@ -207,6 +209,7 @@ func validateScreenshotPNGBase64(encoded string) string {
 type psRequest struct {
 	ExpectedPID       int            `json:"expected_pid,omitempty"`
 	WindowHandle      int64          `json:"windowHandle,omitempty"`
+	WindowID          int64          `json:"window_id,omitempty"`
 	KeyMethod         string         `json:"key_method,omitempty"`
 	IncludeAX         *bool          `json:"include_ax,omitempty"`
 	IncludeScreenshot *bool          `json:"include_screenshot,omitempty"`
@@ -268,6 +271,12 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 	switch name {
 	case "list_apps":
 		return s.listApps()
+	case "list_windows":
+		app := requiredString(args, "app")
+		if app == "" {
+			return textResult("Missing required argument: app", true)
+		}
+		return s.listWindows(app)
 	case "get_app_state":
 		maxTreeNodes, err := optionalPositiveInt(args, "max_tree_nodes")
 		if err != nil {
@@ -288,9 +297,6 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 		if windowPlacement != "keep" {
 			return textResult("window_placement '"+windowPlacement+"' is not supported on Windows", true)
 		}
-		if _, ok := args["window_id"]; ok {
-			return textResult("window_id is not supported on Windows", true)
-		}
 		includeAX, err := optionalBool(args, "include_ax")
 		if err != nil {
 			return textResult(err.Error(), true)
@@ -302,7 +308,11 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 		if includeAX != nil && !*includeAX && includeScreenshot != nil && !*includeScreenshot {
 			return textResult("At least one of include_ax or include_screenshot must be true", true)
 		}
-		return s.getAppState(requiredString(args, "app"), textLimit, maxTreeNodes, maxTreeDepth, includeAX, includeScreenshot)
+		windowID, err := optionalWindowID(args)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		return s.getAppState(requiredString(args, "app"), windowID, textLimit, maxTreeNodes, maxTreeDepth, includeAX, includeScreenshot)
 	case "click":
 		clickMethod, err := parseClickMethod(optionalString(args, "click_method"))
 		if err != nil {
@@ -375,11 +385,39 @@ func (s *service) listApps() toolCallResult {
 	return textResult(response.Text, false)
 }
 
-func (s *service) getAppState(app string, textLimit *textLimit, maxTreeNodes, maxTreeDepth *int, includeAX, includeScreenshot *bool) toolCallResult {
+func (s *service) listWindows(app string) toolCallResult {
+	response, err := s.runBridge(psRequest{Tool: "list_windows", App: app})
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	if !response.OK {
+		return textResult(response.Error, true)
+	}
+	if strings.TrimSpace(response.Text) == "" {
+		response.Text = `{"windows":[]}`
+	}
+	return textResult(response.Text, false)
+}
+
+func optionalWindowID(args map[string]any) (int64, error) {
+	id, err := optionalPositiveInt(args, "window_id")
+	if err != nil {
+		return 0, err
+	}
+	if id == nil {
+		return 0, nil
+	}
+	if *id < 1 || uint64(*id) > math.MaxUint32 {
+		return 0, errors.New("window_id must be an integer from 1 to 4294967295")
+	}
+	return int64(*id), nil
+}
+
+func (s *service) getAppState(app string, windowID int64, textLimit *textLimit, maxTreeNodes, maxTreeDepth *int, includeAX, includeScreenshot *bool) toolCallResult {
 	if app == "" {
 		return textResult("Missing required argument: app", true)
 	}
-	request := psRequest{Tool: "get_app_state", App: app, IncludeAX: includeAX, IncludeScreenshot: includeScreenshot}
+	request := psRequest{Tool: "get_app_state", App: app, WindowID: windowID, IncludeAX: includeAX, IncludeScreenshot: includeScreenshot}
 	if textLimit != nil {
 		request.TextLimit = textLimit.runtimeValue()
 	}
@@ -574,8 +612,16 @@ func (s *service) setValue(app, elementIndex, value string) toolCallResult {
 
 func (s *service) actionResult(app string, request psRequest) toolCallResult {
 	if previous := s.currentSnapshot(app); previous != nil {
+		latest := s.snapshots[strconv.Itoa(previous.App.PID)]
+		if latest != nil && (previous.WindowBound || latest.WindowBound) &&
+			(previous.WindowHandle != latest.WindowHandle || previous.WindowBound != latest.WindowBound) {
+			return textResult("The observed window changed. Run get_app_state again.", true)
+		}
 		request.ExpectedPID = previous.App.PID
 		request.WindowHandle = previous.WindowHandle
+		if previous.WindowBound {
+			request.WindowID = previous.WindowHandle
+		}
 	}
 	snapshot, result := s.refreshSnapshot(app, request)
 	if result.IsError || snapshot == nil {
@@ -998,6 +1044,7 @@ func toolDefinitions() []toolDefinition {
 				"text_limit":         textLimitProperty("Maximum text characters to return. Use \"max\" for full text. Defaults to 500."),
 				"max_tree_nodes":     positiveIntegerProperty("Maximum accessibility tree nodes to render. Defaults to 1200."),
 				"max_tree_depth":     positiveIntegerProperty("Maximum accessibility tree depth to render. Defaults to 64."),
+				"window_id":          positiveIntegerProperty("A window_id from list_windows: observe that window of the app instead of its main window. Later actions on the app act on the window observed last."),
 			}, []string{"app"}),
 		},
 		{
@@ -1005,6 +1052,14 @@ func toolDefinitions() []toolDefinition {
 			Description: "List the apps on this computer. Returns the set of apps that are currently running, as well as any that have been used in the last 14 days, including details on usage frequency. This tool is part of plugin `Computer Use`.",
 			Annotations: readOnlyAnnotations(),
 			InputSchema: objectSchema(map[string]any{}, nil),
+		},
+		{
+			Name:        "list_windows",
+			Description: "List an app's visible windows as JSON with their window_id, kind, title and bounds. Use a window_id with get_app_state to observe a specific window. This tool is part of plugin `Computer Use`.",
+			Annotations: readOnlyAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app": stringProperty("App name, window title or PID whose windows to list"),
+			}, []string{"app"}),
 		},
 		{
 			Name:        "perform_secondary_action",

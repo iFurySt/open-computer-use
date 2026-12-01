@@ -40,7 +40,7 @@ type_text
 press_key
 set_value
 select_text   (macOS runtime only)
-list_windows  (macOS runtime only)
+list_windows  (macOS and Windows)
 ```
 
 macOS also exposes `query` for targeted AX lookup. These nine core tools remain the cross-platform compatibility surface. The bundled Codex plugin uses a
@@ -107,7 +107,7 @@ ocu repl
 session and top-level bindings for the current terminal until `.exit`, Ctrl-D,
 or termination; `.editor` / `.end` accepts multiline input and `.reset`
 discards JavaScript bindings. Use `nodeRepl.write(value)` for explicit output.
-The native `ocu mcp` surface exposes the nine core tools above, plus `query`, `select_text` and `list_windows` on macOS. Run
+The native `ocu mcp` surface exposes the nine core tools above, plus `query` and `select_text` on macOS and `list_windows` on macOS and Windows. Run
 `ocu capabilities --json` to inspect component availability instead of
 inferring support from a command being present in help.
 
@@ -191,10 +191,9 @@ open-computer-use snapshot --max-tree-nodes 3000 --max-tree-depth 96 "Google Chr
   Actions revalidate the process/window/control and current geometry. On failure, query again.
   See [targeted query](../../../docs/targeted-query.md) for options and examples.
 
-## Choosing a Window (macOS)
+## Choosing a Window
 
-`get_app_state` reads the app's key window. When the app has several windows, list them and
-pass the one you want as `window_id`:
+On macOS and Windows, list a running app's windows and pass the ID you want to observe:
 
 ```sh
 ocu call --calls '[
@@ -203,9 +202,11 @@ ocu call --calls '[
 ]'
 ```
 
-`list_windows` returns `{ "windows": [{ window_id, title, subrole, focused, minimized, bounds }] }`
-for the windows accessibility reports on the current Space; `bounds` is in screen points. It only
-reads running apps and never launches, activates or raises them. `query` takes the same `window_id`.
+`list_windows` returns a JSON object containing a `windows` array. Each entry has a
+`window_id` and `title`, and reports `bounds` when available. macOS lists AX windows
+on the current Space in screen points. Windows lists visible windows in physical pixels,
+including owned windows and popups. The call only observes running apps.
+macOS `query` accepts the same `window_id`.
 
 With `window_id`, the tree, screenshot, focus and selection come from the selected window.
 Action read-back stays on it while it remains open. Call `get_app_state` without
@@ -218,7 +219,7 @@ Scrolling with a window ID requires an accessibility scroll action. To use
 app-wide pointer methods such as drag, first observe the app without a window ID.
 
 In JavaScript, use `await app.listWindows()` and
-`await app.getAXState({ windowId })`. At present Linux and Windows reject `window_id`.
+`await app.getAXState({ windowId })`. Linux currently rejects `window_id`.
 
 ## Choosing a Click Method
 

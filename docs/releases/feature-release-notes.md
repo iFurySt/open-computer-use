@@ -4,6 +4,7 @@
 
 | 日期 | 功能域 | 用户价值 | 变更摘要 |
 | --- | --- | --- | --- |
+| 2026-11-30 | Windows 窗口定位与弹出菜单 | 可以列出并观察指定窗口（第二个窗口、工具窗口）；打开的右键菜单、下拉列表会出现在 get_app_state 里并可按元素操作，截图里也能看到。 | 新增 `list_windows`（含 window_id、类型、位置）；`get_app_state` 支持 `window_id`，后续动作作用于最近观察的窗口；弹出窗口以 `Popup window` 段附加并预留节点预算，已在 UIA 树中的不重复，元素标记弹出窗口 HWND 供投递；截图按位置叠加弹出窗口。补 `windows-popup-smoke.ps1` 与 WPF 夹具并接入 Windows CI。 |
 | 2026-11-30 | Windows 任务栏 | 任务栏可以像普通 app 一样观察、截图和操作；`explorer` 不再落到 1×1 的辅助窗口。 | 名称或标题匹配优先选可截图的普通窗口，再选主任务栏；任务栏命名为 `Taskbar`、`Taskbar 2`…（副任务栏从左到右），`list_apps` 带位置列出；截图最小边长 64 → 24 px，面积下限不变。补 `windows-app-resolution.test.ps1`。 |
 | 2026-11-29 | Windows 后台拖拽 | posted drag 能送到子窗口（如 WinForms 面板），投递失败会报错而不是假装成功。 | drag 与 click 共用 `ClickTarget`，整段消息发给起点下的子窗口并换算为其客户区坐标；检查每次 `PostMessage`，按下后总会发送抬起。附真实 WinForms 夹具与 v1.1.4 基线对照。 |
 | 2026-11-23 | v1.1.6 补丁发布 | 修复无授权的 Locked Use 旧任务终止后卡在重锁的问题，改善 macOS 文本框和列表点击。 | 包含 #199、#153、#149 及 Homebrew 安装说明。 |
