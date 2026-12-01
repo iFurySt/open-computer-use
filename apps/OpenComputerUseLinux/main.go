@@ -2,22 +2,17 @@ package main
 
 import (
 	"bytes"
-	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 )
 
 var version = "1.1.6"
@@ -27,9 +22,6 @@ var clickMethodValues = []string{"auto", "accessibility", "app_post", "sky_click
 var keyMethodValues = []string{"auto", "sky_key"}
 
 var windowPlacementValues = []string{"keep", "agent_display", "restore"}
-
-//go:embed runtime.py
-var linuxRuntimeScript string
 
 const serverInstructions = "Computer Use tools let you interact with Linux desktop apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Linux actions use AT-SPI2 semantic actions and editable text APIs first. Coordinate mouse and key synthesis are best-effort fallbacks and are not a universal Wayland background input model."
 
@@ -85,6 +77,9 @@ type elementRecord struct {
 	NativeWindowHandle   int64    `json:"nativeWindowHandle,omitempty"`
 	Frame                *frame   `json:"frame,omitempty"`
 	Actions              []string `json:"actions,omitempty"`
+
+	ref    atspiRef // the live element it was read from
+	window atspiRef // the window it was read in: it is never found again outside it
 }
 
 type appSnapshot struct {
@@ -192,10 +187,11 @@ type linuxResponse struct {
 
 type service struct {
 	snapshots map[string]*appSnapshot
+	run       func(linuxRequest) (*linuxResponse, error) // runLinuxRequest; a test answers in its place
 }
 
 func newService() *service {
-	return &service{snapshots: map[string]*appSnapshot{}}
+	return &service{snapshots: map[string]*appSnapshot{}, run: runLinuxRequest}
 }
 
 func (s *service) callTool(name string, args map[string]any) toolCallResult {
@@ -296,7 +292,7 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 }
 
 func (s *service) listApps() toolCallResult {
-	response, err := runPython(linuxRequest{Tool: "list_apps"})
+	response, err := s.run(linuxRequest{Tool: "list_apps"})
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
@@ -505,7 +501,7 @@ func (s *service) setValue(app, elementIndex, value string) toolCallResult {
 func (s *service) actionResult(app string, request linuxRequest) toolCallResult {
 	if !actionReadBackEnabled() {
 		request.SkipReadBack = true
-		response, err := runPython(request)
+		response, err := s.run(request)
 		if err != nil {
 			return textResult(err.Error(), true)
 		}
@@ -537,7 +533,7 @@ func (s *service) currentSnapshot(app string) *appSnapshot {
 }
 
 func (s *service) refreshSnapshot(app string, request linuxRequest) (*appSnapshot, toolCallResult) {
-	response, err := runPython(request)
+	response, err := s.run(request)
 	if err != nil {
 		return nil, textResult(err.Error(), true)
 	}
@@ -592,59 +588,6 @@ func lookupElement(snapshot *appSnapshot, elementIndex string) (*elementRecord, 
 		}
 	}
 	return nil, fmt.Errorf("unknown element_index %q", elementIndex)
-}
-
-func runPython(request linuxRequest) (*linuxResponse, error) {
-	if runtime.GOOS != "linux" {
-		return nil, errors.New("Linux Computer Use runtime requires python3 on Linux")
-	}
-
-	tempDir, err := os.MkdirTemp("", "open-computer-use-linux-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(tempDir)
-
-	scriptPath := filepath.Join(tempDir, "runtime.py")
-	operationPath := filepath.Join(tempDir, "operation.json")
-	if err := os.WriteFile(scriptPath, []byte(linuxRuntimeScript), 0o600); err != nil {
-		return nil, err
-	}
-	operationData, err := json.Marshal(request)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(operationPath, operationData, 0o600); err != nil {
-		return nil, err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "python3", scriptPath, operationPath)
-	cmd.Env = linuxRuntimeEnvironment(os.Environ())
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
-	if ctx.Err() == context.DeadlineExceeded {
-		return nil, errors.New("Linux runtime timed out after 30s")
-	}
-	if err != nil {
-		text := strings.TrimSpace(stderr.String())
-		if text == "" {
-			text = strings.TrimSpace(string(output))
-		}
-		if text == "" {
-			text = err.Error()
-		}
-		return nil, fmt.Errorf("Linux runtime failed: %s", text)
-	}
-
-	var response linuxResponse
-	if err := json.Unmarshal(output, &response); err != nil {
-		return nil, fmt.Errorf("Linux runtime returned invalid JSON: %w: %s", err, strings.TrimSpace(string(output)))
-	}
-	return &response, nil
 }
 
 func linuxRuntimeEnvironment(base []string) []string {
@@ -1477,8 +1420,7 @@ func runCLI(args []string, stdout io.Writer) error {
 		if len(args) > 1 && args[1] == "--json" {
 			return errors.New("doctor --json permission diagnostics are only supported on macOS")
 		}
-		fmt.Fprintln(stdout, "Linux runtime: AT-SPI2 and GDK run against the signed-in desktop user's accessibility session. When Codex starts without XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, or display variables, open-computer-use tries to discover the same user's session from /run/user/<uid> and desktop processes.")
-		return nil
+		return runDoctor(stdout)
 	case "list-apps":
 		result := newService().callTool("list_apps", map[string]any{})
 		if result.IsError {
