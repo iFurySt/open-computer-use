@@ -4,7 +4,7 @@ $ErrorActionPreference = "Stop"
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RuntimePath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$names = @("Get-RefusedWindowKind", "Hide-RefusedWindows", "Get-WindowRectFrame", "New-Frame", "Get-HiddenWindowsText")
+$names = @("Get-RefusedWindowKind", "Hide-RefusedWindows", "Get-WindowRectFrame", "New-Frame", "Get-HiddenWindowsText", "Assert-AppNotRefused")
 $functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $true)
 if ($functions.Count -ne $names.Count) { throw "Production screen functions missing: $($names | Where-Object { $_ -notin @($functions | ForEach-Object Name) })" }
 foreach ($function in $functions) { Invoke-Expression $function.Extent.Text }
@@ -26,6 +26,8 @@ public static class OCUWin32 {
  public static int DwmGetWindowAttribute(IntPtr h, int a, out int v, int s) { v = 0; return 0; }
  public static bool GetWindowRect(IntPtr h, out RECT r) { r = rects[h.ToInt64()]; return true; }
  public static bool VisibleFrame(IntPtr h, out RECT r) { r = rects[h.ToInt64()]; return true; }
+ public static Dictionary<long, string> classes = new Dictionary<long, string>();
+ public static string ClassName(IntPtr h) { return classes.ContainsKey(h.ToInt64()) ? classes[h.ToInt64()] : ""; }
  public static void Add(long handle, uint pid, string className, uint exStyle, int x, int y, int w, int h) {
   TopWindow window = new TopWindow(); window.Handle = (IntPtr)handle; window.ProcessId = pid; window.ClassName = className; window.ExStyle = exStyle;
   windows.Add(window);
@@ -65,3 +67,11 @@ Assert (-not (Dark 300 250)) "The WPF window was blacked out"
 Assert (@($hidden).Count -eq 2 -and (Get-HiddenWindowsText $hidden) -match "2 window\(s\).*password manager, terminal") "Hidden windows reported as: $(Get-HiddenWindowsText $hidden)"
 $bitmap.Dispose()
 Write-Output "Blackout: refused windows painted over where visible, windows in front kept, layered overlays not counted as covering."
+
+# Observing or acting on a refused window fails before anything is read or sent.
+[OCUWin32]::classes[21] = "ConsoleWindowClass"; [OCUWin32]::classes[22] = "HwndWrapper[fixture;;1]"
+$refusal = $null
+try { Assert-AppNotRefused ([pscustomobject]@{ ProcessName = "cmd"; MainWindowHandle = [IntPtr]21 }) } catch { $refusal = $_.Exception.Message }
+Assert ($refusal -match "never reads or controls terminals" -and $refusal -match "is a terminal") "A console window was not refused: $refusal"
+Assert-AppNotRefused ([pscustomobject]@{ ProcessName = "powershell"; MainWindowHandle = [IntPtr]22 })
+Write-Output "Refusal: a console window refused before any read; a PowerShell-hosted WPF window allowed."

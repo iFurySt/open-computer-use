@@ -142,6 +142,7 @@ $dispatch=@($ast.EndBlock.Statements|Where-Object{$_ -is [System.Management.Auto
 $script:windowEnabled=$true;$script:hosted=$true
 function Resolve-App($query) { [pscustomobject]@{Id=300;ProcessName='hosted';MainWindowHandle=[IntPtr]90;ContentWindowHandle=91;HostProcessId=600;Hosted=$script:hosted;Enabled=$script:windowEnabled} }
 function Assert-InputAllowed($process) { }
+function Assert-AppNotRefused($process) { }
 function Assert-WindowResponds($hwnd,$name) { }
 function Find-Element($process,$record) { $null }
 function Invoke-TypeText($process,$text) { $false }

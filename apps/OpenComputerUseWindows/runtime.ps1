@@ -1832,6 +1832,15 @@ function Capture-ScreenArea($area, [int]$MaxSide, [int]$MinSide = 0) {
     }
 }
 
+# Refused windows are never observed or controlled, whichever tool asks; this runs before any capture or input.
+function Assert-AppNotRefused($process) {
+    $className = [OCUWin32]::ClassName([IntPtr]$process.MainWindowHandle)
+    $kind = Get-RefusedWindowKind ([string]$process.ProcessName) $className
+    if ($null -ne $kind) {
+        throw "open-computer-use never reads or controls terminals, password managers, Windows Security or sign-in prompts; this window ($($process.ProcessName), $className) is a $kind. Nothing was read or sent."
+    }
+}
+
 function Get-HiddenWindowsText($hidden) {
     if (@($hidden).Count -eq 0) { return $null }
     $kinds = (@($hidden) | Sort-Object -Unique) -join ", "
@@ -1961,6 +1970,7 @@ function Build-Snapshot([string]$query, $TextLimit = $script:DefaultTextLimit, [
         catch { if (-not $FallBackToApp -or $_.Exception.Message -notmatch '^windowNotFound') { throw } }
     }
     if ($null -eq $process) { $process = Resolve-App $query }
+    Assert-AppNotRefused $process
     $element = Get-MainElement $process
     $bounds = Get-WindowBounds $process $element
     $rendered = @{ lines = @(); records = @() }
@@ -2407,6 +2417,7 @@ try {
     } else {
         # Act on the window the caller observed (window_id), not whichever window of the app is now on top.
         $process = if ([long]$operation.window_id -gt 0) { Resolve-WindowById $operation.app ([long]$operation.window_id) } else { Resolve-App $operation.app }
+        Assert-AppNotRefused $process
         $hwnd = [IntPtr]$process.MainWindowHandle
         if (($operation.expected_pid -gt 0 -and $process.Id -ne $operation.expected_pid) -or
             ($operation.windowHandle -gt 0 -and [long]$hwnd -ne $operation.windowHandle)) {

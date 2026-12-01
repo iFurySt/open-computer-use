@@ -38,7 +38,7 @@ const (
 //go:embed runtime.ps1
 var windowsRuntimeScript string
 
-const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, hover, perform_secondary_action, scroll, drag, type_text, press_key, select_text, set_value, perform_actions, screenshot, and zoom. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows lists every visible window with a window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window. perform_actions runs several actions in one call, all against the last get_app_state. screenshot shows the whole screen or one monitor, with terminals, password managers, Windows Security and sign-in prompts blacked out, and zoom shows part of it in detail; their coordinates are for looking only.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
+const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, hover, perform_secondary_action, scroll, drag, type_text, press_key, select_text, set_value, perform_actions, screenshot, and zoom. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows lists every visible window with a window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window. perform_actions runs several actions in one call, all against the last get_app_state. screenshot shows the whole screen or one monitor, with terminals, password managers, Windows Security and sign-in prompts blacked out, and zoom shows part of it in detail; their coordinates are for looking only. The first time get_app_state observes an app, the user is asked to allow it for the session, always, or deny it; terminals, password managers, Windows Security and sign-in prompts are always refused. A refusal returns nothing from the app: ask the user instead of retrying.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -275,6 +275,8 @@ type service struct {
 	skipObservation bool
 	// lastCapture is the screen area and scale of the last screenshot, for zoom.
 	lastCapture *captureInfo
+	// approvals, when set, asks the user before an app is observed for the first time.
+	approvals *appApprovals
 }
 
 func newService() *service {
@@ -792,6 +794,13 @@ func (s *service) refreshSnapshot(app string, request psRequest) (*appSnapshot, 
 		response.Snapshot.TreeLines = nil
 		response.Snapshot.FocusedSummary = ""
 		response.Snapshot.SelectedText = ""
+	}
+	if s.approvals != nil {
+		// Before anything is cached or returned: a refused app leaves no observation behind.
+		if refusal := s.approvals.check(response.Snapshot.App.Name, response.Snapshot.WindowTitle); refusal != "" {
+			s.invalidateSnapshot(app)
+			return nil, textResult(refusal, true)
+		}
 	}
 	response.Snapshot.sanitizeScreenshot()
 	response.Snapshot.notice = response.Notice
@@ -1387,14 +1396,14 @@ func runCLI(args []string, stdout io.Writer) error {
 		if maxTreeDepth != nil {
 			toolArgs["max_tree_depth"] = *maxTreeDepth
 		}
-		result := newService().callTool("get_app_state", toolArgs)
+		result := newCLIService().callTool("get_app_state", toolArgs)
 		if result.IsError {
 			return errors.New(result.Content[0].Text)
 		}
 		fmt.Fprintln(stdout, result.Content[0].Text)
 		return nil
 	case "call":
-		output, hasError, err := runCallCommand(args[1:], newService())
+		output, hasError, err := runCallCommand(args[1:], newCLIService())
 		if err != nil {
 			return err
 		}
@@ -1670,10 +1679,28 @@ func readJSONSource(inline, file string) (string, error) {
 }
 
 func runMCP(stdin io.Reader, stdout io.Writer) error {
-	svc := newService()
-	return runMCPTransport(stdin, stdout, func(request map[string]any) map[string]any {
-		return handleMCPRequest(request, svc)
+	return runMCPWithService(stdin, stdout, newService(), approvalsFilePath())
+}
+
+func runMCPWithService(stdin io.Reader, stdout io.Writer, svc *service, approvalsPath string) error {
+	return serveMCP(stdin, stdout, func(client *mcpClient) func(map[string]any) map[string]any {
+		if appApprovalsEnabled() {
+			svc.approvals = newAppApprovals(approvalsPath)
+			svc.approvals.prompt = func(message string, schema map[string]any) (map[string]any, error) {
+				return client.request("elicitation/create", map[string]any{"message": message, "requestedSchema": schema}, approvalPromptTimeout)
+			}
+		}
+		return func(request map[string]any) map[string]any { return handleMCPRequest(request, svc) }
 	})
+}
+
+// newCLIService is the service behind the call and snapshot commands: approvals come only from the file.
+func newCLIService() *service {
+	svc := newService()
+	if appApprovalsEnabled() {
+		svc.approvals = newAppApprovals(approvalsFilePath())
+	}
+	return svc
 }
 
 func handleMCPRequest(request map[string]any, svc *service) map[string]any {
@@ -1686,8 +1713,15 @@ func handleMCPRequest(request map[string]any, svc *service) map[string]any {
 	params, _ := request["params"].(map[string]any)
 	switch method {
 	case "initialize":
+		protocolVersion := negotiatedProtocolVersion(params)
+		if svc.approvals != nil {
+			svc.approvals.ask = nil
+			if protocolVersion != "2025-03-26" && clientShowsForms(params) {
+				svc.approvals.ask = svc.approvals.prompt
+			}
+		}
 		return jsonRPCResult(id, map[string]any{
-			"protocolVersion": "2025-03-26",
+			"protocolVersion": protocolVersion,
 			"serverInfo": map[string]any{
 				"name":    "open-computer-use",
 				"version": version,
