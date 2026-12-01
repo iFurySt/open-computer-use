@@ -82,6 +82,7 @@ try {
     $denied = Observe "deny"
     Assert ($null -ne $denied.prompt -and $denied.prompt.params.message -match "powershell") "No approval prompt naming the app"
     Assert ($denied.prompt.params.requestedSchema.properties.decision.enum -contains "always") "The prompt offers no always choice"
+    Assert ($denied.prompt.params.requestedSchema.properties.decision.enum -contains "allow") "The prompt offers no allow value for hosts that only show Approve"
     Assert ($denied.result.isError -and $denied.text -match "denied access to powershell") $denied.text
     $again = Observe $null
     Assert ($again.result.isError -and $again.text -match "denied access") "A session denial did not hold: $($again.text)"
