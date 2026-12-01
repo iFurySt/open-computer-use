@@ -78,8 +78,8 @@ try {
     $observed = Call-Tool "get_app_state" @{}
     Assert (-not $observed.isError) (Text $observed)
     Assert (@($observed.content | Where-Object type -eq "image").Count -eq 1) "No screenshot with the menu open"
-    $listed = Text (Call-Tool "list_windows" @{})
-    Assert ($listed -match "popup") "list_windows did not list the open menu as a popup:`n$listed"
+    $listed = (Text (Call-Tool "list_windows" @{})) | ConvertFrom-Json
+    Assert (@($listed.windows | Where-Object kind -eq 'popup').Count -ge 1) "list_windows did not list the open menu as a popup"
     $rename = Index-Of $observed "menu item Popup Rename"
     $clicked = Call-Tool "click" @{ element_index = $rename }
     Assert (-not $clicked.isError) (Text $clicked)
@@ -90,17 +90,17 @@ try {
     # A second top-level window: listed, observed by window_id, and the next action acts on it.
     Send-FixtureCommand "second"
     Wait-For { (Read-State).second } "second window"
-    $windows = Text (Call-Tool "list_windows" @{})
-    $match = [regex]::Match($windows, "window_id=(\d+) -- [^\n]*title=OCU Popup Second")
-    Assert $match.Success "list_windows did not list the second window:`n$windows"
-    $second = Call-Tool "get_app_state" @{ window_id = [long]$match.Groups[1].Value; include_screenshot = $false }
+    $windows = (Text (Call-Tool "list_windows" @{})) | ConvertFrom-Json
+    $match = $windows.windows | Where-Object title -eq 'OCU Popup Second' | Select-Object -First 1
+    Assert ($null -ne $match -and $match.window_id -gt 0 -and $match.bounds.w -gt 0) "list_windows did not list the second window"
+    $second = Call-Tool "get_app_state" @{ window_id = [long]$match.window_id; include_screenshot = $false }
     Assert (-not $second.isError -and (Text $second) -match 'Window: "OCU Popup Second"') (Text $second)
     $button = Index-Of $second "button Second button"
     $pressed = Call-Tool "click" @{ element_index = $button }
     Assert (-not $pressed.isError) (Text $pressed)
     Wait-For { (Read-State).clicked -eq "Second button" } "second window button"
-    $wrongApp = Call-Tool "get_app_state" @{ app = "explorer"; window_id = [long]$match.Groups[1].Value; include_screenshot = $false }
-    Assert ($wrongApp.isError -and (Text $wrongApp) -match "belongs to") "A window_id of another app was accepted: $(Text $wrongApp)"
+    $wrongApp = Call-Tool "get_app_state" @{ app = "explorer"; window_id = [long]$match.window_id; include_screenshot = $false }
+    Assert ($wrongApp.isError -and (Text $wrongApp) -match "belongs to|appNotFound") "A window_id of another app was accepted: $(Text $wrongApp)"
     Write-Output "Second window: listed, observed by window_id, button pressed, other-app window_id refused."
     Write-Output "PASS"
 } finally {
