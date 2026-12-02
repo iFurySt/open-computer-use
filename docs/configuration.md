@@ -76,3 +76,17 @@ remove any enabling environment override. Reconnect clients to refresh their too
 schema. Existing parked windows can still be restored using an explicit `restore`
 call or `turn-ended`/connection cleanup; disabling does not destroy a display while
 it still holds windows. Old running binaries must be restarted after upgrading.
+
+## Strict background (macOS, opt-in)
+
+By default macOS `get_app_state` recovers an app with no usable window by
+unhiding, activating and raising it, an element click without a semantic action
+raises and focuses its window, and `agent_display` parks windows from any Space.
+Each of these can move the user's focus or Space.
+
+Set `OPEN_COMPUTER_USE_STRICT_BACKGROUND=1` in the caller's environment for hosts
+that must never do that. These paths then return an error instead, and
+`agent_display` refuses a window on another Space when the app also has windows
+on other Spaces: `restore` could not return it to its own Space without moving
+those too, so it would land on the user's current Space. Use such windows in
+place. Any other value keeps the default behavior.

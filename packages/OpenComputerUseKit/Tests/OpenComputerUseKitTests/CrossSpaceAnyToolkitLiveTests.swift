@@ -7,7 +7,8 @@ import XCTest
 
 /// Opt-in live regressions for windows on another Space: a never-focused Qt
 /// Quick window (no `AXWindows`, no `AXFocusedWindow`) resolves read-only and
-/// takes `sky_click`; a window parked from another Space is restored to it.
+/// takes `sky_click`; a window parked from another Space is restored to it; strict
+/// background mode never activates.
 @MainActor
 final class CrossSpaceAnyToolkitLiveTests: XCTestCase {
     private typealias MainCID = @convention(c) () -> UInt32
@@ -92,6 +93,23 @@ final class CrossSpaceAnyToolkitLiveTests: XCTestCase {
         XCTAssertEqual(spaces.ofWindow(window.id), [spaces.other], "restore must return the window to its own Space")
         XCTAssertEqual(spaces.active(), spaces.home)
         XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, frontBefore)
+    }
+
+    func testStrictBackgroundNeverActivates() throws {
+        try requireOptIn()
+        let spaces = try spaceControl()
+        let (window, close) = try openTextEditDocument(on: spaces)
+        defer { close() }
+        setenv(BackgroundPolicy.environmentKey, "1", 1)
+        defer { unsetenv(BackgroundPolicy.environmentKey) }
+        let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+
+        run("/usr/bin/osascript", ["-e", "tell application \"TextEdit\" to close every document saving no"])
+        RunLoop.current.run(until: Date().addingTimeInterval(1.0))
+        XCTAssertThrowsError(try SnapshotBuilder.build(for: try descriptor(window.pid), recoveryPolicy: .allowActivation))
+        RunLoop.current.run(until: Date().addingTimeInterval(1.0))
+        XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, frontBefore, "strict mode must not activate")
+        XCTAssertEqual(spaces.active(), spaces.home, "strict mode must not switch Spaces")
     }
 
     /// Opens a TextEdit document on the other Space without activating TextEdit,

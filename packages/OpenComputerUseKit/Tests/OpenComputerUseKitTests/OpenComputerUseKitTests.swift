@@ -2315,6 +2315,13 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertFalse(spi.disabled.contains(202))
     }
 
+    func testStrictBackgroundIsOptIn() {
+        XCTAssertFalse(BackgroundPolicy.isStrict(environment: [:]), "default keeps foreground recovery and agent_display from any Space")
+        XCTAssertFalse(BackgroundPolicy.isStrict(environment: ["OPEN_COMPUTER_USE_STRICT_BACKGROUND": "0"]))
+        XCTAssertTrue(BackgroundPolicy.isStrict(environment: ["OPEN_COMPUTER_USE_STRICT_BACKGROUND": "1"]))
+        XCTAssertTrue(OCUConfiguration.environmentKeys.contains(BackgroundPolicy.environmentKey), "the switch must reach the app agent")
+    }
+
     func testKeyMethodParsingAndPolicy() throws {
         XCTAssertEqual(try parseKeyMethod(nil), .auto)
         XCTAssertEqual(try parseKeyMethod(" SKY_KEY "), .skyKey)

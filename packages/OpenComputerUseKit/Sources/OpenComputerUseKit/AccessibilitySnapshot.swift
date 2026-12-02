@@ -223,7 +223,8 @@ enum SnapshotBuilder {
         let systemWide = AXUIElementCreateSystemWide()
         var focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
         // A window asked for by id is read as it is: never swapped for another, activated or raised.
-        let recoveryPolicy = windowID == nil ? recoveryPolicy : .readOnly
+        // Strict background mode never activates or raises either.
+        let recoveryPolicy = windowID == nil && !BackgroundPolicy.isStrict() ? recoveryPolicy : .readOnly
         var focusedWindow: AXUIElement?
         if let windowID {
             focusedWindow = try namedWindow(windowID, app: app, appElement: appElement)
