@@ -5,9 +5,9 @@ import Foundation
 import XCTest
 @testable import OpenComputerUseKit
 
-/// Opt-in live regression: a never-focused Qt Quick window on another Space (no
-/// `AXWindows`, no `AXFocusedWindow`) resolves read-only, is not pinned visible
-/// and takes `sky_click`, without activating the app or switching Space.
+/// Opt-in live regressions for windows on another Space: a never-focused Qt
+/// Quick window (no `AXWindows`, no `AXFocusedWindow`) resolves read-only and
+/// takes `sky_click`; a window parked from another Space is restored to it.
 @MainActor
 final class CrossSpaceAnyToolkitLiveTests: XCTestCase {
     private typealias MainCID = @convention(c) () -> UInt32
@@ -74,6 +74,45 @@ final class CrossSpaceAnyToolkitLiveTests: XCTestCase {
         XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, frontBefore)
         XCTAssertEqual(spaces.ofWindow(window.id), [spaces.other])
         WindowOcclusionKeepAlive.shared.releaseAll()
+    }
+
+    func testWindowParkedFromAnotherSpaceIsRestoredToThatSpace() throws {
+        try requireOptIn()
+        let spaces = try spaceControl()
+        let (window, close) = try openTextEditDocument(on: spaces)
+        defer { close() }
+        setenv(VirtualDisplayConfig.environmentKey, "true", 1)
+        defer { unsetenv(VirtualDisplayConfig.environmentKey); AgentDisplay.shared.restoreAll() }
+        let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+
+        let service = ComputerUseService()
+        _ = try service.getAppState(app: "com.apple.TextEdit", windowPlacement: .agentDisplay)
+        XCTAssertNotEqual(spaces.ofWindow(window.id), [spaces.other], "the window must be parked on the agent display")
+        _ = try service.getAppState(app: "com.apple.TextEdit", windowPlacement: .restore)
+        XCTAssertEqual(spaces.ofWindow(window.id), [spaces.other], "restore must return the window to its own Space")
+        XCTAssertEqual(spaces.active(), spaces.home)
+        XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, frontBefore)
+    }
+
+    /// Opens a TextEdit document on the other Space without activating TextEdit,
+    /// then returns to the user's Desktop. The closure closes it and quits
+    /// TextEdit if the test launched it.
+    private func openTextEditDocument(on spaces: Spaces) throws -> (WindowRecord, () -> Void) {
+        let marker = "ocu-te-\(UUID().uuidString.prefix(8))"
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(marker).txt")
+        try marker.write(to: file, atomically: true, encoding: .utf8)
+        let wasRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit").isEmpty
+        spaces.setCurrent(spaces.other)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        run("/usr/bin/open", ["-g", "-a", "TextEdit", file.path])
+        let window = try waitForWindow(nameContaining: marker)
+        returnHome(spaces, awayFrom: window.pid)
+        return (window, { [self] in
+            run("/usr/bin/osascript", ["-e", "tell application \"TextEdit\" to close (every document whose name contains \"\(marker)\") saving no"])
+            if !wasRunning { run("/usr/bin/osascript", ["-e", "tell application \"TextEdit\" to quit"]) }
+            try? FileManager.default.removeItem(at: file)
+            spaces.setCurrent(spaces.home)
+        })
     }
 
     private func requireOptIn() throws {
@@ -149,6 +188,14 @@ final class CrossSpaceAnyToolkitLiveTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }
         throw ComputerUseError.message("Timed out waiting for window title containing \(marker)")
+    }
+
+    private func run(_ executable: String, _ arguments: [String]) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        try? process.run()
+        process.waitUntilExit()
     }
 
     private static let qtProbeScript = #"""

@@ -124,6 +124,7 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     private static let copyManagedDisplaySpacesSymbol = "SLSCopyManagedDisplaySpaces"
     private static let axElementGetWindowSymbol = "_AXUIElementGetWindow"
     private static let axCreateWithRemoteTokenSymbol = "_AXUIElementCreateWithRemoteToken"
+    private static let processAssignToSpaceSymbol = "SLSProcessAssignToSpace"
     // WindowServer reads the window's backing store on the GPU: works for
     // covered windows and for windows on inactive (fullscreen) Spaces where
     // ScreenCaptureKit fails, in ~10-40ms. The wrapper is the 4-argument form
@@ -148,6 +149,7 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     private typealias CopyManagedDisplaySpacesFunction = @convention(c) (UInt32) -> Unmanaged<CFArray>?
     private typealias AXElementGetWindowFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
     private typealias AXCreateWithRemoteTokenFunction = @convention(c) (CFData) -> Unmanaged<AXUIElement>?
+    private typealias ProcessAssignToSpaceFunction = @convention(c) (UInt32, pid_t, UInt64) -> Int32
     private typealias HardwareCaptureWindowListFunction = @convention(c) (UInt32, UnsafePointer<CGWindowID>, Int32, UInt32) -> Unmanaged<CFArray>?
 
     private let frameworkHandle: UnsafeMutableRawPointer?
@@ -163,6 +165,7 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     private let copyManagedDisplaySpacesFunction: CopyManagedDisplaySpacesFunction?
     private let axElementGetWindowFunction: AXElementGetWindowFunction?
     private let axCreateWithRemoteTokenFunction: AXCreateWithRemoteTokenFunction?
+    private let processAssignToSpaceFunction: ProcessAssignToSpaceFunction?
     private let hardwareCaptureWindowListFunction: HardwareCaptureWindowListFunction?
 
     let capability: SkyLightSPICapability
@@ -186,6 +189,7 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         copyManagedDisplaySpacesFunction = Self.resolve(handle: handle, symbol: Self.copyManagedDisplaySpacesSymbol)
         axElementGetWindowFunction = Self.resolve(handle: appServicesHandle, symbol: Self.axElementGetWindowSymbol)
         axCreateWithRemoteTokenFunction = Self.resolve(handle: appServicesHandle, symbol: Self.axCreateWithRemoteTokenSymbol)
+        processAssignToSpaceFunction = Self.resolve(handle: handle, symbol: Self.processAssignToSpaceSymbol)
         hardwareCaptureWindowListFunction = Self.resolve(handle: handle, symbol: Self.hardwareCaptureWindowListSymbol)
 
         var missingSymbols: [String] = []
@@ -248,6 +252,14 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         else { return nil }
         let current = displays.compactMap { (($0["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value }
         return current.isEmpty ? nil : !Set(current).isDisjoint(with: windowSpaces)
+    }
+
+    /// Assign every window of `pid` to `space` (0 clears the assignment). Unlike
+    /// the per-window Space moves, this is not gated on macOS 26.
+    @discardableResult
+    func assignProcess(_ pid: pid_t, toSpace space: UInt64) -> Bool {
+        guard let mainConnectionFunction, let processAssignToSpaceFunction else { return false }
+        return processAssignToSpaceFunction(mainConnectionFunction(), pid, space) == 0
     }
 
     /// Capture one window's backing store (retina scale). nil when the symbol is
