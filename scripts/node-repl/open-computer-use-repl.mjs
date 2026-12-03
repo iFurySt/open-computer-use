@@ -10,6 +10,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { inspectConfig } from "./ocu-config.mjs";
+import { createLoopGuard, waitForSettledState } from "./loop-guard.mjs";
 
 const require = createRequire(import.meta.url);
 // The js call whose code is running. Timers and promises carry it, so a callback
@@ -444,6 +445,8 @@ export function createCuaApi(native, activeOutput) {
       return appBinding(app);
     },
     async rewriteDocumentation() { activeOutput().write(computerUseGuidance(), "cua.core"); },
+    createLoopGuard,
+    waitForSettledState,
   };
   return Object.freeze(api);
 }

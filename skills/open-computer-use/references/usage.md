@@ -107,6 +107,15 @@ ocu repl
 session and top-level bindings for the current terminal until `.exit`, Ctrl-D,
 or termination; `.editor` / `.end` accepts multiline input and `.reset`
 discards JavaScript bindings. Use `nodeRepl.write(value)` for explicit output.
+
+### Agent Loop & Latency Recipes (`ocu js` / `ocu repl`)
+
+When driving multi-step flows from the JS REPL or an agent loop:
+
+1. **Skip unnecessary screenshots**: Pass `{ includeScreenshot: false }` to `getAXState()` on steps where the accessibility tree already has the target controls (avoids ScreenCaptureKit + PNG/WebP encoding overhead).
+2. **Wait for settle instead of fixed 1 s sleeps**: Use `cua.waitForSettledState` (`scripts/node-repl/loop-guard.mjs`) to poll lightweight AX reads until the normalized tree changes and holds steady for `150 ms` (~180 ms on fast transitions vs. 1000 ms fixed `--sleep 1`).
+3. **Guard against stuck & circling loops**: Track normalized screen signatures with `cua.createLoopGuard()` (`scripts/node-repl/loop-guard.mjs`) to catch repeated no-op actions (`stuck`), reverse scroll direction automatically on boundary hits, cap identical clicks on the same screen, and break out after 3 cycles back to previously seen screens (`circling`).
+
 The native `ocu mcp` surface exposes the nine core tools above, plus `query` and `select_text` on macOS and `list_windows` on macOS and Windows. Run
 `ocu capabilities --json` to inspect component availability instead of
 inferring support from a command being present in help.
