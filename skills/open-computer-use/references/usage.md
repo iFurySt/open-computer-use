@@ -252,6 +252,8 @@ open-computer-use call get_app_state --args '{"app":"Google Chrome"}'
 open-computer-use call click --args '{"app":"Google Chrome","x":875,"y":375,"click_method":"sky_click"}'
 ```
 
+Controls drawn by Qt Quick (QML) and similar toolkits often expose no AX press action and ignore `app_post`; use `sky_click` for them as well.
+
 Run `get_app_state` again after the target window moves, closes, changes Space, becomes hidden, or is minimized. `sky_click` is an explicit private-SPI mode: unavailable symbols, a stale window id, unsupported button/count, or failed delivery return an error without falling back to another click implementation.
 
 Use `global` only after explicitly enabling the process-level safety gate:

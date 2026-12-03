@@ -2285,6 +2285,36 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertEqual(spi.states[101], true)
     }
 
+    func testOcclusionKeepAliveSkipsWindowsOffTheCurrentSpace() {
+        final class FakeSpaceAwareOcclusionSPI: WindowOcclusionControlling {
+            let occlusionCapability = SkyLightSPICapability(missingSymbols: [], feature: "occlusion")
+            var onCurrentSpace: [CGWindowID: Bool] = [201: false, 202: true]
+            var disabled: Set<CGWindowID> = []
+
+            func setWindowOcclusionNotificationsEnabled(_ enabled: Bool, windowID: CGWindowID) throws -> Bool {
+                if enabled { disabled.remove(windowID) } else { disabled.insert(windowID) }
+                return true
+            }
+
+            func windowIsOnCurrentSpace(_ windowID: CGWindowID) -> Bool? {
+                onCurrentSpace[windowID]
+            }
+        }
+
+        let keepAlive = WindowOcclusionKeepAlive()
+        let spi = FakeSpaceAwareOcclusionSPI()
+        let uncovered = CGRect(x: -100_000, y: -100_000, width: 10, height: 10)
+        XCTAssertFalse(keepAlive.keepVisible(windowID: 201, bounds: uncovered, spi: spi),
+                       "a window on an inactive Space has nothing above it but is hidden; pinning would freeze it hidden")
+        XCTAssertFalse(spi.disabled.contains(201))
+        XCTAssertTrue(keepAlive.keepVisible(windowID: 202, bounds: uncovered, spi: spi))
+        XCTAssertTrue(spi.disabled.contains(202))
+
+        keepAlive.release(windowID: 202, spi: spi)
+        XCTAssertFalse(keepAlive.isPinned(windowID: 202), "release hands visibility back before a window is parked")
+        XCTAssertFalse(spi.disabled.contains(202))
+    }
+
     func testKeyMethodParsingAndPolicy() throws {
         XCTAssertEqual(try parseKeyMethod(nil), .auto)
         XCTAssertEqual(try parseKeyMethod(" SKY_KEY "), .skyKey)
