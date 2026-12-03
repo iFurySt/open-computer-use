@@ -103,8 +103,11 @@ public final class ComputerUseToolDispatcher {
             return try service.scroll(
                 app: requireString("app", in: arguments),
                 direction: requireString("direction", in: arguments),
-                elementIndex: requireElementIndex(in: arguments),
-                pages: optionalDouble("pages", in: arguments) ?? 1
+                elementIndex: optionalElementIndex(in: arguments),
+                x: optionalDouble("x", in: arguments),
+                y: optionalDouble("y", in: arguments),
+                pages: optionalDouble("pages", in: arguments) ?? 1,
+                scrollMode: try parseScrollMode(optionalString("scroll_mode", in: arguments))
             )
         case "drag":
             return try service.drag(

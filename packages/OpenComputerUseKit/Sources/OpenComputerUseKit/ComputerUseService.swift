@@ -1023,7 +1023,15 @@ public final class ComputerUseService {
         return try actionResult(for: query)
     }
 
-    public func scroll(app query: String, direction: String, elementIndex: String, pages: Double) throws -> ToolCallResult {
+    public func scroll(
+        app query: String,
+        direction: String,
+        elementIndex: String? = nil,
+        x: Double? = nil,
+        y: Double? = nil,
+        pages: Double = 1,
+        scrollMode: ScrollMode = .line
+    ) throws -> ToolCallResult {
         let normalized = direction.lowercased()
         guard ["up", "down", "left", "right"].contains(normalized) else {
             throw ComputerUseError.message("Invalid scroll direction: \(direction)")
@@ -1031,39 +1039,99 @@ public final class ComputerUseService {
         guard pages.isFinite, pages > 0 else {
             throw ComputerUseError.message("pages must be > 0")
         }
+        if (x == nil) != (y == nil) {
+            throw ComputerUseError.invalidArguments("scroll requires both x and y when scrolling by coordinates")
+        }
+        if elementIndex != nil && (x != nil || y != nil) {
+            throw ComputerUseError.invalidArguments("scroll accepts either element_index or x/y coordinates, not both")
+        }
 
-        let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
-        let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+        let isHorizontal = normalized == "left" || normalized == "right"
 
-        if snapshot.mode == .fixture {
-            guard let identifier = record.identifier else {
-                throw ComputerUseError.invalidArguments("fixture scroll requires an identifier-backed element")
+        if let elementIndex {
+            let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+            let record = try lookupElement(snapshot: snapshot, index: elementIndex)
+
+            if snapshot.mode == .fixture {
+                guard let identifier = record.identifier else {
+                    throw ComputerUseError.invalidArguments("fixture scroll requires an identifier-backed element")
+                }
+                try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: identifier, direction: normalized, pages: pages))
+                Thread.sleep(forTimeInterval: 0.15)
+                return try actionResult(for: query)
             }
-            try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: identifier, direction: normalized, pages: pages))
-            Thread.sleep(forTimeInterval: 0.15)
+
+            let targetFrame = record.localFrame ?? snapshot.windowBounds
+            let viewportExtent = targetFrame.map { isHorizontal ? $0.width : $0.height }
+
+            if scrollMode == .line,
+               let repeatCount = integralScrollPageCount(pages),
+               let rawAction = record.rawActions.first(where: { $0.caseInsensitiveCompare("AXScroll\(normalized.capitalized)ByPage") == .orderedSame }),
+               let element = record.element {
+                for _ in 0..<repeatCount {
+                    try requireUsableComputerUseSession()
+                    _ = AXUIElementPerformAction(element, rawAction as CFString)
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            } else if let point = try globalPoint(for: record, snapshot: snapshot) {
+                try performScrollEvent(
+                    at: point,
+                    direction: normalized,
+                    pages: pages,
+                    scrollMode: scrollMode,
+                    viewportExtent: viewportExtent,
+                    targetDescription: "element_index=\(elementIndex)",
+                    snapshot: snapshot
+                )
+            } else {
+                throw ComputerUseError.stateUnavailable("element \(elementIndex) has no scrollable frame")
+            }
+
             return try actionResult(for: query)
         }
 
-        if let repeatCount = integralScrollPageCount(pages),
-           let rawAction = record.rawActions.first(where: { $0.caseInsensitiveCompare("AXScroll\(normalized.capitalized)ByPage") == .orderedSame }),
-           let element = record.element {
-            for _ in 0..<repeatCount {
-                try requireUsableComputerUseSession()
-                _ = AXUIElementPerformAction(element, rawAction as CFString)
-                Thread.sleep(forTimeInterval: 0.05)
+        let snapshot = try currentSnapshot(for: query)
+        let windowExtent = snapshot.windowBounds.map { isHorizontal ? $0.width : $0.height }
+        if let x, let y {
+            guard snapshot.observation.includeScreenshot else {
+                throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
             }
-        } else if let point = try globalPoint(for: record, snapshot: snapshot) {
+            if snapshot.mode == .fixture {
+                try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: "fixture-scroll-view", x: x, y: y, direction: normalized, pages: pages))
+                Thread.sleep(forTimeInterval: 0.15)
+                return try actionResult(for: query)
+            }
+            let point = try screenshotToGlobalPoint(snapshot: snapshot, x: x, y: y)
             try performScrollEvent(
                 at: point,
                 direction: normalized,
                 pages: pages,
-                targetDescription: "element_index=\(elementIndex)",
+                scrollMode: scrollMode,
+                viewportExtent: windowExtent,
+                targetDescription: "coords=(\(Int(x)), \(Int(y)))",
                 snapshot: snapshot
             )
-        } else {
-            throw ComputerUseError.stateUnavailable("element \(elementIndex) has no scrollable frame")
+            return try actionResult(for: query)
         }
 
+        if snapshot.mode == .fixture {
+            try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: "fixture-scroll-view", direction: normalized, pages: pages))
+            Thread.sleep(forTimeInterval: 0.15)
+            return try actionResult(for: query)
+        }
+        guard let windowBounds = snapshot.windowBounds, windowBounds.width > 0, windowBounds.height > 0 else {
+            throw ComputerUseError.stateUnavailable("No window bounds available for window-center scroll; specify element_index or x/y coordinates")
+        }
+        let center = CGPoint(x: windowBounds.midX, y: windowBounds.midY)
+        try performScrollEvent(
+            at: center,
+            direction: normalized,
+            pages: pages,
+            scrollMode: scrollMode,
+            viewportExtent: windowExtent,
+            targetDescription: "window_center",
+            snapshot: snapshot
+        )
         return try actionResult(for: query)
     }
 
@@ -2649,6 +2717,8 @@ public final class ComputerUseService {
         at point: CGPoint,
         direction: String,
         pages: Double,
+        scrollMode: ScrollMode = .line,
+        viewportExtent: CGFloat? = nil,
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
@@ -2664,11 +2734,11 @@ public final class ComputerUseService {
                 snapshot: snapshot
             )
             InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
-            try InputSimulation.scrollGlobally(at: eventPoint, direction: direction, pages: pages)
+            try InputSimulation.scrollGlobally(at: eventPoint, direction: direction, pages: pages, mode: scrollMode, viewportExtent: viewportExtent)
             return
         }
 
-        try InputSimulation.scrollTargeted(at: eventPoint, direction: direction, pages: pages, pid: snapshot.app.pid)
+        try InputSimulation.scrollTargeted(at: eventPoint, direction: direction, pages: pages, mode: scrollMode, viewportExtent: viewportExtent, pid: snapshot.app.pid)
     }
 
     private func performDragEvent(
