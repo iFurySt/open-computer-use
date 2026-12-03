@@ -57,6 +57,15 @@ public static class OCUWin32 {
     [DllImport("dwmapi.dll")]
     public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int valueSize);
 
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    private static extern int DwmGetWindowRect(IntPtr hWnd, int attribute, out RECT value, int valueSize);
+
+    // The window as drawn, without the invisible resize borders that GetWindowRect includes.
+    public static bool VisibleFrame(IntPtr hWnd, out RECT rect) {
+        if (DwmGetWindowRect(hWnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out rect, Marshal.SizeOf(typeof(RECT))) == 0) return true;
+        return GetWindowRect(hWnd, out rect);
+    }
+
     public class TopWindow {
         public IntPtr Handle, Owner, ContentHandle;
         public uint ProcessId, HostProcessId;
@@ -205,6 +214,29 @@ public static class OCUWin32 {
     public static extern IntPtr SendMessage(IntPtr hWnd, UInt32 msg, IntPtr wParam, string lParam);
 
     [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessageOut(IntPtr hWnd, UInt32 msg, out int wParam, out int lParam);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageBuffer(IntPtr hWnd, UInt32 msg, IntPtr wParam, System.Text.StringBuilder lParam);
+
+    // EM_GETSEL through pointers, so offsets past 65535 are not cut to 16 bits.
+    public static int[] EditSelection(IntPtr hwnd) {
+        int start, end;
+        SendMessageOut(hwnd, 0x00B0, out start, out end);
+        return new int[] { start, end };
+    }
+
+    public static string WindowText(IntPtr hwnd) {
+        int length = (int)SendMessage(hwnd, 0x000E /* WM_GETTEXTLENGTH */, IntPtr.Zero, IntPtr.Zero);
+        var buffer = new System.Text.StringBuilder(length + 1);
+        SendMessageBuffer(hwnd, 0x000D /* WM_GETTEXT */, (IntPtr)(length + 1), buffer);
+        return buffer.ToString();
+    }
+
+    [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
     private static extern bool IsHungAppWindow(IntPtr hWnd);
@@ -335,6 +367,7 @@ public static class OCUWin32 {
 $BM_CLICK = 0x00F5
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
+$WM_MOUSEHOVER = 0x02A1
 $WM_LBUTTONDOWN = 0x0201
 $WM_LBUTTONUP = 0x0202
 $WM_RBUTTONDOWN = 0x0204
@@ -348,6 +381,12 @@ $WM_KEYUP = 0x0101
 $WM_CHAR = 0x0102
 $EM_SETSEL = 0x00B1
 $EM_REPLACESEL = 0x00C2
+$EM_CANUNDO = 0x00C6
+$EM_SCROLLCARET = 0x00B7
+$WM_CUT = 0x0300
+$WM_COPY = 0x0301
+$WM_PASTE = 0x0302
+$WM_UNDO = 0x0304
 $GWL_STYLE = -16
 $ES_READONLY = 0x0800
 
@@ -512,6 +551,9 @@ function Get-ScreenPoint($localFrame, $windowBounds) {
 # Set while an action targets a popup (a menu or dropdown list): popups are often below the size an app window
 # needs for a screenshot, so they are held to the visibility check that found them instead.
 $script:PopupTargetHwnd = [IntPtr]::Zero
+# What an action actually did, when that differs from what the tool name says; returned beside the snapshot.
+$script:ActionNotes = New-Object System.Collections.Generic.List[string]
+function Add-ActionNote([string]$note) { if (-not [string]::IsNullOrWhiteSpace($note)) { $script:ActionNotes.Add($note) } }
 
 function Test-PopupTarget([IntPtr]$hwnd) {
     return [long]$script:PopupTargetHwnd -ne 0 -and [long]$hwnd -eq [long]$script:PopupTargetHwnd
@@ -665,6 +707,48 @@ function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$b
         }
         Start-Sleep -Milliseconds 50
     }
+}
+
+# WPF reads the real pointer rather than posted mouse messages, so a posted click there does nothing yet reports
+# success. Some other surfaces often ignore posted mouse input too; for those the result says so.
+function Test-PostedMouseIgnoredClass([string]$className) { return $className -like 'HwndWrapper*' }
+
+# Named before sending: the input may close the window that received it.
+function Get-PostedMouseNote([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$what) {
+    $className = ""
+    try { $className = [OCUWin32]::ClassName([OCUWin32]::ClickTarget($hwnd, $screenX, $screenY)) } catch { }
+    if ([string]::IsNullOrEmpty($className)) { return "${what}: posted as window messages at screen ($screenX, $screenY)." }
+    $note = "${what}: posted as window messages to a $className window at screen ($screenX, $screenY)."
+    if (Test-PostedMouseIgnoredClass $className) {
+        $note += " WPF windows ignore posted mouse input, so it probably had no effect."
+    } elseif ($className -match '^(Chrome_RenderWidgetHostHWND|Chrome_WidgetWin_\d+|Windows\.UI\.Core\.CoreWindow|UnityWndClass|SDL_app|GLFW30|MozillaWindowClass)$') {
+        $note += " Windows of this kind often ignore posted mouse input; check the screenshot before relying on it."
+    }
+    return $note
+}
+
+function Assert-PostedClickReceived([IntPtr]$hwnd, [int]$screenX, [int]$screenY) {
+    $className = [OCUWin32]::ClassName([OCUWin32]::ClickTarget($hwnd, $screenX, $screenY))
+    if (Test-PostedMouseIgnoredClass $className) {
+        throw "This point is in a WPF window ($className), which ignores posted mouse clicks, so nothing was sent. Use element_index on an element with an Invoke, Toggle or SelectionItem pattern, or click_method global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+    }
+}
+
+# Hover without the real pointer: mouse moves posted to the child under the point, then the hover message that
+# TrackMouseEvent would have produced. Apps that react only to the real pointer will not notice.
+function Send-MouseHover([IntPtr]$hwnd, [int]$screenX, [int]$screenY, $bounds) {
+    Assert-CurrentWindowBounds $hwnd $bounds
+    $target = [OCUWin32]::ClickTarget($hwnd, $screenX, $screenY)
+    $point = New-Object OCUWin32+POINT
+    $point.X = $screenX
+    $point.Y = $screenY
+    if (-not [OCUWin32]::ScreenToClient($target, [ref]$point)) { throw "ScreenToClient failed for hover target." }
+    foreach ($dx in @(1, 0)) {
+        if (-not [OCUWin32]::PostMessage($target, $WM_MOUSEMOVE, [IntPtr]::Zero, (ConvertTo-LParam ($point.X + $dx) $point.Y))) { throw "PostMessage mouse move delivery failed." }
+        Start-Sleep -Milliseconds 30
+    }
+    Start-Sleep -Milliseconds 400
+    if (-not [OCUWin32]::PostMessage($target, $WM_MOUSEHOVER, [IntPtr]::Zero, (ConvertTo-LParam $point.X $point.Y))) { throw "PostMessage hover delivery failed." }
 }
 
 function Send-Drag([IntPtr]$hwnd, [int]$fromX, [int]$fromY, [int]$toX, [int]$toY, $bounds) {
@@ -851,6 +935,164 @@ function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto") {
     finally {
         if (-not [OCUWin32]::PostMessage($target, $WM_KEYUP, [IntPtr]$vk, [IntPtr]::Zero)) { throw "PostMessage key release failed." }
     }
+}
+
+# A posted ctrl+a arrives as a plain "a", so the common editing chords are carried out as the commands they stand
+# for: edit-control messages in a focused Edit/RichEdit, otherwise UI Automation's text pattern. Checks that can fail
+# run before anything is sent; once a command is sent, a failed verification is reported as a note, never as an
+# error that would invite a second delivery.
+$BackgroundChords = @("ctrl+a", "ctrl+c", "ctrl+x", "ctrl+v", "ctrl+z")
+
+function ConvertTo-ChordName([string]$key) {
+    $parts = @($key.ToLowerInvariant() -split '\+' | ForEach-Object { $_.Trim() } | ForEach-Object { if ($_ -eq "control") { "ctrl" } else { $_ } })
+    return ($parts -join "+")
+}
+
+function Get-ClipboardText {
+    try { return [string](Get-Clipboard -Format Text -Raw) } catch { return "" }
+}
+
+function Invoke-BackgroundChord($process, [IntPtr]$hwnd, [string]$key) {
+    $chord = ConvertTo-ChordName $key
+    if ($BackgroundChords -notcontains $chord) {
+        throw "Window messages cannot carry modifier keys, so '$key' would arrive as its last key alone. Without key_method=global, press_key carries out $($BackgroundChords -join ', ') as editing commands; other combinations need key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+    }
+    $focus = Get-PostedKeyTarget $hwnd
+    if ($focus -ne $hwnd) {
+        $className = [OCUWin32]::ClassName($focus)
+        if (-not (Test-EditWindowClass $className)) {
+            throw "The focused control ($className) is not a text field, so '$key' has no background equivalent; nothing was sent. Use key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+        }
+        return (Invoke-EditChord $focus $chord $className)
+    }
+    return (Invoke-AutomationChord $process $chord $key)
+}
+
+function Invoke-EditChord([IntPtr]$edit, [string]$chord, [string]$className) {
+    $readOnly = ([OCUWin32]::GetWindowLong($edit, $GWL_STYLE) -band $ES_READONLY) -ne 0
+    $before = [OCUWin32]::WindowText($edit)
+    $selection = [OCUWin32]::EditSelection($edit)
+    $field = "the focused $className field"
+    switch ($chord) {
+        "ctrl+a" {
+            [void][OCUWin32]::SendMessage($edit, $EM_SETSEL, [IntPtr]0, [IntPtr](-1))
+            $after = [OCUWin32]::EditSelection($edit)
+            # RichEdit counts a line break as one character; WM_GETTEXT returns it as CR LF.
+            $lengths = @($before.Length, ($before.Length - [regex]::Matches($before, "`r`n").Count))
+            if ($after[0] -ne 0 -or $lengths -notcontains $after[1]) { return "ctrl+a: sent select-all (EM_SETSEL) to $field, but its selection is $($after[0])-$($after[1]) of $($before.Length) characters." }
+            return "ctrl+a: selected all $($after[1]) characters in $field (EM_SETSEL)."
+        }
+        { $_ -eq "ctrl+c" -or $_ -eq "ctrl+x" } {
+            if ($selection[0] -eq $selection[1]) { throw "Nothing is selected in $field, so $chord would do nothing; nothing was sent." }
+            if ($chord -eq "ctrl+x" -and $readOnly) { throw "The focused text field is read-only; nothing was cut." }
+            $sequence = [OCUWin32]::GetClipboardSequenceNumber()
+            $message = if ($chord -eq "ctrl+c") { $WM_COPY } else { $WM_CUT }
+            [void][OCUWin32]::SendMessage($edit, $message, [IntPtr]::Zero, [IntPtr]::Zero)
+            $count = $selection[1] - $selection[0]
+            if ([OCUWin32]::GetClipboardSequenceNumber() -eq $sequence) { return "${chord}: sent to $field, but the clipboard did not change (password fields refuse to copy)." }
+            if ($chord -eq "ctrl+c") { return "ctrl+c: copied $count selected characters from $field to the clipboard (WM_COPY)." }
+            return "ctrl+x: cut $count selected characters from $field to the clipboard (WM_CUT)."
+        }
+        "ctrl+v" {
+            if ($readOnly) { throw "The focused text field is read-only; nothing was pasted." }
+            $clipboard = Get-ClipboardText
+            if ([string]::IsNullOrEmpty($clipboard)) { throw "The clipboard holds no text; nothing was pasted." }
+            [void][OCUWin32]::SendMessage($edit, $WM_PASTE, [IntPtr]::Zero, [IntPtr]::Zero)
+            if ([OCUWin32]::WindowText($edit) -ceq $before) { return "ctrl+v: sent paste (WM_PASTE) to $field, but its text did not change." }
+            return "ctrl+v: pasted $($clipboard.Length) characters from the clipboard into $field (WM_PASTE)."
+        }
+        "ctrl+z" {
+            if ($readOnly) { throw "The focused text field is read-only; nothing was undone." }
+            if ([OCUWin32]::SendMessage($edit, $EM_CANUNDO, [IntPtr]::Zero, [IntPtr]::Zero) -eq [IntPtr]::Zero) { throw "$field has nothing to undo; nothing was sent." }
+            [void][OCUWin32]::SendMessage($edit, $WM_UNDO, [IntPtr]::Zero, [IntPtr]::Zero)
+            return "ctrl+z: undid the last edit in $field (WM_UNDO)."
+        }
+    }
+}
+
+# Without a focused child window (WPF, browsers, other UIA-only surfaces) the text pattern selects and reads text.
+function Find-ChordTextElement($process, [string]$key) {
+    $focused = $null
+    try { $focused = [Windows.Automation.AutomationElement]::FocusedElement } catch { }
+    if ($null -ne $focused -and $focused.Current.ProcessId -eq $process.Id) {
+        $focusedType = Get-ElementControlTypeName $focused
+        if ($focusedType -match "Edit|Document") { return $focused }
+        # A focused window with no focused control has no keyboard target of its own; a focused button or list does.
+        if ($focusedType -notmatch "Window|Pane") {
+            throw "The focused control ($focusedType) is not a text field, so '$key' has no background equivalent; nothing was sent. Use key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+        }
+    }
+    $fields = @(Get-AllElements (Get-MainElement $process) | Where-Object { (Get-ElementControlTypeName $_) -match "Edit|Document" })
+    if ($fields.Count -ne 1) {
+        throw "$($process.ProcessName) has $($fields.Count) text fields and none has keyboard focus, so '$key' cannot tell which one to act on; nothing was sent. Click the field first."
+    }
+    return $fields[0]
+}
+
+function Invoke-AutomationChord($process, [string]$chord, [string]$key) {
+    if ($chord -eq "ctrl+v") {
+        $clipboard = Get-ClipboardText
+        if ([string]::IsNullOrEmpty($clipboard)) { throw "The clipboard holds no text; nothing was pasted." }
+        if (-not (Invoke-TypeText $process $clipboard)) { throw "No text field to paste into was found; nothing was pasted. Click the field first, or use key_method=global." }
+        return "ctrl+v: typed the clipboard's $($clipboard.Length) characters into the text field."
+    }
+    if ($chord -ne "ctrl+a" -and $chord -ne "ctrl+c") {
+        throw "'$key' has no background equivalent outside an Edit or RichEdit control; nothing was sent. Use key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+    }
+    $element = Find-ChordTextElement $process $key
+    $textPattern = Get-CurrentPatternOrNull $element ([Windows.Automation.TextPattern]::Pattern)
+    if ($null -eq $textPattern) {
+        throw "The text field exposes no UI Automation text pattern, so '$key' has no background equivalent; nothing was sent. Use key_method=global (requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1)."
+    }
+    if ($chord -eq "ctrl+a") {
+        $textPattern.DocumentRange.Select()
+        $all = [string]$textPattern.DocumentRange.GetText(-1)
+        $selected = (@($textPattern.GetSelection()) | ForEach-Object { [string]$_.GetText(-1) }) -join ""
+        if ($selected -cne $all) { return "ctrl+a: sent select-all through UI Automation, but $($selected.Length) of $($all.Length) characters are selected." }
+        return "ctrl+a: selected all $($all.Length) characters through UI Automation."
+    }
+    if (Test-PasswordElement $element) { throw "Refusing to copy from a password field; nothing was copied." }
+    $selected = (@($textPattern.GetSelection()) | ForEach-Object { [string]$_.GetText(-1) }) -join ""
+    if ($selected.Length -eq 0) { throw "Nothing is selected in the text field, so ctrl+c would do nothing; nothing was copied." }
+    Set-Clipboard -Value $selected
+    return "ctrl+c: copied $($selected.Length) selected characters to the clipboard through UI Automation."
+}
+
+# Select text inside one element: edit-control messages for an Edit/RichEdit, otherwise UI Automation's text pattern.
+# An empty $text selects everything. Typing then replaces the selection in the field that has keyboard focus.
+function Invoke-SelectText($element, [string]$text) {
+    $handle = Get-NativeWindowHandle $element
+    $className = if ($handle -ne [IntPtr]::Zero) { [OCUWin32]::ClassName($handle) } else { "" }
+    if ($handle -ne [IntPtr]::Zero -and (Test-EditWindowClass $className)) {
+        $content = [OCUWin32]::WindowText($handle)
+        $start = 0; $end = $content.Length
+        if ($text -ne "") {
+            $start = $content.IndexOf($text, [StringComparison]::Ordinal)
+            if ($start -lt 0) { throw "The $className field does not contain the requested text; nothing was selected." }
+            $end = $start + $text.Length
+        }
+        if ($className -match 'RichEdit') {
+            # RichEdit offsets count a line break as one character; WM_GETTEXT returns it as CR LF.
+            $start, $end = @($start, $end) | ForEach-Object { $_ - [regex]::Matches($content.Substring(0, $_), "`r`n").Count }
+        }
+        [void][OCUWin32]::SendMessage($handle, $EM_SETSEL, [IntPtr]$start, [IntPtr]$end)
+        [void][OCUWin32]::SendMessage($handle, $EM_SCROLLCARET, [IntPtr]::Zero, [IntPtr]::Zero)
+        $selection = [OCUWin32]::EditSelection($handle)
+        if ($selection[0] -ne $start -or $selection[1] -ne $end) { return "select_text: sent EM_SETSEL($start, $end) to the $className field, but its selection is $($selection[0])-$($selection[1])." }
+        return "select_text: selected characters $start-$end ($($end - $start) characters) in the $className field (EM_SETSEL)."
+    }
+    $textPattern = Get-CurrentPatternOrNull $element ([Windows.Automation.TextPattern]::Pattern)
+    if ($null -eq $textPattern) { throw "This element is not an Edit or RichEdit control and exposes no UI Automation text pattern, so its text cannot be selected." }
+    $range = $textPattern.DocumentRange
+    if ($text -ne "") {
+        $range = $textPattern.DocumentRange.FindText($text, $false, $false)
+        if ($null -eq $range) { throw "The element does not contain the requested text; nothing was selected." }
+    }
+    $range.Select()
+    $expected = [string]$range.GetText(-1)
+    $selected = (@($textPattern.GetSelection()) | ForEach-Object { [string]$_.GetText(-1) }) -join ""
+    if ($selected -cne $expected) { return "select_text: asked UI Automation to select $($expected.Length) characters, but $($selected.Length) characters are selected." }
+    return "select_text: selected $($expected.Length) characters through UI Automation."
 }
 
 # UIPI can block input to higher-integrity processes; SendInput cannot identify that cause.
@@ -1502,6 +1744,167 @@ function Capture-WindowPngBase64($bounds, [IntPtr]$hwnd, $popups = @()) {
     }
 }
 
+# Terminals, password managers, Windows Security and sign-in prompts: blacked out of screen captures. Console windows
+# can report the shell's pid rather than their host's, so they are recognised by window class as well as by process.
+$RefusedWindowClasses = @{
+    "ConsoleWindowClass" = "terminal"; "CASCADIA_HOSTING_WINDOW_CLASS" = "terminal"; "PseudoConsoleWindow" = "terminal"
+    "mintty" = "terminal"; "PuTTY" = "terminal"; "VirtualConsoleClass" = "terminal"; "org.wezfurlong.wezterm" = "terminal"
+    "Credential Dialog Xaml Host" = "sign-in prompt"
+}
+$RefusedProcessNames = [ordered]@{
+    "terminal" = @("windowsterminal", "wt", "openconsole", "conhost", "mintty", "putty", "kitty", "alacritty", "wezterm-gui", "conemu", "conemu64", "tabby", "hyper", "warp", "termius")
+    "password manager" = @("keepass", "keepassxc", "1password", "bitwarden", "dashlane", "lastpass", "enpass", "nordpass", "roboform", "keeper", "protonpass", "pwsafe", "passwordsafe")
+    "Windows Security" = @("sechealthui", "securityhealthhost", "securityhealthsystray")
+    "sign-in prompt" = @("credentialuibroker", "consent", "logonui")
+}
+
+function Get-RefusedWindowKind([string]$processName, [string]$className) {
+    if ($RefusedWindowClasses.ContainsKey($className)) { return $RefusedWindowClasses[$className] }
+    $name = ([string]$processName).ToLowerInvariant()
+    foreach ($kind in $RefusedProcessNames.Keys) {
+        if ($RefusedProcessNames[$kind] -contains $name) { return $kind }
+    }
+    return $null
+}
+
+# Monitors numbered like the taskbars: the primary first, then the others left to right, top to bottom.
+function Get-Monitors {
+    Add-Type -AssemblyName System.Windows.Forms
+    $screens = @([System.Windows.Forms.Screen]::AllScreens)
+    $ordered = @($screens | Where-Object { $_.Primary }) + @($screens | Where-Object { -not $_.Primary } | Sort-Object { $_.Bounds.X }, { $_.Bounds.Y })
+    $number = 0
+    foreach ($screen in $ordered) {
+        $number++
+        [pscustomobject]@{ number = $number; primary = [bool]$screen.Primary; frame = (New-Frame $screen.Bounds.X $screen.Bounds.Y $screen.Bounds.Width $screen.Bounds.Height) }
+    }
+}
+
+# Paints over every refused window where it shows on screen, walking the z-order from the top so that windows in
+# front of it stay visible. Layered and click-through windows may be transparent and never count as covering.
+function Hide-RefusedWindows($graphics, $area) {
+    $covered = New-Object System.Drawing.Region
+    $covered.MakeEmpty()
+    $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 24, 24, 24))
+    $names = @{}
+    $hidden = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($window in [OCUWin32]::TopLevelWindows()) {
+            $hwnd = $window.Handle
+            if ([OCUWin32]::IsIconic($hwnd)) { continue }
+            [int]$cloaked = 0
+            try { [void][OCUWin32]::DwmGetWindowAttribute($hwnd, 14, [ref]$cloaked, 4) } catch { }
+            if ($cloaked -ne 0) { continue }
+            if (-not $names.ContainsKey($window.ProcessId)) {
+                $names[$window.ProcessId] = try { (Get-Process -Id $window.ProcessId -ErrorAction Stop).ProcessName } catch { "" }
+            }
+            $kind = Get-RefusedWindowKind $names[$window.ProcessId] $window.ClassName
+            if ($null -ne $kind) {
+                $outer = Get-WindowRectFrame $hwnd
+                if ($null -ne $outer -and $outer.width -gt 0 -and $outer.height -gt 0) {
+                    $region = New-Object System.Drawing.Region (New-Object System.Drawing.Rectangle ([int]($outer.x - $area.x)), ([int]($outer.y - $area.y)), ([int]$outer.width), ([int]$outer.height))
+                    $region.Exclude($covered)
+                    if (-not $region.IsEmpty($graphics)) {
+                        $graphics.FillRegion($brush, $region)
+                        $hidden.Add($kind)
+                    }
+                    $region.Dispose()
+                }
+            }
+            if (($window.ExStyle -band 0x80020) -ne 0) { continue }
+            $rect = New-Object OCUWin32+RECT
+            if ([OCUWin32]::VisibleFrame($hwnd, [ref]$rect) -and $rect.Right -gt $rect.Left -and $rect.Bottom -gt $rect.Top) {
+                $covered.Union((New-Object System.Drawing.Rectangle ([int]($rect.Left - $area.x)), ([int]($rect.Top - $area.y)), ([int]($rect.Right - $rect.Left)), ([int]($rect.Bottom - $rect.Top))))
+            }
+        }
+    } finally {
+        $brush.Dispose()
+        $covered.Dispose()
+    }
+    return ,$hidden.ToArray()
+}
+
+# Captures a screen area as shown, with refused windows painted over, scaled so the long side is at most $MaxSide
+# (and, for small areas, at least $MinSide).
+function Capture-ScreenArea($area, [int]$MaxSide, [int]$MinSide = 0) {
+    $bitmap = $null; $graphics = $null; $scaled = $null; $stream = $null
+    try {
+        $bitmap = New-Object System.Drawing.Bitmap ([int]$area.width), ([int]$area.height)
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $graphics.CopyFromScreen([int]$area.x, [int]$area.y, 0, 0, $bitmap.Size, [System.Drawing.CopyPixelOperation]::SourceCopy)
+        } catch {
+            throw "The screen cannot be captured right now (it may be locked or showing a secure desktop)."
+        }
+        $hidden = Hide-RefusedWindows $graphics $area
+        $long = [math]::Max($area.width, $area.height)
+        $scale = 1.0
+        if ($long -gt $MaxSide) { $scale = $MaxSide / $long }
+        elseif ($MinSide -gt 0 -and $long -lt $MinSide) { $scale = [math]::Min(8.0, $MinSide / $long) }
+        $image = $bitmap
+        if ($scale -ne 1.0) {
+            $scaled = New-Object System.Drawing.Bitmap ([int][math]::Max(1, [math]::Round($area.width * $scale))), ([int][math]::Max(1, [math]::Round($area.height * $scale)))
+            $scaledGraphics = [System.Drawing.Graphics]::FromImage($scaled)
+            try {
+                $scaledGraphics.InterpolationMode = if ($scale -lt 1) { [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic } else { [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor }
+                $scaledGraphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+                $scaledGraphics.DrawImage($bitmap, 0, 0, $scaled.Width, $scaled.Height)
+            } finally { $scaledGraphics.Dispose() }
+            $image = $scaled
+        }
+        $stream = New-Object System.IO.MemoryStream
+        $image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+        return [pscustomobject]@{ png = [Convert]::ToBase64String($stream.ToArray()); width = $image.Width; height = $image.Height; scale = $scale; hidden = $hidden }
+    } finally {
+        foreach ($item in @($graphics, $scaled, $bitmap, $stream)) { if ($null -ne $item) { $item.Dispose() } }
+    }
+}
+
+function Get-HiddenWindowsText($hidden) {
+    if (@($hidden).Count -eq 0) { return $null }
+    $kinds = (@($hidden) | Sort-Object -Unique) -join ", "
+    return "Blacked out: $(@($hidden).Count) window(s) of a protected kind ($kinds)."
+}
+
+function Invoke-ScreenCapture($operation) {
+    $monitors = @(Get-Monitors)
+    $number = [int]$operation.monitor
+    if ($number -gt 0) {
+        $monitor = @($monitors | Where-Object { $_.number -eq $number })
+        if ($monitor.Count -ne 1) { throw "There is no monitor $number; this computer has $($monitors.Count)." }
+        $area = $monitor[0].frame
+        $label = "Monitor $number"
+    } else {
+        $area = Get-VirtualScreenFrame
+        if ($null -eq $area) { throw "The screen size is unavailable." }
+        $label = "All monitors"
+    }
+    $capture = Capture-ScreenArea $area 1600
+    $lines = @(
+        ("{0}: screen area {1},{2} {3}x{4}; image {5}x{6} (scale {7:0.###})." -f $label, $area.x, $area.y, $area.width, $area.height, $capture.width, $capture.height, $capture.scale),
+        (($monitors | ForEach-Object { "Monitor $($_.number)$(if ($_.primary) { ' (primary)' }) at $($_.frame.x),$($_.frame.y) $($_.frame.width)x$($_.frame.height)" }) -join "; ")
+    )
+    $hiddenText = Get-HiddenWindowsText $capture.hidden
+    if ($null -ne $hiddenText) { $lines += $hiddenText }
+    $lines += "This image is for looking only: click, drag and hover take coordinates from a get_app_state screenshot. zoom shows part of this image in detail."
+    return [pscustomobject]@{ ok = $true; text = ($lines -join "`n"); image = $capture.png; capture = [pscustomobject]@{ x = $area.x; y = $area.y; width = $area.width; height = $area.height; scale = $capture.scale } }
+}
+
+function Invoke-ScreenZoom($operation) {
+    $requested = $operation.area
+    $screen = Get-VirtualScreenFrame
+    if ($null -eq $requested -or $null -eq $screen) { throw "zoom needs an area of the last screenshot." }
+    $left = [math]::Max([double]$requested.x, $screen.x); $top = [math]::Max([double]$requested.y, $screen.y)
+    $right = [math]::Min([double]$requested.x + [double]$requested.width, $screen.x + $screen.width)
+    $bottom = [math]::Min([double]$requested.y + [double]$requested.height, $screen.y + $screen.height)
+    if ($right - $left -lt 4 -or $bottom - $top -lt 4) { throw "The zoom area is off screen or smaller than 4 pixels." }
+    $area = New-Frame ([int][math]::Floor($left)) ([int][math]::Floor($top)) ([int][math]::Ceiling($right - $left)) ([int][math]::Ceiling($bottom - $top))
+    $capture = Capture-ScreenArea $area 1600 400
+    $lines = @(("Zoom: screen area {0},{1} {2}x{3}; image {4}x{5} (scale {6:0.###})." -f $area.x, $area.y, $area.width, $area.height, $capture.width, $capture.height, $capture.scale))
+    $hiddenText = Get-HiddenWindowsText $capture.hidden
+    if ($null -ne $hiddenText) { $lines += $hiddenText }
+    return [pscustomobject]@{ ok = $true; text = ($lines -join "`n"); image = $capture.png }
+}
+
 function Test-FocusInWindow($focused, $root) {
     if ($null -eq $root) { return $true }
     for ($depth = 0; $null -ne $focused -and $depth -lt 64; $depth++) {
@@ -2035,6 +2438,10 @@ try {
         $response = [pscustomobject]@{ ok = $true; text = (List-Apps) }
     } elseif ($operation.tool -eq "list_windows") {
         $response = [pscustomobject]@{ ok = $true; text = (List-Windows ([string]$operation.app)) }
+    } elseif ($operation.tool -eq "screenshot") {
+        $response = Invoke-ScreenCapture $operation
+    } elseif ($operation.tool -eq "zoom") {
+        $response = Invoke-ScreenZoom $operation
     } elseif ($operation.tool -eq "get_app_state") {
         $observation = Resolve-ObservationOptions $operation
         $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app (Resolve-TextLimit $operation.text_limit) ([int]$operation.max_tree_nodes) ([int]$operation.max_tree_depth) $observation.include_ax $observation.include_screenshot ([long]$operation.window_id)) }
@@ -2096,7 +2503,9 @@ try {
                         }
                     }
                     if ($null -ne $operation.element) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
+                    $postedNote = Get-PostedMouseNote $hwnd $point.x $point.y "click"
                     Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds -OwnedDialog:$ownedDialog
+                    Add-ActionNote $postedNote
                 } elseif ($clickMethod -eq "global") {
                     if (-not (Test-GlobalPointerFallbackEnabled)) {
                         throw "click_method 'global' requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 because it may move the system pointer and change foreground focus"
@@ -2135,7 +2544,10 @@ try {
                         } else {
                             if ($null -ne $operation.element) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
                             if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use accessibility or explicitly enabled global input." }
+                            Assert-PostedClickReceived $hwnd $point.x $point.y
+                            $postedNote = Get-PostedMouseNote $hwnd $point.x $point.y "click"
                             Send-MouseClick $hwnd $point.x $point.y $operation.mouse_button ([int]$operation.click_count) $windowBounds -OwnedDialog:$ownedDialog
+                            Add-ActionNote $postedNote
                         }
                     }
                 } else {
@@ -2156,12 +2568,39 @@ try {
                     $point = Get-ScreenPoint $operation.element.frame $windowBounds
                     if (Test-GlobalPointerFallbackEnabled) { $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds }
                     if ($process.Hosted -and -not (Test-GlobalPointerFallbackEnabled)) { throw "Posted scroll to a hosted app frame is unsupported; use a ScrollPattern element or explicitly enabled global input." }
+                    $postedNote = Get-PostedMouseNote $hwnd $point.x $point.y "scroll"
                     Send-Scroll $hwnd $point.x $point.y $operation.direction ([double]$operation.pages) $windowBounds
+                    if (-not (Test-GlobalPointerFallbackEnabled)) { Add-ActionNote $postedNote }
                 }
             }
             "drag" {
                 Assert-UsableWindowBounds $windowBounds
-                Send-Drag $hwnd ([int][math]::Round($windowBounds.x + [double]$operation.from_x)) ([int][math]::Round($windowBounds.y + [double]$operation.from_y)) ([int][math]::Round($windowBounds.x + [double]$operation.to_x)) ([int][math]::Round($windowBounds.y + [double]$operation.to_y)) $windowBounds
+                $fromX = [int][math]::Round($windowBounds.x + [double]$operation.from_x); $fromY = [int][math]::Round($windowBounds.y + [double]$operation.from_y)
+                $postedNote = Get-PostedMouseNote $hwnd $fromX $fromY "drag"
+                Send-Drag $hwnd $fromX $fromY ([int][math]::Round($windowBounds.x + [double]$operation.to_x)) ([int][math]::Round($windowBounds.y + [double]$operation.to_y)) $windowBounds
+                if (-not (Test-GlobalPointerFallbackEnabled)) { Add-ActionNote $postedNote }
+            }
+            "hover" {
+                Assert-UsableWindowBounds $windowBounds
+                if ($null -ne $operation.element) {
+                    if ($null -eq $element) { throw "unknown element_index '$($operation.element.index)'" }
+                    $point = Resolve-GlobalElementPoint $element $operation.element $windowBounds
+                } else {
+                    $point = [pscustomobject]@{
+                        x = [int][math]::Round($windowBounds.x + [double]$operation.x)
+                        y = [int][math]::Round($windowBounds.y + [double]$operation.y)
+                    }
+                }
+                if (Test-GlobalPointerFallbackEnabled) {
+                    Send-GlobalMouseMove $hwnd $point.x $point.y $windowBounds
+                    Start-Sleep -Milliseconds 500
+                    Add-ActionNote "hover: moved the real pointer to screen ($($point.x), $($point.y))."
+                } else {
+                    if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use explicitly enabled global input." }
+                    $postedNote = Get-PostedMouseNote $hwnd $point.x $point.y "hover"
+                    Send-MouseHover $hwnd $point.x $point.y $windowBounds
+                    Add-ActionNote $postedNote
+                }
             }
             "type_text" {
                 if (-not (Invoke-TypeText $process $operation.text)) {
@@ -2171,7 +2610,16 @@ try {
             }
             "press_key" {
                 if ($process.Hosted -and $operation.key_method -ne "global") { throw "Posted keys to a hosted app frame are unsupported; use key_method=global with global input explicitly enabled." }
-                Send-Key $hwnd $operation.key $operation.key_method
+                $key = [string]$operation.key
+                if ($operation.key_method -ne "global" -and $key.Length -gt 1 -and $key.Contains("+")) {
+                    Add-ActionNote (Invoke-BackgroundChord $process $hwnd $key)
+                } else {
+                    Send-Key $hwnd $key $operation.key_method
+                }
+            }
+            "select_text" {
+                if ($null -eq $element) { throw "unknown element_index '$($operation.element.index)'" }
+                Add-ActionNote (Invoke-SelectText $element ([string]$operation.text))
             }
             "set_value" {
                 if ($null -eq $element) { throw "unknown element_index '$($operation.element.index)'" }
@@ -2189,11 +2637,17 @@ try {
         Start-Sleep -Milliseconds 120
         # The action has been delivered. Failing to read the window afterwards (the click closed it) does not
         # undo it, and reporting the action as failed invites a retry that acts twice.
-        try {
-            $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app -WindowId ([long]$operation.window_id) -FallBackToApp) }
-        } catch {
-            $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
+        if ($operation.skip_observation -eq $true) {
+            # A step inside perform_actions: only the last step observes the window.
+            $response = [pscustomobject]@{ ok = $true }
+        } else {
+            try {
+                $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app -WindowId ([long]$operation.window_id) -FallBackToApp) }
+            } catch {
+                $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
+            }
         }
+        if ($script:ActionNotes.Count -gt 0) { $response | Add-Member -NotePropertyName notice -NotePropertyValue ($script:ActionNotes -join "`n") }
     }
 } catch {
     $message = $_.Exception.Message
