@@ -1004,6 +1004,10 @@ private struct TreeRenderer {
             hasWebArea = true
         }
         let subrole = stringValue(of: root, attribute: kAXSubroleAttribute)
+        if AXLabelAndStaleGuard.shouldSkipWindowChromeButtons(),
+           AXLabelAndStaleGuard.isWindowChromeButton(subrole: subrole) {
+            return
+        }
         let baseRoleText = roleDescription(of: root, role: role, subrole: subrole)
         let label = stringValue(of: root, attribute: kAXDescriptionAttribute)
             .map { sanitizeText($0, textLimit: context.textLimit) }
@@ -1061,9 +1065,17 @@ private struct TreeRenderer {
             textLimit: context.textLimit
         )
         let linkText = role == "AXLink" ? markdownLinkText(for: root, title: title, label: label, value: value, textLimit: context.textLimit) : nil
-        let displayTitle = linkText ?? title
+        let synthesizedTitle = (linkText ?? title) == nil
+            ? AXLabelAndStaleGuard.synthesizeLabel(
+                role: role,
+                existingTitle: title,
+                existingLabel: label,
+                children: childElements
+            )
+            : nil
+        let displayTitle = linkText ?? title ?? synthesizedTitle
         let inlineRowSummary = outlineRowSummary(for: root, role: role, selectedChildren: childElements)
-        let hidesChildren = shouldSuppressChildren(
+        let hidesChildren = synthesizedTitle != nil || shouldSuppressChildren(
             role: role,
             title: displayTitle,
             label: label,
