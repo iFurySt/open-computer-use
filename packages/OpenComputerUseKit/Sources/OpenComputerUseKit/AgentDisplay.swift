@@ -100,6 +100,8 @@ final class AgentDisplay: @unchecked Sendable {
         let pid: pid_t
         let element: AXUIElement
         let originalPosition: CGPoint
+        /// The other Space the window came from; restore returns it there.
+        let originalSpace: UInt64?
     }
 
     private let lock = NSLock()
@@ -147,7 +149,7 @@ final class AgentDisplay: @unchecked Sendable {
         let target = agentDisplayPlacement(windowSize: size, displayBounds: bounds)
         let start = TimingLog.now()
         try setAXPosition(window, target)
-        parked[windowID] = ParkedWindow(pid: pid, element: window, originalPosition: position)
+        parked[windowID] = ParkedWindow(pid: pid, element: window, originalPosition: position, originalSpace: Self.otherSpace(of: windowID))
         installExitHookIfNeeded()
         waitForWindow(windowID, toLandOn: displaySpaceIDs, or: bounds)
         TimingLog.log("agent_display.park", since: start)
@@ -197,6 +199,12 @@ final class AgentDisplay: @unchecked Sendable {
             return
         }
         let start = TimingLog.now()
+        // A frame moved back lands on the display's current Space. Assigning the
+        // process to the window's own Space first keeps it there; only when no
+        // other window of the app would move along.
+        let space = entry.originalSpace.flatMap { canReturn(pid: entry.pid, to: $0, excluding: windowID) ? $0 : nil }
+        if let space { SkyLightSPI.shared.assignProcess(entry.pid, toSpace: space) }
+        defer { if space != nil { SkyLightSPI.shared.assignProcess(entry.pid, toSpace: 0) } }
         do {
             try setAXPosition(entry.element, entry.originalPosition)
         } catch {
@@ -365,6 +373,30 @@ final class AgentDisplay: @unchecked Sendable {
             guard Self.windowFrame(windowID) == current[windowID]?.frame else { continue }
             AXUIElementSetMessagingTimeout(element, 0.1)
             try? setAXPosition(element, origin)
+        }
+    }
+
+    /// Whether a window now on another Space would come back there on restore.
+    func returnsToOwnSpace(windowID: CGWindowID, pid: pid_t) -> Bool {
+        guard let space = Self.otherSpace(of: windowID) else { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        return canReturn(pid: pid, to: space, excluding: windowID)
+    }
+
+    private static func otherSpace(of windowID: CGWindowID) -> UInt64? {
+        let spi = SkyLightSPI.shared
+        guard let spaces = spi.spaces(forWindow: windowID), spaces.count == 1,
+              spi.windowIsOnCurrentSpace(windowID) == false else { return nil }
+        return spaces[0]
+    }
+
+    /// Assigning moves every window of the process: allowed only when its other
+    /// shown windows, apart from parked ones, are already on `space`.
+    private func canReturn(pid: pid_t, to space: UInt64, excluding windowID: CGWindowID) -> Bool {
+        Self.appWindows().filter { $0.value.pid == pid && $0.key != windowID && parked[$0.key] == nil }.keys.allSatisfy {
+            let spaces = SkyLightSPI.shared.spaces(forWindow: $0) ?? []
+            return spaces.isEmpty || spaces == [space]
         }
     }
 

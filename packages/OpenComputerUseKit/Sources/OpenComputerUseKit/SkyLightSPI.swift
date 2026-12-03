@@ -93,6 +93,12 @@ protocol WindowOcclusionControlling: AnyObject {
 
     @discardableResult
     func setWindowOcclusionNotificationsEnabled(_ enabled: Bool, windowID: CGWindowID) throws -> Bool
+
+    func windowIsOnCurrentSpace(_ windowID: CGWindowID) -> Bool?
+}
+
+extension WindowOcclusionControlling {
+    func windowIsOnCurrentSpace(_ windowID: CGWindowID) -> Bool? { nil }
 }
 
 /// Runtime-only bridge for the private SkyLight functions used by `sky_click`
@@ -117,6 +123,8 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     private static let copySpacesForWindowsSymbol = "SLSCopySpacesForWindows"
     private static let copyManagedDisplaySpacesSymbol = "SLSCopyManagedDisplaySpaces"
     private static let axElementGetWindowSymbol = "_AXUIElementGetWindow"
+    private static let axCreateWithRemoteTokenSymbol = "_AXUIElementCreateWithRemoteToken"
+    private static let processAssignToSpaceSymbol = "SLSProcessAssignToSpace"
     // WindowServer reads the window's backing store on the GPU: works for
     // covered windows and for windows on inactive (fullscreen) Spaces where
     // ScreenCaptureKit fails, in ~10-40ms. The wrapper is the 4-argument form
@@ -140,6 +148,8 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     private typealias CopySpacesForWindowsFunction = @convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?
     private typealias CopyManagedDisplaySpacesFunction = @convention(c) (UInt32) -> Unmanaged<CFArray>?
     private typealias AXElementGetWindowFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private typealias AXCreateWithRemoteTokenFunction = @convention(c) (CFData) -> Unmanaged<AXUIElement>?
+    private typealias ProcessAssignToSpaceFunction = @convention(c) (UInt32, pid_t, UInt64) -> Int32
     private typealias HardwareCaptureWindowListFunction = @convention(c) (UInt32, UnsafePointer<CGWindowID>, Int32, UInt32) -> Unmanaged<CFArray>?
 
     private let frameworkHandle: UnsafeMutableRawPointer?
@@ -154,6 +164,8 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     private let copySpacesForWindowsFunction: CopySpacesForWindowsFunction?
     private let copyManagedDisplaySpacesFunction: CopyManagedDisplaySpacesFunction?
     private let axElementGetWindowFunction: AXElementGetWindowFunction?
+    private let axCreateWithRemoteTokenFunction: AXCreateWithRemoteTokenFunction?
+    private let processAssignToSpaceFunction: ProcessAssignToSpaceFunction?
     private let hardwareCaptureWindowListFunction: HardwareCaptureWindowListFunction?
 
     let capability: SkyLightSPICapability
@@ -176,6 +188,8 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         copySpacesForWindowsFunction = Self.resolve(handle: handle, symbol: Self.copySpacesForWindowsSymbol)
         copyManagedDisplaySpacesFunction = Self.resolve(handle: handle, symbol: Self.copyManagedDisplaySpacesSymbol)
         axElementGetWindowFunction = Self.resolve(handle: appServicesHandle, symbol: Self.axElementGetWindowSymbol)
+        axCreateWithRemoteTokenFunction = Self.resolve(handle: appServicesHandle, symbol: Self.axCreateWithRemoteTokenSymbol)
+        processAssignToSpaceFunction = Self.resolve(handle: handle, symbol: Self.processAssignToSpaceSymbol)
         hardwareCaptureWindowListFunction = Self.resolve(handle: handle, symbol: Self.hardwareCaptureWindowListSymbol)
 
         var missingSymbols: [String] = []
@@ -230,6 +244,24 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         return result
     }
 
+    /// Whether the window is on the current Space of any display; nil when unknown.
+    func windowIsOnCurrentSpace(_ windowID: CGWindowID) -> Bool? {
+        guard let mainConnectionFunction, let copyManagedDisplaySpacesFunction,
+              let windowSpaces = spaces(forWindow: windowID),
+              let displays = copyManagedDisplaySpacesFunction(mainConnectionFunction())?.takeRetainedValue() as? [[String: Any]]
+        else { return nil }
+        let current = displays.compactMap { (($0["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value }
+        return current.isEmpty ? nil : !Set(current).isDisjoint(with: windowSpaces)
+    }
+
+    /// Assign every window of `pid` to `space` (0 clears the assignment). Unlike
+    /// the per-window Space moves, this is not gated on macOS 26.
+    @discardableResult
+    func assignProcess(_ pid: pid_t, toSpace space: UInt64) -> Bool {
+        guard let mainConnectionFunction, let processAssignToSpaceFunction else { return false }
+        return processAssignToSpaceFunction(mainConnectionFunction(), pid, space) == 0
+    }
+
     /// Capture one window's backing store (retina scale). nil when the symbol is
     /// absent or WindowServer returned nothing; callers fall back to SCK.
     func hardwareCaptureWindow(_ windowID: CGWindowID) -> CGImage? {
@@ -248,6 +280,46 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         var windowID: CGWindowID = 0
         guard axElementGetWindowFunction(element, &windowID) == .success, windowID != 0 else { return nil }
         return windowID
+    }
+
+    /// Standard windows and dialogs of `pid`, found by element id the way
+    /// alt-tab-macos does: an inactive app lists none of its windows on other
+    /// Spaces in `AXWindows`. Ordered-out windows are skipped; the scan stops at
+    /// `stopAt` or after `budget`.
+    func remoteTokenWindows(pid: pid_t, stopAt: CGWindowID? = nil, budget: TimeInterval = 0.6) -> [AXUIElement] {
+        guard let axCreateWithRemoteTokenFunction else { return [] }
+        let deadline = ProcessInfo.processInfo.systemUptime + budget
+        var token = Data(count: 20)
+        token.replaceSubrange(0..<4, with: withUnsafeBytes(of: pid) { Data($0) })
+        token.replaceSubrange(8..<12, with: withUnsafeBytes(of: Int32(0x636f636f)) { Data($0) })
+        var windows: [AXUIElement] = []
+        var seen = Set<CGWindowID>()
+        for elementID: UInt64 in 0..<4000 where ProcessInfo.processInfo.systemUptime < deadline {
+            token.replaceSubrange(12..<20, with: withUnsafeBytes(of: elementID) { Data($0) })
+            guard let element = axCreateWithRemoteTokenFunction(token as CFData)?.takeRetainedValue() else { continue }
+            AXUIElementSetMessagingTimeout(element, 0.05)
+            // A window rarely answers by its own id; its controls name it via AXWindow.
+            let window = stringAttribute(element, kAXRoleAttribute) == kAXWindowRole ? element : elementAttribute(element, kAXWindowAttribute)
+            guard let window, let windowID = windowID(for: window), seen.insert(windowID).inserted,
+                  [kAXStandardWindowSubrole, kAXDialogSubrole].contains(stringAttribute(window, kAXSubroleAttribute) ?? ""),
+                  spaces(forWindow: windowID)?.isEmpty != true else { continue }
+            AXUIElementSetMessagingTimeout(window, 0)
+            windows.append(window)
+            if windowID == stopAt { break }
+        }
+        return windows
+    }
+
+    private func stringAttribute(_ element: AXUIElement, _ name: String) -> String? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value as? String : nil
+    }
+
+    private func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
     }
 
     /// Enable or disable WindowServer occlusion notifications for one window of

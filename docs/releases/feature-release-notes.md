@@ -1,5 +1,12 @@
 # 功能发布记录
 
+## 2026-12
+
+| 日期 | 功能域 | 用户价值 | 变更摘要 |
+| --- | --- | --- | --- |
+| 2026-12-03 | macOS 其他 Space 窗口 | 非活跃 app 在其他 Space 上的窗口（含 Qt 等非 AppKit）可只读解析，不再返回 cgWindowNotFound 或触发激活；这类窗口不再被误固定为可见。 | remote token 窗口发现与 occlusion keep-alive 的 Space 判断；opt-in live 测试在 v1.1.6 上复现。 |
+| 2026-12-03 | macOS agent display 还原 | 从其他 Space 停靠的窗口 restore 后回到原 Space，不再落到用户当前 Space。 | 记录原 Space，进程无其他 Space 窗口时用 `SLSProcessAssignToSpace` 还原；opt-in live 测试在 v1.1.6 上复现。 |
+
 ## 2026-11
 
 | 日期 | 功能域 | 用户价值 | 变更摘要 |

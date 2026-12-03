@@ -789,6 +789,9 @@ public final class ComputerUseService {
                 windowElement = parent
                 windowID = parentID
             }
+            for id in Set([windowID] + (snapshot.targetWindowID.map { [$0] } ?? [])) {
+                WindowOcclusionKeepAlive.shared.release(windowID: id)
+            }
             try AgentDisplay.shared.park(windowID: windowID, pid: snapshot.app.pid, window: windowElement)
         case .restore:
             try AgentDisplay.shared.restoreAll(pid: snapshot.app.pid)
