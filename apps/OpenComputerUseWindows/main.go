@@ -38,7 +38,7 @@ const (
 //go:embed runtime.ps1
 var windowsRuntimeScript string
 
-const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows returns JSON for the selected app's visible windows with their window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key always uses window messages, sent to the control that has keyboard focus, and refuses key combinations because window messages cannot carry modifier keys. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
+const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, hover, perform_secondary_action, scroll, drag, type_text, press_key, select_text, set_value, perform_actions, screenshot, and zoom. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows returns JSON for the selected app's visible windows with their window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. A window_id can also be passed as app. When the app's window is disabled behind a dialog, get_app_state and actions go to that dialog, even one another process shows for it (a browser's file dialog). Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window. perform_actions runs several actions in one call, all against the last get_app_state. screenshot shows the whole screen or one monitor, with terminals, password managers, Windows Security and sign-in prompts blacked out, and zoom shows part of it in detail; their coordinates are for looking only. Action tools take return_state=false to leave out the state after acting; element indexes stay current. The first time get_app_state observes an app, the user is asked to allow it for the session, always, or deny it; terminals, password managers, Windows Security and sign-in prompts are always refused. A refusal returns nothing from the app: ask the user instead of retrying.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -108,6 +108,8 @@ type appSnapshot struct {
 	FocusedSummary      string          `json:"focusedSummary,omitempty"`
 	SelectedText        string          `json:"selectedText,omitempty"`
 	Elements            []elementRecord `json:"elements,omitempty"`
+	// notice is what the action that produced this snapshot actually did, shown once above the snapshot.
+	notice string
 }
 
 func (s *appSnapshot) renderedText() string {
@@ -126,6 +128,9 @@ func (s *appSnapshot) renderedText() string {
 	lines := []string{
 		fmt.Sprintf("App=%s (pid %d)", appRef, s.App.PID),
 		fmt.Sprintf("Window: %q, App: %s.", title, s.App.Name),
+	}
+	if s.WindowBounds != nil {
+		lines = append(lines, fmt.Sprintf("On screen at %.0f,%.0f %.0fx%.0f; element frames and screenshot coordinates are relative to its top-left corner.", s.WindowBounds.X, s.WindowBounds.Y, s.WindowBounds.Width, s.WindowBounds.Height))
 	}
 	lines = append(lines, s.TreeLines...)
 	if s.ScreenshotOmitted {
@@ -235,6 +240,9 @@ type psRequest struct {
 	TextLimit         any            `json:"text_limit,omitempty"`
 	MaxTreeNodes      int            `json:"max_tree_nodes,omitempty"`
 	MaxTreeDepth      int            `json:"max_tree_depth,omitempty"`
+	SkipObservation   bool           `json:"skip_observation,omitempty"`
+	Monitor           int            `json:"monitor,omitempty"`
+	Area              *frame         `json:"area,omitempty"`
 }
 
 type textLimit struct {
@@ -256,11 +264,23 @@ type psResponse struct {
 	Snapshot *appSnapshot `json:"snapshot,omitempty"`
 	// ObservationError is set when an action was delivered but reading the window afterwards failed.
 	ObservationError string `json:"observationError,omitempty"`
+	// Notice says what an action actually did when that differs from the tool name (a chord carried out as an
+	// edit command, a posted click whose receiver may ignore it).
+	Notice string `json:"notice,omitempty"`
+	// Image and Capture carry a full-screen screenshot or zoom.
+	Image   string       `json:"image,omitempty"`
+	Capture *captureInfo `json:"capture,omitempty"`
 }
 
 type service struct {
 	snapshots map[string]*appSnapshot
 	runBridge func(psRequest) (*psResponse, error)
+	// skipObservation is set while perform_actions runs a step that is not its last.
+	skipObservation bool
+	// lastCapture is the screen area and scale of the last screenshot, for zoom.
+	lastCapture *captureInfo
+	// approvals, when set, asks the user before an app is observed for the first time.
+	approvals *appApprovals
 }
 
 func newService() *service {
@@ -268,6 +288,17 @@ func newService() *service {
 }
 
 func (s *service) callTool(name string, args map[string]any) toolCallResult {
+	if containsString(stateReturningActions, name) {
+		returnState, err := optionalBool(args, "return_state")
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		if returnState != nil && !*returnState {
+			delete(args, "return_state")
+			return withoutState(s.callTool(name, args))
+		}
+		delete(args, "return_state")
+	}
 	switch name {
 	case "list_apps":
 		return s.listApps()
@@ -327,6 +358,18 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 			defaultString(optionalString(args, "mouse_button"), "left"),
 			clickMethod,
 		)
+	case "screenshot":
+		monitor, err := optionalMonitor(args)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		return s.screenshot(monitor)
+	case "zoom":
+		return s.zoom(optionalFloat(args, "x"), optionalFloat(args, "y"), optionalFloat(args, "width"), optionalFloat(args, "height"))
+	case "perform_actions":
+		return s.performActions(requiredString(args, "app"), args["actions"])
+	case "hover":
+		return s.hover(requiredString(args, "app"), optionalElementIndex(args), optionalFloat(args, "x"), optionalFloat(args, "y"))
 	case "perform_secondary_action":
 		return s.performSecondaryAction(
 			requiredString(args, "app"),
@@ -360,6 +403,12 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 			return textResult(err.Error(), true)
 		}
 		return s.pressKey(requiredString(args, "app"), requiredString(args, "key"), keyMethod)
+	case "select_text":
+		text, ok := args["text"].(string)
+		if _, present := args["text"]; present && !ok {
+			return textResult("select_text text must be a string", true)
+		}
+		return s.selectText(requiredString(args, "app"), requiredElementIndex(args), text)
 	case "set_value":
 		value, ok := args["value"].(string)
 		if !ok {
@@ -369,6 +418,28 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 	default:
 		return textResult(fmt.Sprintf("unsupportedTool(%q)", name), true)
 	}
+}
+
+// stateReturningActions return the app's state after acting; return_state=false leaves it out.
+var stateReturningActions = []string{"click", "hover", "perform_secondary_action", "scroll", "drag", "type_text", "press_key", "set_value", "select_text", "perform_actions"}
+
+// withoutState keeps what the action did and drops the tree and screenshot, which stay cached for element indexes.
+func withoutState(result toolCallResult) toolCallResult {
+	if result.IsError || len(result.Content) == 0 {
+		return result
+	}
+	text := result.Content[0].Text
+	if index := strings.Index(text, "\nApp="); index >= 0 {
+		text = text[:index]
+	} else if strings.HasPrefix(text, "App=") {
+		text = ""
+	}
+	text = strings.TrimSpace(text)
+	if text != "" {
+		text += "\n"
+	}
+	text += "Done. The state was observed but not returned (return_state=false); element indexes are current. Run get_app_state to see it."
+	return textResult(text, false)
 }
 
 func (s *service) listApps() toolCallResult {
@@ -471,6 +542,31 @@ func (s *service) click(app, elementIndex string, x, y *float64, clickCount int,
 		ClickMethod:  clickMethod,
 		WindowBounds: snapshot.WindowBounds,
 	}
+	if elementIndex != "" {
+		record, err := lookupElement(snapshot, elementIndex)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		request.Element = record
+	}
+	return s.actionResult(app, request)
+}
+
+func (s *service) hover(app, elementIndex string, x, y *float64) toolCallResult {
+	if app == "" {
+		return textResult("Missing required argument: app", true)
+	}
+	if elementIndex == "" && (x == nil || y == nil) {
+		return textResult("hover requires either element_index or x/y", true)
+	}
+	snapshot := s.currentSnapshot(app)
+	if snapshot == nil {
+		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
+	}
+	if elementIndex == "" && !snapshot.hasUsableScreenshot() {
+		return screenshotCoordinatesUnavailableResult(app)
+	}
+	request := psRequest{Tool: "hover", App: app, X: x, Y: y, WindowBounds: snapshot.WindowBounds}
 	if elementIndex != "" {
 		record, err := lookupElement(snapshot, elementIndex)
 		if err != nil {
@@ -610,6 +706,24 @@ func (s *service) setValue(app, elementIndex, value string) toolCallResult {
 	return s.actionResult(app, psRequest{Tool: "set_value", App: app, Element: record, Value: value})
 }
 
+func (s *service) selectText(app, elementIndex, text string) toolCallResult {
+	if app == "" {
+		return textResult("Missing required argument: app", true)
+	}
+	if elementIndex == "" {
+		return textResult("Missing required argument: element_index", true)
+	}
+	snapshot := s.currentSnapshot(app)
+	if snapshot == nil {
+		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
+	}
+	record, err := lookupElement(snapshot, elementIndex)
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	return s.actionResult(app, psRequest{Tool: "select_text", App: app, Element: record, Text: text})
+}
+
 func (s *service) actionResult(app string, request psRequest) toolCallResult {
 	if previous := s.currentSnapshot(app); previous != nil {
 		latest := s.snapshots[strconv.Itoa(previous.App.PID)]
@@ -623,11 +737,17 @@ func (s *service) actionResult(app string, request psRequest) toolCallResult {
 			request.WindowID = previous.WindowHandle
 		}
 	}
+	request.SkipObservation = s.skipObservation
 	snapshot, result := s.refreshSnapshot(app, request)
 	if result.IsError || snapshot == nil {
 		return result
 	}
-	return snapshot.result()
+	result = snapshot.result()
+	if snapshot.notice != "" {
+		result.Content[0].Text = snapshot.notice + "\n\n" + result.Content[0].Text
+		snapshot.notice = ""
+	}
+	return result
 }
 
 func (s *service) currentSnapshot(app string) *appSnapshot {
@@ -667,7 +787,17 @@ func (s *service) refreshSnapshot(app string, request psRequest) (*appSnapshot, 
 		if request.Tool == "get_app_state" {
 			return nil, textResult(response.ObservationError, true)
 		}
-		return nil, textResult("The "+request.Tool+" action was delivered, but reading "+app+" afterwards failed: "+response.ObservationError+"\nRun get_app_state before the next action instead of repeating this one.", false)
+		delivered := "The " + request.Tool + " action was delivered"
+		if response.Notice != "" {
+			delivered = response.Notice + "\n" + delivered
+		}
+		return nil, textResult(delivered+", but reading "+app+" afterwards failed: "+response.ObservationError+"\nRun get_app_state before the next action instead of repeating this one.", false)
+	}
+	if request.SkipObservation && response.Snapshot == nil {
+		if response.Notice != "" {
+			return nil, textResult(response.Notice, false)
+		}
+		return nil, textResult("delivered.", false)
 	}
 	if response.Snapshot == nil {
 		s.invalidateSnapshot(app)
@@ -692,7 +822,15 @@ func (s *service) refreshSnapshot(app string, request psRequest) (*appSnapshot, 
 		response.Snapshot.FocusedSummary = ""
 		response.Snapshot.SelectedText = ""
 	}
+	if s.approvals != nil {
+		// Before anything is cached or returned: a refused app leaves no observation behind.
+		if refusal := s.approvals.check(response.Snapshot.App.Name, response.Snapshot.WindowTitle); refusal != "" {
+			s.invalidateSnapshot(app)
+			return nil, textResult(refusal, true)
+		}
+	}
 	response.Snapshot.sanitizeScreenshot()
+	response.Snapshot.notice = response.Notice
 	s.rememberSnapshot(app, response.Snapshot)
 	return response.Snapshot, toolCallResult{}
 }
@@ -1006,6 +1144,16 @@ func globalPointerFallbacksEnabled() bool {
 }
 
 func toolDefinitions() []toolDefinition {
+	tools := baseToolDefinitions()
+	for _, tool := range tools {
+		if containsString(stateReturningActions, tool.Name) {
+			tool.InputSchema["properties"].(map[string]any)["return_state"] = map[string]any{"type": "boolean", "default": true, "description": "Return the app's state after acting. False returns only what was done; the state is still observed, so element indexes stay current."}
+		}
+	}
+	return tools
+}
+
+func baseToolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "click",
@@ -1048,6 +1196,17 @@ func toolDefinitions() []toolDefinition {
 			}, []string{"app"}),
 		},
 		{
+			Name:        "hover",
+			Description: "Move the mouse over an element by index or pixel coordinates from screenshot, to reveal tooltips or hover menus, and return the state after a short wait. By default the movement is posted as window messages and the real pointer does not move; the result names the window that received it. With OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 the real pointer moves. This tool is part of plugin `Computer Use`.",
+			Annotations: defaultAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app":           stringProperty("App name or bundle identifier"),
+				"element_index": stringProperty("Element index to hover over"),
+				"x":             numberProperty("X coordinate in screenshot pixel coordinates"),
+				"y":             numberProperty("Y coordinate in screenshot pixel coordinates"),
+			}, []string{"app"}),
+		},
+		{
 			Name:        "list_apps",
 			Description: "List the apps on this computer. Returns the set of apps that are currently running, as well as any that have been used in the last 14 days, including details on usage frequency. This tool is part of plugin `Computer Use`.",
 			Annotations: readOnlyAnnotations(),
@@ -1060,6 +1219,25 @@ func toolDefinitions() []toolDefinition {
 			InputSchema: objectSchema(map[string]any{
 				"app": stringProperty("App name, window title or PID whose windows to list"),
 			}, []string{"app"}),
+		},
+		{
+			Name:        "perform_actions",
+			Description: "Run several actions on one app in order in a single call. Each step is an object with tool (click, hover, type_text, press_key, set_value, select_text, scroll, drag, perform_secondary_action or wait) and that tool's arguments without app; wait takes ms (at most 5000). element_index values and screenshot coordinates refer to the get_app_state observed before this call, so an element that appears during the batch (a menu opened by an earlier step) cannot be targeted: end the batch there and observe again. The first failing step stops the batch; steps before it were delivered. Returns what each step did and the state after the last step. This tool is part of plugin `Computer Use`.",
+			Annotations: defaultAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app": stringProperty("App name or bundle identifier"),
+				"actions": map[string]any{
+					"type":        "array",
+					"minItems":    1,
+					"maxItems":    maxBatchSteps,
+					"description": "Steps to run in order",
+					"items": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{"tool": enumStringProperty("Action to run", batchStepTools)},
+						"required":   []string{"tool"},
+					},
+				},
+			}, []string{"app", "actions"}),
 		},
 		{
 			Name:        "perform_secondary_action",
@@ -1078,8 +1256,27 @@ func toolDefinitions() []toolDefinition {
 			InputSchema: objectSchema(map[string]any{
 				"app":        stringProperty("App name or bundle identifier"),
 				"key":        stringProperty("Key or key-combination to press"),
-				"key_method": enumStringProperty("Keyboard delivery: auto (default window messages to the focused control; key combinations need global), global (real keys, requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1), or macOS-only sky_key (unsupported on Windows).", pressKeyMethodValues),
+				"key_method": enumStringProperty("Keyboard delivery: auto (default window messages to the focused control; ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z run as editing commands, other key combinations need global), global (real keys, requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1), or macOS-only sky_key (unsupported on Windows).", pressKeyMethodValues),
 			}, []string{"app", "key"}),
+		},
+		{
+			Name:        "screenshot",
+			Description: "Capture the whole screen, or one monitor, as it currently looks: every app, the taskbar and the desktop. Terminals, password managers, Windows Security and sign-in prompts are blacked out. Large captures are scaled down; the text gives the scale and the monitor layout. The image is for looking only: click, drag and hover take coordinates from a get_app_state screenshot. This tool is part of plugin `Computer Use`.",
+			Annotations: readOnlyAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"monitor": integerProperty("0 (default) for all monitors, or a monitor number: 1 is the primary, the others follow left to right"),
+			}, nil),
+		},
+		{
+			Name:        "zoom",
+			Description: "Show part of the last screenshot in detail, captured again at full resolution (small areas are enlarged). x, y, width and height are pixels in the last screenshot's image. This tool is part of plugin `Computer Use`.",
+			Annotations: readOnlyAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"x":      numberProperty("Left edge in the last screenshot's image"),
+				"y":      numberProperty("Top edge in the last screenshot's image"),
+				"width":  numberProperty("Width in the last screenshot's image"),
+				"height": numberProperty("Height in the last screenshot's image"),
+			}, []string{"x", "y", "width", "height"}),
 		},
 		{
 			Name:        "scroll",
@@ -1091,6 +1288,16 @@ func toolDefinitions() []toolDefinition {
 				"element_index": stringProperty("Element identifier"),
 				"pages":         numberProperty("Number of pages to scroll. Fractional values are supported. Defaults to 1"),
 			}, []string{"app", "element_index", "direction"}),
+		},
+		{
+			Name:        "select_text",
+			Description: "Select text inside a text element, by its first exact match, or all of it when text is omitted, without moving keyboard focus. type_text and press_key act on the field that has keyboard focus, so typing replaces this selection only in that field. This tool is part of plugin `Computer Use`.",
+			Annotations: defaultAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app":           stringProperty("App name or bundle identifier"),
+				"element_index": stringProperty("Element identifier of the text field or document"),
+				"text":          stringProperty("Exact, case-sensitive text to select. Omit to select all text."),
+			}, []string{"app", "element_index"}),
 		},
 		{
 			Name:        "set_value",
@@ -1226,14 +1433,14 @@ func runCLI(args []string, stdout io.Writer) error {
 		if maxTreeDepth != nil {
 			toolArgs["max_tree_depth"] = *maxTreeDepth
 		}
-		result := newService().callTool("get_app_state", toolArgs)
+		result := newCLIService().callTool("get_app_state", toolArgs)
 		if result.IsError {
 			return errors.New(result.Content[0].Text)
 		}
 		fmt.Fprintln(stdout, result.Content[0].Text)
 		return nil
 	case "call":
-		output, hasError, err := runCallCommand(args[1:], newService())
+		output, hasError, err := runCallCommand(args[1:], newCLIService())
 		if err != nil {
 			return err
 		}
@@ -1515,9 +1722,28 @@ func runMCP(stdin io.Reader, stdout io.Writer) error {
 		defer bridge.close()
 		svc.runBridge = bridge.call
 	}
-	return runMCPTransport(stdin, stdout, func(request map[string]any) map[string]any {
-		return handleMCPRequest(request, svc)
+	return runMCPWithService(stdin, stdout, svc, approvalsFilePath())
+}
+
+func runMCPWithService(stdin io.Reader, stdout io.Writer, svc *service, approvalsPath string) error {
+	return serveMCP(stdin, stdout, func(client *mcpClient) func(map[string]any) map[string]any {
+		if appApprovalsEnabled() {
+			svc.approvals = newAppApprovals(approvalsPath)
+			svc.approvals.prompt = func(message string, schema map[string]any) (map[string]any, error) {
+				return client.request("elicitation/create", map[string]any{"message": message, "requestedSchema": schema}, approvalPromptTimeout)
+			}
+		}
+		return func(request map[string]any) map[string]any { return handleMCPRequest(request, svc) }
 	})
+}
+
+// newCLIService is the service behind the call and snapshot commands: approvals come only from the file.
+func newCLIService() *service {
+	svc := newService()
+	if appApprovalsEnabled() {
+		svc.approvals = newAppApprovals(approvalsFilePath())
+	}
+	return svc
 }
 
 func handleMCPRequest(request map[string]any, svc *service) map[string]any {
@@ -1530,8 +1756,15 @@ func handleMCPRequest(request map[string]any, svc *service) map[string]any {
 	params, _ := request["params"].(map[string]any)
 	switch method {
 	case "initialize":
+		protocolVersion := negotiatedProtocolVersion(params)
+		if svc.approvals != nil {
+			svc.approvals.ask = nil
+			if protocolVersion != "2025-03-26" && clientShowsForms(params) {
+				svc.approvals.ask = svc.approvals.prompt
+			}
+		}
 		return jsonRPCResult(id, map[string]any{
-			"protocolVersion": "2025-03-26",
+			"protocolVersion": protocolVersion,
 			"serverInfo": map[string]any{
 				"name":    "open-computer-use",
 				"version": version,
