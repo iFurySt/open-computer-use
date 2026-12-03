@@ -223,7 +223,8 @@ enum SnapshotBuilder {
         let systemWide = AXUIElementCreateSystemWide()
         var focusedApplication = copyElement(systemWide, attribute: kAXFocusedApplicationAttribute)
         // A window asked for by id is read as it is: never swapped for another, activated or raised.
-        let recoveryPolicy = windowID == nil ? recoveryPolicy : .readOnly
+        // Strict background mode never activates or raises either.
+        let recoveryPolicy = windowID == nil && !BackgroundPolicy.isStrict() ? recoveryPolicy : .readOnly
         var focusedWindow: AXUIElement?
         if let windowID {
             focusedWindow = try namedWindow(windowID, app: app, appElement: appElement)
@@ -476,9 +477,16 @@ enum SnapshotBuilder {
                 ?? firstWindow(for: focusedApplication)
                 ?? usableWindowElement(from: copyElement(appElement, attribute: kAXFocusedWindowAttribute))
                 ?? firstWindow(for: appElement)
+                ?? firstRemoteTokenWindow(pid: appPID)
         }
 
-        return usableWindowElement(from: copyElement(appElement, attribute: kAXFocusedWindowAttribute)) ?? firstWindow(for: appElement)
+        return usableWindowElement(from: copyElement(appElement, attribute: kAXFocusedWindowAttribute))
+            ?? firstWindow(for: appElement)
+            ?? firstRemoteTokenWindow(pid: appPID)
+    }
+
+    private static func firstRemoteTokenWindow(pid: pid_t) -> AXUIElement? {
+        SkyLightSPI.shared.remoteTokenWindows(pid: pid).first(where: isUsableWindowElement(_:))
     }
 
     private static func usableWindowElement(from element: AXUIElement?) -> AXUIElement? {
@@ -2661,6 +2669,7 @@ extension SnapshotBuilder {
         // AXWindows leaves sheets out; a sheet is found as the focused window.
         return copyArray(appElement, attribute: kAXWindowsAttribute)?.first(where: isWindow)
             ?? copyElement(appElement, attribute: kAXFocusedWindowAttribute).flatMap { isWindow($0) ? $0 : nil }
+            ?? SkyLightSPI.shared.remoteTokenWindows(pid: pid(of: appElement), stopAt: windowID).first(where: isWindow)
     }
 
     // Attributes read for every visited node, in one batched IPC call. Position

@@ -789,6 +789,12 @@ public final class ComputerUseService {
                 windowElement = parent
                 windowID = parentID
             }
+            if BackgroundPolicy.isStrict(), !AgentDisplay.shared.returnsToOwnSpace(windowID: windowID, pid: snapshot.app.pid) {
+                throw ComputerUseError.stateUnavailable("window_placement 'agent_display' does not move this window: the app has windows on other Spaces, so restore could not return it to its own. Use the window in place.")
+            }
+            for id in Set([windowID] + (snapshot.targetWindowID.map { [$0] } ?? [])) {
+                WindowOcclusionKeepAlive.shared.release(windowID: id)
+            }
             try AgentDisplay.shared.park(windowID: windowID, pid: snapshot.app.pid, window: windowElement)
         case .restore:
             try AgentDisplay.shared.restoreAll(pid: snapshot.app.pid)
@@ -1920,6 +1926,7 @@ public final class ComputerUseService {
 
         guard
             allowActivationFallback,
+            !BackgroundPolicy.isStrict(),
             !record.isSyntheticText,
             button == .left,
             let element = record.element,

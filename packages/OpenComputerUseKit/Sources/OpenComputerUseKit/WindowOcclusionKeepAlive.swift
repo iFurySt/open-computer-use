@@ -81,7 +81,9 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
         if frozenWindowPreviousStates[windowID] != nil {
             return true
         }
-        guard windowLooksUnoccluded(bounds: bounds, coveringBounds: coveringWindowBounds(above: windowID)) else {
+        // Nothing covers a window on an inactive Space, yet it is hidden: do not pin it.
+        guard spi.windowIsOnCurrentSpace(windowID) != false,
+              windowLooksUnoccluded(bounds: bounds, coveringBounds: coveringWindowBounds(above: windowID)) else {
             return false
         }
         do {
@@ -100,6 +102,16 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
             lock.unlock()
         }
         return frozenWindowPreviousStates[windowID] != nil
+    }
+
+    /// Unpin before parking so the app sees the window become visible.
+    func release(windowID: CGWindowID, spi: any WindowOcclusionControlling = SkyLightSPI.shared) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let previousState = frozenWindowPreviousStates[windowID] else { return }
+        if (try? spi.setWindowOcclusionNotificationsEnabled(previousState, windowID: windowID)) != nil {
+            frozenWindowPreviousStates.removeValue(forKey: windowID)
+        }
     }
 
     func releaseAll(spi: any WindowOcclusionControlling = SkyLightSPI.shared) {

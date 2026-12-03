@@ -62,6 +62,7 @@ enum InputSimulation {
     static let maxKeyboardUnicodeChunkLength = 64
 
     static func prepareAppForGlobalPointerInput(_ app: RunningAppDescriptor) {
+        guard !BackgroundPolicy.isStrict() else { return }
         if raiseAppWindowViaAccessibility(pid: app.pid) {
             Thread.sleep(forTimeInterval: 0.12)
             return
