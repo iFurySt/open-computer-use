@@ -65,6 +65,9 @@ open-computer-use install-gemini-mcp --scope user
 open-computer-use install-opencode-mcp
 ```
 
+The Codex MCP installer also runs in Windows PowerShell and uses `CODEX_HOME`
+when set, or `%USERPROFILE%\.codex`.
+
 Codex App can also use the plugin installer:
 
 ```sh

@@ -72,6 +72,8 @@ open-computer-use install-codex-mcp
 ocu install-codex-mcp
 ```
 
+Windows 下可直接在 PowerShell 运行。默认写入 `%USERPROFILE%\.codex\config.toml`，也可通过 `CODEX_HOME` 指定目录。
+
 也可以手动配置到你自己的客户端里：
 
 ```json
