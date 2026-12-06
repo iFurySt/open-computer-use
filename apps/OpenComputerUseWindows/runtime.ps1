@@ -1143,13 +1143,14 @@ function Resolve-App([string]$query, [switch]$NoLaunch, [switch]$SkipModal) {
     $match = $null
     # A numeric PID is an identity, never a fallback title or executable name.
     if ($isPid) {
-        $match = $windows | Where-Object { $_.Id -eq $pidValue } | Select-Object -First 1
+        $match = Select-AppWindow @($windows | Where-Object { $_.Id -eq $pidValue })
         if ($null -eq $match) {
             # A process whose only windows are owned dialogs (a browser's file dialog), or a window_id from
             # list_windows given as the app.
             $long = [long]0; [void][long]::TryParse($normalized, [ref]$long)
             $allWindows = @(Get-AppWindows -IncludeOwned)
-            $match = @($allWindows | Where-Object { $_.Id -eq $pidValue -and $_.Enabled }) + @($allWindows | Where-Object { [long]$_.MainWindowHandle -eq $long }) | Select-Object -First 1
+            $match = Select-AppWindow @($allWindows | Where-Object { $_.Id -eq $pidValue -and $_.Enabled })
+            if ($null -eq $match) { $match = $allWindows | Where-Object { [long]$_.MainWindowHandle -eq $long } | Select-Object -First 1 }
         }
         if ($null -eq $match) { throw "appNotFound(`"$query`")" }
     } else {
@@ -1197,7 +1198,22 @@ function Select-UsableWindow($windowList) {
     foreach ($candidate in $windowList) {
         if ($null -ne (Get-CapturableWindowFrame ([IntPtr]$candidate.MainWindowHandle))) { return $candidate }
     }
+    return (Select-OrdinaryWindow $windowList)
+}
+
+# With no capturable window (the main one minimized, cloaked or still starting), a minimized or full-size window
+# before a helper smaller than a screenshot allows (a Tauri/WebView2 app's 16x16 singleton window), else the topmost.
+function Select-OrdinaryWindow($windowList) {
+    foreach ($candidate in $windowList) {
+        if (-not (Test-TaskbarClass $candidate.WindowClass) -and -not (Test-DegenerateWindow ([IntPtr]$candidate.MainWindowHandle))) { return $candidate }
+    }
     return $windowList[0]
+}
+
+function Test-DegenerateWindow([IntPtr]$hwnd) {
+    if ([OCUWin32]::IsIconic($hwnd)) { return $false }
+    $frame = Get-WindowRectFrame $hwnd
+    return $null -eq $frame -or $frame.width -lt $MinimumScreenshotDimension -or $frame.height -lt $MinimumScreenshotDimension
 }
 
 # An app's window for a name or title match: its topmost capturable ordinary window, else its primary taskbar,
@@ -1213,7 +1229,7 @@ function Select-AppWindow($windowList) {
             if ($null -ne (Get-CapturableWindowFrame ([IntPtr]$candidate.MainWindowHandle))) { return $candidate }
         }
     }
-    return $windowList[0]
+    return (Select-OrdinaryWindow $windowList)
 }
 
 # The taskbars as app windows named "Taskbar" (the primary, Shell_TrayWnd) and "Taskbar 2", "Taskbar 3", ... for
