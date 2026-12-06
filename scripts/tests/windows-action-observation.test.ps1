@@ -11,6 +11,8 @@ if ($dispatch.Count -ne 1) { throw "Production dispatch missing" }
 function Assert($condition, $message) { if (-not $condition) { throw $message } }
 function Start-Sleep { param($Milliseconds) }
 function Resolve-App($query) { [pscustomobject]@{ Id = 42; ProcessName = "fixture"; MainWindowHandle = [IntPtr]42 } }
+function Get-ForegroundHandle { [IntPtr]::Zero }
+function Get-ForegroundTakenNote { }
 function Assert-InputAllowed($process) { }
 function Assert-AppNotRefused($process) { }
 function Find-Element($process, $record) { $null }

@@ -38,7 +38,7 @@ const (
 //go:embed runtime.ps1
 var windowsRuntimeScript string
 
-const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, hover, perform_secondary_action, scroll, drag, type_text, press_key, select_text, set_value, perform_actions, screenshot, and zoom. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows returns JSON for the selected app's visible windows with their window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. A window_id can also be passed as app. When the app's window is disabled behind a dialog, get_app_state and actions go to that dialog, even one another process shows for it (a browser's file dialog). Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window. perform_actions runs several actions in one call, all against the last get_app_state. screenshot shows the whole screen or one monitor, with terminals, password managers, Windows Security and sign-in prompts blacked out, and zoom shows part of it in detail; their coordinates are for looking only. Action tools take return_state=false to leave out the state after acting; element indexes stay current. The first time get_app_state observes an app, the user is asked to allow it for the session, always, or deny it; terminals, password managers, Windows Security and sign-in prompts are always refused. A refusal returns nothing from the app: ask the user instead of retrying.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
+const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, hover, perform_secondary_action, scroll, drag, type_text, press_key, select_text, set_value, perform_actions, screenshot, and zoom. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows returns JSON for the selected app's visible windows with their window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. A window_id can also be passed as app. When the app's window is disabled behind a dialog, get_app_state and actions go to that dialog, even one another process shows for it (a browser's file dialog). Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window. perform_actions runs several actions in one call, all against the last get_app_state. screenshot shows the whole screen or one monitor, with terminals, password managers, Windows Security and sign-in prompts blacked out, and zoom shows part of it in detail; their coordinates are for looking only. Action tools take return_state=false to leave out the state after acting; element indexes stay current. The first time get_app_state observes an app, the user is asked to allow it for the session, always, or deny it; terminals, password managers, Windows Security and sign-in prompts are always refused. A refusal returns nothing from the app: ask the user instead of retrying.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 refuses global input, app launch and SetFocus even when their flags are set, and an action that brings the target app to the foreground says so. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -522,6 +522,9 @@ func (s *service) click(app, elementIndex string, x, y *float64, clickCount int,
 	if clickMethod == "sky_click" {
 		return textResult("click_method 'sky_click' is not supported on Windows", true)
 	}
+	if clickMethod == "global" && strictBackgroundEnabled() {
+		return textResult(strictBackgroundRefusal("click_method 'global'"), true)
+	}
 	if clickMethod == "global" && !globalPointerFallbacksEnabled() {
 		return textResult("click_method 'global' requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 because it may move the system pointer and change foreground focus", true)
 	}
@@ -678,6 +681,9 @@ func (s *service) pressKey(app, key, keyMethod string) toolCallResult {
 	}
 	if keyMethod == "sky_key" {
 		return textResult("key_method 'sky_key' is not supported on Windows", true)
+	}
+	if keyMethod == "global" && strictBackgroundEnabled() {
+		return textResult(strictBackgroundRefusal("key_method global"), true)
 	}
 	if keyMethod == "global" && !globalPointerFallbacksEnabled() {
 		return textResult("key_method global requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1", true)
@@ -1134,7 +1140,18 @@ func parsePressKeyMethod(value string) (string, error) {
 	return method, nil
 }
 
+// OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 (as on macOS) overrides every switch that allows physical input, app
+// launch or focus changes, so a host can rule them out whatever else is set.
+func strictBackgroundEnabled() bool { return envFlagEnabled("OPEN_COMPUTER_USE_STRICT_BACKGROUND") }
+
+func strictBackgroundRefusal(what string) string {
+	return what + " is refused: OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 rules out input that may move the system pointer or change foreground focus; nothing was sent"
+}
+
 func globalPointerFallbacksEnabled() bool {
+	if strictBackgroundEnabled() {
+		return false
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS"))) {
 	case "1", "true", "yes", "on":
 		return true

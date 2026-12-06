@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RuntimePath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Select-OrdinaryWindow", "Get-TaskbarWindows", "Resolve-WindowById", "Test-PopupWindow", "Test-PopupOwner", "Get-PopupWindows", "List-Windows")
+$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Select-OrdinaryWindow", "Test-GlobalPointerFallbackEnabled", "Get-TaskbarWindows", "Resolve-WindowById", "Test-PopupWindow", "Test-PopupOwner", "Get-PopupWindows", "List-Windows")
 $functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $true)
 if ($functions.Count -ne $names.Count) { throw "Production resolution functions missing: $($names | Where-Object { $_ -notin @($functions | ForEach-Object Name) })" }
 foreach ($function in $functions) { Invoke-Expression $function.Extent.Text }
@@ -167,10 +167,20 @@ foreach ($query in @("1200", "modeling-agent")) {
 [OCUWin32]::Add(1202, 1200, "Modeling Agent", 1299, $true, "Tauri Window")
 Assert ((Resolve "1200").MainWindowHandle -eq [IntPtr]1202) "A pid whose windows are all owned picked the 16x16 helper"
 Write-Output "Helper windows: a pid or name prefers the main window over a 16x16 helper, captured or minimized."
+# OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 turns off app launch and global input even when their switches are on.
+$env:OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS = "1"; $env:OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH = "1"; $env:OPEN_COMPUTER_USE_STRICT_BACKGROUND = "1"
+function Start-Process { throw "Strict background launched an app" }
+try {
+    Assert (-not (Test-GlobalPointerFallbackEnabled)) "Strict background left global pointer fallbacks on"
+    Assert ((Resolve "not-running-app") -match 'appNotFound') "Strict background did not refuse an app launch"
+} finally { Remove-Item Env:OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS, Env:OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH, Env:OPEN_COMPUTER_USE_STRICT_BACKGROUND; Remove-Item Function:Start-Process }
+Write-Output "Strict background: global input and app launch stay off with their switches on."
 # Production dispatch must never post to the host frame when it is mapped to another app.
 $dispatch=@($ast.EndBlock.Statements|Where-Object{$_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -match '\$operation\.tool'})
 $script:windowEnabled=$true;$script:hosted=$true
 function Resolve-App($query) { [pscustomobject]@{Id=300;ProcessName='hosted';MainWindowHandle=[IntPtr]90;ContentWindowHandle=91;HostProcessId=600;Hosted=$script:hosted;Enabled=$script:windowEnabled} }
+function Get-ForegroundHandle { [IntPtr]::Zero }
+function Get-ForegroundTakenNote { }
 function Assert-InputAllowed($process) { }
 function Assert-AppNotRefused($process) { }
 function Assert-WindowResponds($hwnd,$name) { }

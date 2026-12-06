@@ -590,11 +590,26 @@ function Assert-UsableWindowBounds($windowBounds) {
     }
 }
 
+# OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 overrides the switches for physical input, app launch and SetFocus.
 function Test-GlobalPointerFallbackEnabled {
-    return (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS")
+    return (-not (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_STRICT_BACKGROUND")) -and (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS")
+}
+
+# The foreground window belongs to the target app now but did not before the action. Windows lets an app take the
+# foreground when it handles input (a dialog it opens), so this can follow even a background action.
+function Get-ForegroundHandle { return [OCUWin32]::GetForegroundWindow() }
+
+function Get-ForegroundTakenNote([IntPtr]$before, $process) {
+    $now = Get-ForegroundHandle
+    if ($now -eq $before -or $now -eq [IntPtr]::Zero) { return $null }
+    [uint32]$owner = 0
+    [void][OCUWin32]::GetWindowThreadProcessId($now, [ref]$owner)
+    if ([int]$owner -ne $process.Id) { return $null }
+    return "The foreground moved to $($process.ProcessName) during this action (window $([long]$now)). The runtime did not activate it; the app took the foreground itself."
 }
 
 function Assert-GlobalInputTarget([IntPtr]$hwnd, [bool]$AllowActivation = $true) {
+    if (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_STRICT_BACKGROUND") { throw "Global input is refused: OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 rules out input that may move the system pointer or change foreground focus; nothing was sent." }
     if (-not (Test-GlobalPointerFallbackEnabled)) { throw "Global input requires OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1" }
     if ($null -eq (Get-TargetWindowFrame $hwnd)) { throw "Global input requires a visible, usable target window. Run get_app_state again." }
     if ([OCUWin32]::GetForegroundWindow() -ne $hwnd -and $AllowActivation) {
@@ -1170,7 +1185,7 @@ function Resolve-App([string]$query, [switch]$NoLaunch, [switch]$SkipModal) {
         return (Resolve-ModalWindow $match)
     }
 
-    if (-not $NoLaunch -and (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH")) {
+    if (-not $NoLaunch -and -not (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_STRICT_BACKGROUND") -and (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH")) {
         try {
             $started = Start-Process -FilePath $normalized -PassThru
             for ($i = 0; $i -lt 20; $i++) {
@@ -2318,6 +2333,7 @@ function Invoke-SecondaryAction($element, [string]$action) {
             if ($null -ne $pattern) { $pattern.ScrollIntoView(); return }
         }
         "setfocus" {
+            if (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_STRICT_BACKGROUND") { throw "SetFocus is refused: OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 rules out focus changes; nothing was sent." }
             if (-not (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_WINDOWS_ALLOW_FOCUS_ACTIONS")) {
                 throw "SetFocus is disabled by default to avoid stealing user focus; set OPEN_COMPUTER_USE_WINDOWS_ALLOW_FOCUS_ACTIONS=1 to enable it."
             }
@@ -2507,6 +2523,7 @@ try {
         $observation = Resolve-ObservationOptions $operation
         $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app (Resolve-TextLimit $operation.text_limit) ([int]$operation.max_tree_nodes) ([int]$operation.max_tree_depth) $observation.include_ax $observation.include_screenshot ([long]$operation.window_id)) }
     } else {
+        $foregroundBefore = Get-ForegroundHandle
         # Act on the window the caller observed (window_id), not whichever window of the app is now on top.
         $process = if ([long]$operation.window_id -gt 0) { Resolve-WindowById $operation.app ([long]$operation.window_id) } else { Resolve-App $operation.app }
         Assert-AppNotRefused $process
@@ -2709,6 +2726,8 @@ try {
                 $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
             }
         }
+        $foregroundNote = Get-ForegroundTakenNote $foregroundBefore $process
+        if ($foregroundNote) { Add-ActionNote $foregroundNote }
         if ($script:ActionNotes.Count -gt 0) { $response | Add-Member -NotePropertyName notice -NotePropertyValue ($script:ActionNotes -join "`n") }
     }
 } catch {
