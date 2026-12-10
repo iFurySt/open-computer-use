@@ -323,8 +323,9 @@ public struct LockedUseBrokerCoordinator: Sendable {
     public mutating func disconnected(_ context: Context) throws {
         if context.id == unshieldedDiagnostic?.owner.id { unshieldedDiagnostic?.cancel() }
         registry.revoke(connectionID: context.id)
-        if isOwner(context), let owner { try apply(machine.end(owner: owner, reason: .disconnected)) }
-        else if isGuardian(context) || isWatchdog(context) || (context.id == pluginID && !everGranted), let owner {
+        guard let owner = machine.owner else { return }
+        if isOwner(context) { try apply(machine.end(owner: owner, reason: .disconnected)) }
+        else if isGuardian(context) || isWatchdog(context) || (context.id == pluginID && !everGranted) {
             try apply(machine.end(owner: owner, reason: .guardLost))
         }
     }
@@ -422,6 +423,11 @@ public struct LockedUseBrokerCoordinator: Sendable {
         if isOwner(context) { effects = agentEffects; agentEffects.removeAll() }
         if isGuardian(context) {
             effects = guardianEffects; guardianEffects.removeAll()
+            // A previous release reply may have been lost on the socket. Only
+            // replay this idempotent command on an authenticated recovery hello.
+            if releaseSent, message.operation == .guardianRecoveryHello {
+                effects.append("releaseGuards")
+            }
             if effects.contains("releaseGuards") { releaseSent = true }
         }
         if isWatchdog(context), releaseSent || guardianGone && guardianEffects.contains("releaseGuards") {
