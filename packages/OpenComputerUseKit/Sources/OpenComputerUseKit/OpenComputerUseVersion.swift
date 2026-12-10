@@ -1,6 +1,6 @@
 import Foundation
 
-public let openComputerUseVersion = "1.1.6"
+public let openComputerUseVersion = "1.1.7"
 
 public func resolvedOpenComputerUseVersion(bundle: Bundle = .main) -> String {
     if let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,

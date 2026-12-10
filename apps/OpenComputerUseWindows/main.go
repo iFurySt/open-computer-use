@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-var version = "1.1.6"
+var version = "1.1.7"
 
 var clickMethodValues = []string{"auto", "accessibility", "app_post", "sky_click", "global"}
 
