@@ -17,6 +17,7 @@ on:
       - 'scripts/tests/windows-popup-smoke.ps1'
       - 'scripts/tests/windows-text-smoke.ps1'
       - 'scripts/tests/windows-screen.test.ps1'
+      - 'scripts/tests/windows-approval-smoke.ps1'
       - 'scripts/tests/fixtures/WindowsTextFixture.ps1'
       - 'scripts/tests/fixtures/WindowsPopupFixture.ps1'
       - 'scripts/tests/windows-elevated-target.test.ps1'
@@ -38,6 +39,9 @@ jobs:
   windows-observation:
     runs-on: windows-2025
     timeout-minutes: 15
+    env:
+      # The scripted MCP clients cannot answer approval prompts; windows-approval-smoke.ps1 turns approvals back on.
+      OPEN_COMPUTER_USE_APP_APPROVALS: 'off'
     defaults:
       run:
         shell: pwsh
@@ -109,6 +113,8 @@ jobs:
         run: ./scripts/tests/windows-input-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: Real WPF popups and window targeting through MCP
         run: ./scripts/tests/windows-popup-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
+      - name: Real per-app approval prompts through MCP
+        run: ./scripts/tests/windows-approval-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: Real WPF text selection and editing chords through MCP
         run: ./scripts/tests/windows-text-smoke.ps1 -NativePath "$env:RUNNER_TEMP/ocu-observation.exe"
       - name: Production tree budget regression
