@@ -107,6 +107,8 @@ node ./scripts/validate-github-release-notes.mjs --tag v0.1.14
 
 ### 3. 本地验证版本源已经生效
 
+打包 Linux 和 Windows CLI 时，发布、常规 CI 与 Windows 观察工作流统一从仓库根目录的 `.go-version` 选择工具链。更新模块的 Go 最低版本时也要确认该工具链满足要求。发版前可用 `GOTOOLCHAIN=local` 运行两平台构建，避免本地自动下载不同工具链掩盖 CI 版本不兼容。
+
 至少跑这些步骤：
 
 ```bash

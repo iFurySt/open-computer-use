@@ -4,7 +4,7 @@
 
 ## 基础门禁
 
-`.github/workflows/ci.yml` 在每个 PR、main push 和手动触发时，用 ubuntu-24.04（Node 24、Go 1.26.1，与 Windows 观察 workflow 相同）运行 `scripts/ci.sh`：文档骨架、仓库卫生、Action SHA 固定、脚本语法、Node / Python 单测，以及 Linux / Windows runtime 的 `go test`。只需 `contents: read`，不发布制品。`scripts/check-repo-hygiene.sh` 只要求仓库里真实存在、真被用到的文件。
+`.github/workflows/ci.yml` 在每个 PR、main push 和手动触发时，用 ubuntu-24.04（Node 24、Go 版本由根目录的 `.go-version` 指定，与发布和 Windows 观察 workflow 共用）运行 `scripts/ci.sh`：文档骨架、仓库卫生、Action SHA 固定、脚本语法、Node / Python 单测，以及 Linux / Windows runtime 的 `go test`。只需 `contents: read`，不发布制品。`scripts/check-repo-hygiene.sh` 只要求仓库里真实存在、真被用到的文件。
 
 ## 当前 release 入口
 
