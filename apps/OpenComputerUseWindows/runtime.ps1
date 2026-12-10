@@ -21,8 +21,9 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClientsideProviders
 
-Add-Type -TypeDefinition @"
+Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -362,9 +363,24 @@ public static class OCUWin32 {
         }
     }
 }
-"@
 
-$BM_CLICK = 0x00F5
+// The managed UI Automation client loads its providers for Win32 controls (Edit, Button, ComboBox, list views...)
+// on first use, but that load fails when the caller is PowerShell's dynamic code, and every such control then shows
+// as a bare pane without patterns. Registering the same providers through the public API from compiled code works.
+public static class OCUAutomationProviders {
+    public static bool Register() {
+        try {
+            System.Windows.Automation.ClientSettings.RegisterClientSideProviders(
+                UIAutomationClientsideProviders.UIAutomationClientSideProviders.ClientSideProviderDescriptionTable);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+}
+"@
+[void][OCUAutomationProviders]::Register()
+
 $WM_SETTEXT = 0x000C
 $WM_MOUSEMOVE = 0x0200
 $WM_MOUSEHOVER = 0x02A1
@@ -383,6 +399,7 @@ $EM_SETSEL = 0x00B1
 $EM_REPLACESEL = 0x00C2
 $EM_CANUNDO = 0x00C6
 $EM_SCROLLCARET = 0x00B7
+$BM_CLICK = 0x00F5
 $WM_CUT = 0x0300
 $WM_COPY = 0x0301
 $WM_PASTE = 0x0302
@@ -1121,11 +1138,19 @@ function Resolve-App([string]$query, [switch]$NoLaunch, [switch]$SkipModal) {
     }
     $windows = @(Get-AppWindows)
     $pidValue = 0
-    $isPid = [int]::TryParse($normalized, [ref]$pidValue)
+    $wideNumber = [long]0
+    $isPid = [int]::TryParse($normalized, [ref]$pidValue) -or [long]::TryParse($normalized, [ref]$wideNumber)
     $match = $null
     # A numeric PID is an identity, never a fallback title or executable name.
     if ($isPid) {
         $match = $windows | Where-Object { $_.Id -eq $pidValue } | Select-Object -First 1
+        if ($null -eq $match) {
+            # A process whose only windows are owned dialogs (a browser's file dialog), or a window_id from
+            # list_windows given as the app.
+            $long = [long]0; [void][long]::TryParse($normalized, [ref]$long)
+            $allWindows = @(Get-AppWindows -IncludeOwned)
+            $match = @($allWindows | Where-Object { $_.Id -eq $pidValue -and $_.Enabled }) + @($allWindows | Where-Object { [long]$_.MainWindowHandle -eq $long }) | Select-Object -First 1
+        }
         if ($null -eq $match) { throw "appNotFound(`"$query`")" }
     } else {
         $match = Get-TaskbarWindows $windows | Where-Object { $_.TaskbarName -ieq $normalized } | Select-Object -First 1
@@ -2236,6 +2261,16 @@ function Invoke-PreferredClick($element) {
     if ($null -ne $toggle) {
         Invoke-VerifiedToggle $toggle
         return $true
+    }
+    # A Win32 button that UI Automation shows without a pattern, such as the split Open button of a file dialog.
+    $handle = Get-NativeWindowHandle $element
+    if ($handle -ne [IntPtr]::Zero) {
+        $className = [OCUWin32]::ClassName($handle)
+        if ($className -match '(^|\.)BUTTON(\.|$)' -and [OCUWin32]::IsWindowEnabled($handle)) {
+            if (-not [OCUWin32]::PostMessage($handle, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "PostMessage BM_CLICK delivery failed." }
+            Add-ActionNote "click: sent BM_CLICK to the $className window, which has no UI Automation pattern."
+            return $true
+        }
     }
     return $false
 }

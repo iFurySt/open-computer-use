@@ -93,3 +93,39 @@ func TestHoverTargetsAnElementOrScreenshotPoint(t *testing.T) {
 		t.Fatal("hover without a target was accepted")
 	}
 }
+
+func TestReturnStateFalseLeavesOutTheTree(t *testing.T) {
+	svc := newService()
+	svc.runBridge = func(request psRequest) (*psResponse, error) {
+		snapshot := fixtureSnapshot()
+		snapshot.TreeLines = []string{"\t0 window fixture"}
+		notice := ""
+		if request.Tool == "click" {
+			notice = "click: sent BM_CLICK to the Button window"
+		}
+		return &psResponse{OK: true, Notice: notice, Snapshot: snapshot}, nil
+	}
+	svc.callTool("get_app_state", map[string]any{"app": "fixture"})
+	result := svc.callTool("click", map[string]any{"app": "fixture", "element_index": "0", "return_state": false})
+	text := result.Content[0].Text
+	if result.IsError || len(result.Content) != 1 || strings.Contains(text, "App=") || !strings.HasPrefix(text, "click: sent BM_CLICK") || !strings.Contains(text, "return_state=false") {
+		t.Fatalf("return_state=false: %#v", result)
+	}
+	if svc.currentSnapshot("fixture") == nil {
+		t.Fatal("the state was not kept for element indexes")
+	}
+	if result := svc.callTool("click", map[string]any{"app": "fixture", "element_index": "0", "return_state": "no"}); !result.IsError {
+		t.Fatal("a non-boolean return_state was accepted")
+	}
+	full := svc.callTool("press_key", map[string]any{"app": "fixture", "key": "Return"})
+	if !strings.Contains(full.Content[0].Text, "On screen at 0,0 400x300") {
+		t.Fatalf("the state does not say where the window is: %s", full.Content[0].Text)
+	}
+	properties := findToolDefinition(t, "click").InputSchema["properties"].(map[string]any)
+	if _, ok := properties["return_state"]; !ok {
+		t.Fatal("click has no return_state")
+	}
+	if _, ok := findToolDefinition(t, "get_app_state").InputSchema["properties"].(map[string]any)["return_state"]; ok {
+		t.Fatal("get_app_state has return_state")
+	}
+}

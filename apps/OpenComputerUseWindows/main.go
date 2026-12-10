@@ -38,7 +38,7 @@ const (
 //go:embed runtime.ps1
 var windowsRuntimeScript string
 
-const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, hover, perform_secondary_action, scroll, drag, type_text, press_key, select_text, set_value, perform_actions, screenshot, and zoom. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows returns JSON for the selected app's visible windows with their window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window. perform_actions runs several actions in one call, all against the last get_app_state. screenshot shows the whole screen or one monitor, with terminals, password managers, Windows Security and sign-in prompts blacked out, and zoom shows part of it in detail; their coordinates are for looking only. The first time get_app_state observes an app, the user is asked to allow it for the session, always, or deny it; terminals, password managers, Windows Security and sign-in prompts are always refused. A refusal returns nothing from the app: ask the user instead of retrying.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
+const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, hover, perform_secondary_action, scroll, drag, type_text, press_key, select_text, set_value, perform_actions, screenshot, and zoom. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows returns JSON for the selected app's visible windows with their window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. A window_id can also be passed as app. When the app's window is disabled behind a dialog, get_app_state and actions go to that dialog, even one another process shows for it (a browser's file dialog). Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window. perform_actions runs several actions in one call, all against the last get_app_state. screenshot shows the whole screen or one monitor, with terminals, password managers, Windows Security and sign-in prompts blacked out, and zoom shows part of it in detail; their coordinates are for looking only. Action tools take return_state=false to leave out the state after acting; element indexes stay current. The first time get_app_state observes an app, the user is asked to allow it for the session, always, or deny it; terminals, password managers, Windows Security and sign-in prompts are always refused. A refusal returns nothing from the app: ask the user instead of retrying.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key uses window messages sent to the control that has keyboard focus. Window messages cannot carry modifier keys, so auto press_key carries out ctrl+a, ctrl+c, ctrl+x, ctrl+v and ctrl+z as the editing commands they stand for, says what it did, and refuses other key combinations. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -128,6 +128,9 @@ func (s *appSnapshot) renderedText() string {
 	lines := []string{
 		fmt.Sprintf("App=%s (pid %d)", appRef, s.App.PID),
 		fmt.Sprintf("Window: %q, App: %s.", title, s.App.Name),
+	}
+	if s.WindowBounds != nil {
+		lines = append(lines, fmt.Sprintf("On screen at %.0f,%.0f %.0fx%.0f; element frames and screenshot coordinates are relative to its top-left corner.", s.WindowBounds.X, s.WindowBounds.Y, s.WindowBounds.Width, s.WindowBounds.Height))
 	}
 	lines = append(lines, s.TreeLines...)
 	if s.ScreenshotOmitted {
@@ -285,6 +288,17 @@ func newService() *service {
 }
 
 func (s *service) callTool(name string, args map[string]any) toolCallResult {
+	if containsString(stateReturningActions, name) {
+		returnState, err := optionalBool(args, "return_state")
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		if returnState != nil && !*returnState {
+			delete(args, "return_state")
+			return withoutState(s.callTool(name, args))
+		}
+		delete(args, "return_state")
+	}
 	switch name {
 	case "list_apps":
 		return s.listApps()
@@ -404,6 +418,28 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 	default:
 		return textResult(fmt.Sprintf("unsupportedTool(%q)", name), true)
 	}
+}
+
+// stateReturningActions return the app's state after acting; return_state=false leaves it out.
+var stateReturningActions = []string{"click", "hover", "perform_secondary_action", "scroll", "drag", "type_text", "press_key", "set_value", "select_text", "perform_actions"}
+
+// withoutState keeps what the action did and drops the tree and screenshot, which stay cached for element indexes.
+func withoutState(result toolCallResult) toolCallResult {
+	if result.IsError || len(result.Content) == 0 {
+		return result
+	}
+	text := result.Content[0].Text
+	if index := strings.Index(text, "\nApp="); index >= 0 {
+		text = text[:index]
+	} else if strings.HasPrefix(text, "App=") {
+		text = ""
+	}
+	text = strings.TrimSpace(text)
+	if text != "" {
+		text += "\n"
+	}
+	text += "Done. The state was observed but not returned (return_state=false); element indexes are current. Run get_app_state to see it."
+	return textResult(text, false)
 }
 
 func (s *service) listApps() toolCallResult {
@@ -1108,6 +1144,16 @@ func globalPointerFallbacksEnabled() bool {
 }
 
 func toolDefinitions() []toolDefinition {
+	tools := baseToolDefinitions()
+	for _, tool := range tools {
+		if containsString(stateReturningActions, tool.Name) {
+			tool.InputSchema["properties"].(map[string]any)["return_state"] = map[string]any{"type": "boolean", "default": true, "description": "Return the app's state after acting. False returns only what was done; the state is still observed, so element indexes stay current."}
+		}
+	}
+	return tools
+}
+
+func baseToolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "click",
