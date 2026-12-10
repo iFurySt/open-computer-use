@@ -104,6 +104,38 @@ final class LockedUseIncidentReplayTests: XCTestCase {
         }
     }
 
+    func testRecoveryHelloRedeliversLostReleaseOnlyToOriginalGuardian() throws {
+        var r = try Replay()
+        // Broker produced this reply, but the transport lost it before the
+        // Guardian could confirm quiescence or acknowledge its own release.
+        let lost = try r.report(r.locked, 31.8, stopped: true)
+        XCTAssertEqual(lost.effects, ["releaseGuards"])
+        XCTAssertNoThrow(try r.broker.disconnected(r.guardian))
+        let hello = LockedUseIPCMessage(operation: .guardianRecoveryHello, leaseID: r.lease)
+        let other = LockedUseBrokerCoordinator.Context(id: UUID(), role: .guardian, userID: 501, auditSessionID: 42)
+        XCTAssertThrowsError(try r.send(hello, other, 32))
+        XCTAssertThrowsError(try r.send(.init(operation: .guardianRecoveryHello, leaseID: UUID()), r.guardian, 32.1))
+        // Losing the handshake reply as well must not consume the release.
+        XCTAssertEqual(try r.send(hello, r.guardian, 32.2).effects, ["releaseGuards"])
+        XCTAssertEqual(try r.poll(r.locked, 32.25), [])
+        let recovered = try r.send(hello, r.guardian, 32.3)
+        XCTAssertEqual(recovered.effects, ["releaseGuards"])
+        if recovered.effects.contains("releaseGuards") {
+            r.policy.confirmQuiescence()
+            _ = r.policy.stop(.stopRequested, now: 32.3)
+        }
+        XCTAssertEqual(try r.report(r.locked, 32.4, stopped: true).effects, [])
+        XCTAssertFalse(r.broker.isFullyReleased)
+        XCTAssertThrowsError(try r.send(.init(operation: .begin, session: r.locked), r.agent, 32.5))
+        XCTAssertEqual(try r.poll(r.locked, 32.55), [.releaseShield])
+        XCTAssertEqual(try r.poll(r.unlocked, 32.58), [])
+        _ = try r.send(.init(operation: .guardianReleased, leaseID: r.lease), r.guardian, 32.6)
+        XCTAssertThrowsError(try r.send(hello, r.guardian, 32.7))
+        XCTAssertFalse(r.broker.isFullyReleased)
+        _ = try r.send(.init(operation: .watchdogReleased, leaseID: r.lease), r.watchdog, 32.8)
+        XCTAssertTrue(r.broker.isFullyReleased)
+    }
+
     @MainActor
     func testReconnectConsumesReleaseBeforeNextReport() async throws {
         var r = try Replay()
