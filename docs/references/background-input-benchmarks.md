@@ -1,5 +1,7 @@
 # Background input benchmarks (macOS)
 
+> Agent display results below describe the archived implementation. Current builds only use existing displays.
+
 Measured numbers for the background paths in this repo: `sky_click`, `key_method=sky_key`,
 `get_app_state` snapshots, the occlusion keep-alive, and `window_placement=agent_display`.
 Every number below comes from a test that is in the repo and can be re-run with the commands at
@@ -205,11 +207,9 @@ OPEN_COMPUTER_USE_RUN_SKY_KEY_LIVE_TEST=1 swift test --filter SkyKeyboardLiveTes
 OPEN_COMPUTER_USE_RUN_SKY_CLICK_LIVE_TEST=1 swift test --filter SkyClickLiveTests
 OPEN_COMPUTER_USE_RUN_OCCLUSION_LIVE_TEST=1 swift test --filter OcclusionKeepAliveLiveTests
 OPEN_COMPUTER_USE_RUN_CROSS_SPACE_LIVE_TEST=1 swift test --filter CrossSpaceLiveTests      # needs a second Desktop
-OPEN_COMPUTER_USE_RUN_AGENT_DISPLAY_LIVE_TEST=1 swift test --filter AgentDisplayLiveTests
 
 # app survey (types into real apps; run only when nobody is using the Mac)
 OPEN_COMPUTER_USE_RUN_APP_MATRIX=1 swift test --filter AppMatrixLiveTests
-OPEN_COMPUTER_USE_RUN_APP_MATRIX=1 OPEN_COMPUTER_USE_APP_MATRIX_PARK=1 swift test --filter AppMatrixLiveTests
 
 # per-phase timings on any command
 OPEN_COMPUTER_USE_DEBUG_TIMING=1 open-computer-use call get_app_state --args '{"app":"Google Chrome"}'

@@ -29,23 +29,7 @@ public struct ToolDefinition: @unchecked Sendable {
 }
 
 public enum ToolDefinitions {
-    public static var all: [ToolDefinition] {
-        configured(virtualDisplayEnabled: VirtualDisplayConfig.current.enabled)
-    }
-
-    static func configured(virtualDisplayEnabled: Bool) -> [ToolDefinition] {
-        guard !virtualDisplayEnabled else { return definitions }
-        return definitions.map { tool in
-            guard tool.name == "get_app_state" else { return tool }
-            var schema = tool.inputSchema
-            var properties = schema["properties"] as? [String: Any] ?? [:]
-            properties.removeValue(forKey: "window_placement")
-            schema["properties"] = properties
-            return ToolDefinition(name: tool.name, description: tool.description, annotations: tool.annotations, inputSchema: schema)
-        }
-    }
-
-    private static let definitions: [ToolDefinition] = [
+    public static let all: [ToolDefinition] = [
         ToolDefinition(
             name: "click",
             description: "Click an element by index or pixel coordinates from screenshot. This tool is part of plugin `Computer Use`.",
@@ -116,10 +100,6 @@ public enum ToolDefinitions {
                     "text_limit": textLimitProperty(description: "Maximum text characters to return. Use \"max\" for full text. Defaults to 500."),
                     "max_tree_nodes": positiveIntegerProperty(description: "Maximum accessibility tree nodes to render. Defaults to 1200."),
                     "max_tree_depth": positiveIntegerProperty(description: "Maximum accessibility tree depth to render. Defaults to 64."),
-                    "window_placement": stringProperty(
-                        description: "keep (default) leaves the window where it is. agent_display (macOS) parks the app's window on an invisible display owned by the agent so a covered or other-Space window renders, exposes its full tree and accepts input without touching the user's Space, focus or pointer; the window disappears from the user's desktop until restore or process exit. restore puts it back.",
-                        enumValues: WindowPlacement.allCases.map(\.rawValue)
-                    ),
                     "window_id": positiveIntegerProperty(description: "Read this window (a window_id from list_windows) instead of the app's key window, without activating or raising it. Later actions and their results stay on this window until get_app_state is called without window_id or the window closes. Keyboard input still goes to the app's focused window unless key_method is sky_key."),
                 ],
                 required: ["app"]

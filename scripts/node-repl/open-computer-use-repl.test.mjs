@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { JsonLinePeer, PersistentJavaScriptSession, WorkerJavaScriptSession, parseListApps, toolDefinitions, computerUseGuidance, virtualDisplayEnabled } from "./open-computer-use-repl.mjs";
+import { JsonLinePeer, PersistentJavaScriptSession, WorkerJavaScriptSession, parseListApps, toolDefinitions, computerUseGuidance } from "./open-computer-use-repl.mjs";
 
 function textResult(text, isError = false, image) {
   const content = [{ type: "text", text }];
@@ -139,20 +139,13 @@ for (const Session of [PersistentJavaScriptSession, WorkerJavaScriptSession]) {
 }
 
 test("app-bound API forwards explicitly enabled background-operation options", async t => {
-  const previous = process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED;
-  process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED = "true";
-  t.after(() => {
-    if (previous === undefined) delete process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED;
-    else process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED = previous;
-  });
-  if (process.platform !== "darwin") { t.skip("virtual displays are macOS-only"); return; }
   const native = mockNative();
   const session = new PersistentJavaScriptSession({ native });
   const result = await session.run(`
     var backgroundApp = await cua.getApp("Text");
-    await backgroundApp.getAXState({ emit: false, textLimit: "max", maxTreeNodes: 42, maxTreeDepth: 7, windowPlacement: "agent_display" });
+    await backgroundApp.getAXState({ emit: false, textLimit: "max", maxTreeNodes: 42, maxTreeDepth: 7 });
     await backgroundApp.getScreenshot({ emit: false, windowPlacement: "keep" });
-    await backgroundApp.getAXStateAndScreenshot({ emit: false, windowPlacement: "restore" });
+    await backgroundApp.getAXStateAndScreenshot({ emit: false });
     await backgroundApp.typeText("hello", { keyMethod: "sky_key" });
     await backgroundApp.pressKey("cmd+a", { keyMethod: "sky_key" });
     await backgroundApp.pressKey("ctrl+a", { keyMethod: "global" });
@@ -166,16 +159,15 @@ test("app-bound API forwards explicitly enabled background-operation options", a
       text_limit: "max",
       max_tree_nodes: 42,
       max_tree_depth: 7,
-      window_placement: "agent_display",
     },
   });
   assert.deepEqual(native.calls[2], {
     name: "get_app_state",
-    arguments: { app: "Text", window_placement: "keep", text_limit: 1 },
+    arguments: { app: "Text", text_limit: 1 },
   });
   assert.deepEqual(native.calls[3], {
     name: "get_app_state",
-    arguments: { app: "Text", window_placement: "restore" },
+    arguments: { app: "Text" },
   });
   assert.deepEqual(native.calls[4], {
     name: "type_text",
@@ -458,21 +450,9 @@ for (const Session of [PersistentJavaScriptSession, WorkerJavaScriptSession]) {
 }
 
 
-test("virtual display guidance follows explicit host configuration", () => {
-  const env = { OPEN_COMPUTER_USE_CONFIG_FILE: "/nonexistent/ocu-test-config.json" };
-  assert.equal(virtualDisplayEnabled(env, "darwin"), false);
-  assert.doesNotMatch(computerUseGuidance(env, "darwin"), /windowPlacement/);
-  const enabled = { ...env, OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "true" };
-  assert.match(computerUseGuidance(enabled, "darwin"), /windowPlacement/);
-  assert.equal(virtualDisplayEnabled({ ...enabled, OPEN_COMPUTER_USE_CONFIG_FILE: "relative" }, "darwin"), true);
-  assert.equal(virtualDisplayEnabled({ ...enabled, OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "1" }, "darwin"), false);
-  assert.doesNotMatch(computerUseGuidance(enabled, "linux"), /windowPlacement/);
-  assert.doesNotMatch(computerUseGuidance(enabled, "win32"), /windowPlacement/);
-});
-
-test("disabled virtual displays reject stale JS options before native dispatch", async t => {
+test("retired virtual displays reject stale JS options before native dispatch", async t => {
   const previous = process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED;
-  process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED = "false";
+  process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED = "true";
   t.after(() => {
     if (previous === undefined) delete process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED;
     else process.env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED = previous;
@@ -484,9 +464,10 @@ test("disabled virtual displays reject stale JS options before native dispatch",
     await app.getAXState({ windowPlacement: "agent_display" });
   `);
   assert.equal(result.isError, true);
-  assert.match(result.content.at(-1).text, /disabled by virtualDisplay.enabled/);
+  assert.match(result.content.at(-1).text, /no longer supported/);
   assert.equal(native.calls.length, 0);
   const restored = await session.run('await app.getAXState({ windowPlacement: "restore", emit: false });');
-  assert.equal(restored.isError, false);
-  assert.equal(native.calls.at(-1).arguments.window_placement, "restore");
+  assert.equal(restored.isError, true);
+  assert.equal(native.calls.length, 0);
+  assert.doesNotMatch(computerUseGuidance(), /windowPlacement/);
 });

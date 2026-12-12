@@ -2165,26 +2165,15 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertFalse(appHasLazyWebAccessibility(bundleURL: nil))
     }
 
-    func testWindowPlacementParsingAndAgentDisplayGeometry() throws {
-        XCTAssertEqual(try parseWindowPlacement(nil), .keep)
-        XCTAssertEqual(try parseWindowPlacement(" Agent_Display "), .agentDisplay)
-        XCTAssertEqual(try parseWindowPlacement("restore"), .restore)
-        XCTAssertThrowsError(try parseWindowPlacement("park")) { error in
-            XCTAssertEqual(
-                (error as? ComputerUseError)?.errorDescription,
-                "Invalid window_placement 'park'. Expected one of: keep, agent_display, restore"
-            )
-        }
-
-        let display = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
-        XCTAssertEqual(agentDisplayPlacement(windowSize: CGSize(width: 600, height: 420), displayBounds: display), CGPoint(x: 1552, y: 40))
-        let huge = agentDisplayPlacement(windowSize: CGSize(width: 4000, height: 3000), displayBounds: display)
-        XCTAssertEqual(huge, CGPoint(x: 1512, y: 0), "oversized windows are pinned to the display origin")
-        XCTAssertTrue(display.contains(huge))
-        for name in ["get_app_state"] {
-            let tool = ToolDefinitions.configured(virtualDisplayEnabled: true).first { $0.name == name }
-            let properties = tool?.inputSchema["properties"] as? [String: Any]
-            XCTAssertEqual((properties?["window_placement"] as? [String: Any])?["enum"] as? [String], ["keep", "agent_display", "restore"])
+    func testRetiredWindowPlacementFailsBeforeAppLookup() throws {
+        let tool = try XCTUnwrap(ToolDefinitions.all.first { $0.name == "get_app_state" })
+        let properties = try XCTUnwrap(tool.inputSchema["properties"] as? [String: Any])
+        XCTAssertNil(properties["window_placement"])
+        let dispatcher = ComputerUseToolDispatcher()
+        for placement in ["agent_display", "restore"] {
+            XCTAssertThrowsError(try dispatcher.callTool(name: "get_app_state", arguments: ["app": "does-not-exist", "window_placement": placement])) {
+                XCTAssertEqual(($0 as? ComputerUseError)?.errorDescription, "window_placement is no longer supported")
+            }
         }
     }
 
@@ -2203,50 +2192,6 @@ final class OpenComputerUseKitTests: XCTestCase {
             0.0075,
             accuracy: 0.000_001
         )
-    }
-
-    func testAgentDisplayRestoreGeometryUsesATolerance() {
-        let original = CGPoint(x: 200, y: 300)
-        XCTAssertTrue(AgentDisplay.isRestored(frame: CGRect(x: 200.5, y: 299.5, width: 600, height: 420), to: original))
-        XCTAssertFalse(AgentDisplay.isRestored(frame: CGRect(x: 202, y: 300, width: 600, height: 420), to: original))
-    }
-
-    func testAgentDisplayGoesPastTheRightmostUserDisplayOnlyWhenTheirsMoved() {
-        let builtIn = CGRect(x: 0, y: 0, width: 1512, height: 982)
-        let external = CGRect(x: 1512, y: -200, width: 2560, height: 1440)
-        // macOS put the agent display right of the built-in and pushed the external one past it.
-        let pushed = external.offsetBy(dx: 1920, dy: 0)
-        XCTAssertEqual(agentDisplayOrigin(displaysBefore: [builtIn, external], displaysNow: [builtIn, pushed]), CGPoint(x: 4072, y: -200))
-        // The rightmost display is the one with the rightmost edge.
-        let left = CGRect(x: -2560, y: 0, width: 2560, height: 1440)
-        XCTAssertEqual(agentDisplayOrigin(displaysBefore: [left, builtIn], displaysNow: [left.offsetBy(dx: 0, dy: 100), builtIn]), CGPoint(x: 1512, y: 0))
-        // Nothing moved, as with a single display: the arrangement is left alone.
-        XCTAssertNil(agentDisplayOrigin(displaysBefore: [builtIn], displaysNow: [builtIn]))
-        XCTAssertNil(agentDisplayOrigin(displaysBefore: [builtIn, external], displaysNow: [builtIn, external]))
-        XCTAssertNil(agentDisplayOrigin(displaysBefore: [], displaysNow: []))
-    }
-
-    func testWindowsMacOSMovesOntoANewAgentDisplayGoBackWhereTheyWere() {
-        let display = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
-        let builtIn = CGRect(x: 0, y: 0, width: 1512, height: 982)
-        let before: [CGWindowID: CGRect] = [
-            1: CGRect(x: 300, y: 268, width: 360, height: 232),
-            2: CGRect(x: 720, y: 268, width: 360, height: 232),
-            3: CGRect(x: 1400, y: 100, width: 400, height: 300),
-            4: CGRect(x: 100, y: 100, width: 200, height: 200),
-            5: CGRect(x: -1272, y: 268, width: 360, height: 232),
-            6: CGRect(x: 1400, y: 500, width: 400, height: 300),
-        ]
-        let now: [CGWindowID: CGRect] = [
-            1: CGRect(x: 1552, y: 40, width: 360, height: 232), // remembered on the agent display
-            2: before[2]!, // stayed
-            3: CGRect(x: 1552, y: 40, width: 400, height: 300), // hung past the edge, where macOS leaves a window it took off the last agent display: pulled onto the built-in
-            // 4 closed meanwhile
-            5: CGRect(x: 1552, y: 40, width: 360, height: 232), // read mid Space switch: no place to return to
-            6: before[6]!, // reaches into the display's area but was not moved
-        ]
-        XCTAssertEqual(windowsMovedOntoAgentDisplay(display, userDisplays: [builtIn], before: before, now: now), [1: CGPoint(x: 300, y: 268), 3: CGPoint(x: 1112, y: 100)])
-        XCTAssertEqual(windowsMovedOntoAgentDisplay(display, userDisplays: [builtIn], before: before, now: before), [:])
     }
 
     func testOcclusionKeepAliveRestoresPriorStateAndCanRetryFailures() {

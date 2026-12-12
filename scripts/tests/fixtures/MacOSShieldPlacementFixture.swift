@@ -43,28 +43,9 @@ struct ShieldPlacementFixture {
             print(String(data: try! JSONSerialization.data(withJSONObject: inventory, options: .sortedKeys), encoding: .utf8)!)
             return
         }
-        var handle: UnsafeMutableRawPointer?
         let surface = DisplayShieldSurface()
         var exitCode: Int32 = 0
         do {
-            if CommandLine.arguments.contains("--virtual-display") {
-                let id = ocu_virtual_display_create("OCU Shield Placement Test", 1920, 1080, 60, &handle)
-                guard id != 0, handle != nil else { throw GuardianError.message("Cannot create virtual display") }
-                settle(1)
-                var config: CGDisplayConfigRef?
-                guard CGBeginDisplayConfiguration(&config) == .success, let config else {
-                    throw GuardianError.message("Cannot begin virtual display placement")
-                }
-                let width = Int32(CGDisplayBounds(id).width)
-                guard width > 0, CGConfigureDisplayOrigin(config, id, -width, 0) == .success else {
-                    CGCancelDisplayConfiguration(config)
-                    throw GuardianError.message("Cannot place test virtual display")
-                }
-                guard CGCompleteDisplayConfiguration(config, .forSession) == .success else {
-                    throw GuardianError.message("Cannot apply test virtual display placement")
-                }
-                settle(1)
-            }
             guard NSScreen.screens.count >= 2 else { throw GuardianError.message("At least two screens required") }
             try surface.coverDisplays(message: "OCU shield placement test — closes automatically")
             defer { surface.close() }
@@ -77,7 +58,7 @@ struct ShieldPlacementFixture {
                 settle(0.05)
             }
             let result: [String: Any] = ["samples": PlacementEvidence.samples, "coverageFailures": failures,
-                                        "displayCount": surface.count, "virtualDisplay": handle != nil,
+                                        "displayCount": surface.count,
                                         "lockRequested": false, "unlockRequested": false]
             print(String(data: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), encoding: .utf8)!)
             guard failures.isEmpty else { throw GuardianError.message("Production coverage check failed") }
@@ -86,9 +67,6 @@ struct ShieldPlacementFixture {
             exitCode = 1
         }
         surface.close()
-        if let handle { ocu_virtual_display_destroy(handle); settle(1) }
-        // WindowServer/AppKit may retain the virtual display until this process exits.
-        // The runner verifies the original display inventory in a fresh process.
         exit(exitCode)
     }
 }

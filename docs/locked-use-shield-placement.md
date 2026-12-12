@@ -27,15 +27,13 @@
 ```sh
 # 当前代码：初始位置与最终覆盖都必须正确。
 python3 scripts/tests/macos-shield-placement-smoke.py
-python3 scripts/tests/macos-shield-placement-smoke.py --virtual-display
 
 # PR 合并前的 main：必须观察到副屏初始化偏移，随后覆盖通过。
 python3 scripts/tests/macos-shield-placement-smoke.py --baseline-ref 7c40742
-python3 scripts/tests/macos-shield-placement-smoke.py --baseline-ref 7c40742 --virtual-display
 
 swift test
 ```
 
-脚本编译所选版本的生产 `DisplayShieldSurface`、`ShieldAppearance` 和几何代码，只去除包导入并插入只读采样；不会替换定位或覆盖算法。分别记录初始化、`setFrame` 后和显示后位置，再连续运行生产覆盖检查。虚拟屏使用仓库现有 shim，仅移动测试自有显示器，不保存永久排列；退出后复核清理。
+脚本编译所选版本的生产 `DisplayShieldSurface`、`ShieldAppearance` 和几何代码，只去除包导入并插入只读采样；不会替换定位或覆盖算法。分别记录初始化、`setFrame` 后和显示后位置，再连续运行生产覆盖检查。当前脚本只检查已有屏幕。上文虚拟屏数据是历史记录。
 
 四组真实测试通过。Swift 全量 444 项、9 项跳过、0 失败。这里验证窗口几何和覆盖，不覆盖系统认证、锁屏动画、显示器热插拔或后台 Guardian 重连。采样也会改变微小时序，不能用本机未出现最终失败来否定报告者的问题。

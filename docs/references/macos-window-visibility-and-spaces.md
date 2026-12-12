@@ -35,18 +35,6 @@ app 自己不会“知道”被遮挡；它只会收到 WindowServer 的 occlusi
 3. Chromium 系 app 第一次走 tree 若没有 `AXWebArea`，在窗口可见时最多重走 3 秒；窗口被遮挡则在 tree 末尾追加说明，不等待、不激活。
 4. `sky_click` / `sky_key` 只要求窗口仍属于目标进程且 app 未被隐藏，不再要求 on-screen。
 
-## 已经被遮挡的窗口：agent display（`window_placement=agent_display`）
-
-agent 第一次接触时就已经被遮挡或已在其他 Space 的 Chromium 窗口，没有 WindowServer 原语能在不显示的情况下把它“变可见”。macOS 自己的答案是 virtual display（`CGVirtualDisplay` 私有 ObjC 类，Screen Sharing 的 headless 会话就是这样做的）。本仓库把它做成 `get_app_state` 的显式 `window_placement=agent_display`：`AgentDisplay` 通过 `packages/OpenComputerUseVirtualDisplayShim`（ObjC，`NSClassFromString` 解析、无硬链接依赖）创建 1920×1080 的 agent 显示器，用 AX `kAXPosition` 把目标窗口的 frame 移进该显示器（不激活、不抬升），窗口随之落到该显示器的 Space 上并对其 app 真正可见；`window_placement=restore` 或进程退出时把窗口移回原位置，没有窗口停靠时销毁显示器。实机回归是 `AgentDisplayLiveTests`。spike 阶段的观察：
-
-- `CGVirtualDisplayDescriptor` → `-[CGVirtualDisplay initWithDescriptor:]` → `CGVirtualDisplaySettings`（`hiDPI`、`modes` = `-[CGVirtualDisplayMode initWithWidth:height:refreshRate:]`）→ `applySettings:` 返回 true，得到新的 `displayID`，`SLSCopyManagedDisplaySpaces` 立刻多出一个显示器和它自己的 Space；用户的 active Space、frontmost app、鼠标位置都不变。新显示器排在主屏右侧（bounds 从 x=1512 开始），鼠标理论上可以滑进去。
-- `SLSMoveWindowsToManagedSpace` 单独不能把窗口跨显示器移到那个 Space；先用 AX `kAXPosition` 把窗口 frame 移进 virtual display 的 bounds（不激活），再移 Space，`SLSCopySpacesForWindows` 就报告它在新 Space。
-- 一个此前被完全遮挡、页面 `hidden`、没有 `AXWebArea` 的 Chrome 窗口，放到 virtual display 上后页面立刻 `visible`；生产 `SnapshotBuilder` 返回网页内容与截图，`sky_click` / `sky_key` 正常；结束后把窗口移回原位置与原 Space，进程退出后显示器消失。
-- spike 里用 Swift KVC / IMP 直接驱动这些类会在 dealloc 崩溃；正式实现放在 ObjC shim 里，ARC 管理对象生命周期，`AgentDisplayLiveTests` 验证创建、停靠、点击输入、恢复与销毁全程无崩溃，显示器数量恢复。
-- 多显示器时 macOS 会把新显示器放在主屏旁边，并把用户的其他显示器挤开，agent 显示器夹在用户两块显示器之间，鼠标跨屏会穿过它。创建后若用户的显示器被移动过，`AgentDisplay` 把它们放回原位（`kCGConfigureForSession`），agent 显示器放到最右侧显示器的右边；用户显示器没动（单屏总是如此）时不改排列，镜像中的显示器不设 origin。热插拔、主屏、尺寸或镜像关系变化时跳过恢复，配置中途失败则取消整个事务。恢复系统移走的窗口前再次核对 PID、窗口 ID 与位置，并限制 AX 调用和总遍历时间。
-- agent 显示器每次的身份相同（vendor / product / serial 固定）。上一块 agent 显示器消失时还在它上面的窗口（进程被强杀、未恢复），macOS 会在下一块创建时把它移回去，用户屏幕上看不到。单屏实测可复现；现在创建后把这类窗口按创建前的位置移回，之后再创建 macOS 不再移动它。用户没在看的 Space 上的窗口（例如在全屏 app 后面）也会被移过去，所以创建前后读取全部 Space 的窗口。macOS 把从上一块 agent 显示器撤下的窗口放在主屏右边缘、大半伸出屏外，原位置会落进新 agent 显示器的区域；这类窗口拉回到它所在的用户显示器内。创建前 frame 不在任何用户显示器上的窗口（例如切换 Space 途中读到的偏移 frame）不移动。
-- 已知副作用：agent 显示器在最右侧显示器（单屏时为主屏）右边，鼠标可能从右边缘滑入；停靠期间窗口不在用户桌面上。所以它是显式 opt-in，不进入默认路径。
-
 ## 实测耗时（macOS 27.0，M 系列，2026-09-09）
 
 被完全遮挡的隔离 Chrome，50 轮，全部成功且每轮恰好一次点击，前台不变：
@@ -65,8 +53,6 @@ agent 第一次接触时就已经被遮挡或已在其他 Space 的 Chromium 窗
 - `sky_click` recipe 内部的间隔不能为 0：scale 0 时 30 轮点击全部失败并把后续按键也带坏，scale 0.05 起全部成功，默认取 0.2（primer 后 20 ms、renderer settle 20 ms）。
 - 所有间隔都是环境变量可调的校准旋钮（`OPEN_COMPUTER_USE_FOCUS_RECORD_SETTLE_MS`、`OPEN_COMPUTER_USE_SKY_CLICK_DELAY_SCALE`、`OPEN_COMPUTER_USE_TYPE_CHUNK_DELAY_MS`、`OPEN_COMPUTER_USE_PRESS_KEY_SETTLE_MS`、`OPEN_COMPUTER_USE_SKY_KEY_SETTLE_MS`、`OPEN_COMPUTER_USE_SKY_KEY_RELEASE_MS`）。当前默认依次为 10 ms、0.2、20 ms、100 ms、10 ms、10 ms。
 
-agent display：创建显示器约 330–350 ms，WindowServer 登记 Space 后就绪约 400–570 ms，停靠窗口约 140–230 ms，恢复约 260 ms（都是轮询到条件满足即返回）。
-
 窗口截图：主路径改为 `SLSHWCaptureWindowList(cid, &wid, 1, 0x800)`（WindowServer 直接读窗口 backing store，retina 分辨率，15–45 ms），ScreenCaptureKit 只做 fallback（90–155 ms）。ScreenCaptureKit 对处于非活动全屏 Space 的窗口返回 `-3811`，HW capture 对它们同样有效（实测 VS Code、Blender）。
 
 窗口绑定：AX root window 用 `_AXUIElementGetWindow` 直接绑定到 `CGWindowID`，tree、截图、元素坐标指向同一个窗口，无法精确匹配时拒绝生成可操作快照。app 的 focused window 是 sheet（打开 / 保存面板、“Leave site?”）时，root 就是这个 sheet：它挡住下面的窗口，有自己的 `CGWindowID`，而 Firefox 的窗口 `AXChildren` 不含 sheet。
@@ -79,14 +65,11 @@ agent display：创建显示器约 330–350 ms，WindowServer 登记 Space 后�
 - 输入验证：System Settings 搜索框（原生）与 Slack 的 “Find a conversation” 搜索框（Electron）都收到标记并可删除；Safari 的候选是 popover 子元素，坐标在主窗口之外，`sky_click` 按设计拒绝。
 - “cgWindowNotFound” 的行是没有窗口的 app（Notes、Mail、Excel、Activity Monitor 等只在后台运行），read-only policy 下不会去激活它们，这是预期结果。
 
-同一扫描加 `OPEN_COMPUTER_USE_APP_MATRIX_PARK=1`（agent display 模式）：把每个非全屏窗口停靠到 agent display，在那里 snapshot、点击、输入、清理，再移回原位。8 个 app（Zed、TextEdit、Safari、Alma、Slack、Chrome、System Settings、KiCad）全部：停靠后窗口位于 agent display、tree 与截图完整、`RESTORE back=true`（回到原坐标 2 px 内）；Slack 与 System Settings 在停靠状态下输入并清理成功，click+type 108–132 ms；前台 app、鼠标位置不变，结束后显示器消失。停靠耗时 520–910 ms（每个 app 都重新创建显示器；显示器已存在时约 150–230 ms），恢复 500–1150 ms（轮询窗口 frame 回到原位）。全屏 Space 里的窗口（VS Code、Blender）不能移动 frame，跳过。
-
 物理键盘路由：目标处于 synthetic key 状态时，HID 键盘事件仍然送到真实前台 app，不会进入目标窗口（`KeyRoutingExperiment` 实验，未入库）。
 
 ## 还没有解决的部分
 
 - `CrossSpaceLiveTests` 需要机器上有第二个 Desktop（Mission Control 里手动创建；`SLSSpaceCreate` 造的 Space 不是 managed Desktop，Dock 的 Mission Control AX tree 只在鼠标悬停时才暴露 Spaces bar）。测试通过 `SLSManagedDisplaySetCurrentSpace` 切到 Desktop 2 启动 Chrome 再切回来，因为窗口不能被第三方进程跨 Space 移动。
-- agent display 的鼠标滑入没有额外处理（显示器之间不能留空隙，只能把它放在用户显示器的最右边）；`SLSSpaceCreate` 类跨 Space 移动窗口的 API 对第三方进程无效，所以停靠只能靠移动 frame。
 
 ## 参考来源
 

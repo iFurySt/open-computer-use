@@ -3,7 +3,6 @@
 
 Compile production placement/coverage code, adding only passive observations.
 --baseline-ref builds that Git version and expects the secondary-screen init offset.
---virtual-display temporarily creates a test-owned screen to the left, then removes it.
 """
 import argparse
 import json
@@ -20,7 +19,6 @@ KIT = "packages/OpenComputerUseKit/Sources/OpenComputerUseKit/"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-ref")
-    parser.add_argument("--virtual-display", action="store_true")
     args = parser.parse_args()
 
     def source(path):
@@ -51,20 +49,15 @@ def main():
             target.write_text(code)
             files.append(str(target))
 
-        shim = ROOT / "packages/OpenComputerUseVirtualDisplayShim"
-        obj = temp / "shim.o"
-        subprocess.run(["xcrun", "clang", "-fobjc-arc", "-c", str(shim / "OpenComputerUseVirtualDisplayShim.m"),
-                        "-I", str(shim / "include"), "-o", str(obj)], check=True)
         binary = temp / "ShieldPlacementFixture"
         subprocess.run(["xcrun", "swiftc", "-parse-as-library", *files,
-                        str(ROOT / "scripts/tests/fixtures/MacOSShieldPlacementFixture.swift"), str(obj),
-                        "-import-objc-header", str(shim / "include/OpenComputerUseVirtualDisplayShim.h"),
+                        str(ROOT / "scripts/tests/fixtures/MacOSShieldPlacementFixture.swift"),
                         "-o", str(binary)], check=True)
         def inventory():
             return json.loads(subprocess.check_output([str(binary), "--inventory"], text=True, timeout=5))
 
         original_displays = inventory()
-        run = subprocess.run([str(binary), *(["--virtual-display"] if args.virtual_display else [])],
+        run = subprocess.run([str(binary)],
                              capture_output=True, text=True, timeout=30)
         print(run.stdout, end="")
         if run.stderr:
@@ -82,7 +75,7 @@ def main():
             assert any(not s["aligned"] for s in initialized), "Baseline did not reproduce the init offset"
         else:
             assert all(s["aligned"] for s in initialized), "New shields must start at the intended frame"
-        print("PASS: initialization observed; production WindowServer coverage stable; test displays removed.")
+        print("PASS: initialization observed; production WindowServer coverage and display layout stable.")
 
 
 if __name__ == "__main__":

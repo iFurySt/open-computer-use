@@ -84,10 +84,9 @@ The code-first surface also forwards macOS background-operation options:
 
 ```js
 var chrome = await cua.getApp("Google Chrome");
-await chrome.getAXState({ windowPlacement: "agent_display" });
+await chrome.getAXState();
 await chrome.typeText("hello", { keyMethod: "sky_key" });
 await chrome.pressKey("cmd+a", { keyMethod: "sky_key" });
-await chrome.getAXState({ windowPlacement: "restore" });
 ```
 
 Bindings persist across `js` calls until `js_reset`. See
@@ -280,27 +279,9 @@ open-computer-use call type_text --args '{"app":"Google Chrome","text":"hello","
 open-computer-use call press_key --args '{"app":"Google Chrome","key":"cmd+a","key_method":"sky_key"}'
 ```
 
-Covered windows and windows on other Spaces: `get_app_state` never activates or raises a window that is off-screen, and it pins the visibility of every window it captures while that window is unoccluded, so covering it or switching Spaces afterwards keeps Chromium/Electron content in the tree and screenshots live. If the tree ends with a note that the window is covered, the app had already hidden its content before the first snapshot. Either bring the window into view once and snapshot again, or park it on the agent's own invisible display:
+If Chromium or Electron hides web content while covered, bring the window into view once and call `get_app_state` again.
 
-```sh
-open-computer-use call --calls '[
-  {"tool":"get_app_state","args":{"app":"Google Chrome","window_placement":"agent_display"}},
-  {"tool":"get_app_state","args":{"app":"Google Chrome","window_placement":"restore"}}
-]'
-```
-
-Virtual displays are disabled by default. The host must explicitly set
-`virtualDisplay.enabled=true` with `ocu config`, or
-`OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED=true`, before using the examples above.
-While disabled, MCP omits `window_placement`, JS guidance omits `windowPlacement`,
-and stale `agent_display` calls fail before creating a display. The agent must not
-enable this setting on the user's behalf without their request: it adds a system
-monitor and can change the user's display arrangement. Existing `restore` and
-turn/connection cleanup remain available when disabled.
-
-`agent_display` moves the window's frame onto a virtual display the user never sees (macOS only): the app renders it, exposes its full tree and accepts `sky_click` / `sky_key`, while the user's Space, focus and pointer stay untouched. The window is gone from the user's desktop until `restore`, the assistant turn ends, the MCP/REPL connection closes, or the runtime exits, so treat it as a deliberate, temporary step. `restore` restores every window parked by the runtime for that app. Keep park/action/restore calls in one `js`, REPL, MCP, or `call --calls` session; a one-shot CLI connection restores its background state when it closes. `sky_click` and `sky_key` accept covered and other-Space windows.
-
-If the target window sits outside every active display (for example at the old coordinates of a disconnected monitor), `get_app_state` inserts a `--- display note ---` block after the `Window:` line with the window frame. The accessibility tree may be sparse. Move the window onto an active display before relying on element frames, or use `window_placement=agent_display` if the host has enabled virtual displays. The agent display counts as an active display.
+When a window is outside all active displays, the snapshot includes a display note. Move it onto an active display before relying on element frames.
 
 `sky_key` types into whatever element the target window has focused, so click or AX-focus the field first. It fails closed for hidden apps (`cmd+h`), stale window ids, and missing private symbols; Windows and Linux return an unsupported error.
 

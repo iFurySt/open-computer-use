@@ -69,6 +69,10 @@ public final class ComputerUseToolDispatcher {
             )
             return .text(try renderedQueryMatches(matches))
         case "get_app_state":
+            if let placement = arguments["window_placement"],
+               (placement as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "keep" {
+                throw ComputerUseError.message("window_placement is no longer supported")
+            }
             return try service.getAppState(
                 app: requireString("app", in: arguments),
                 textLimit: try optionalTextLimit("text_limit", in: arguments) ?? .defaults,
@@ -76,7 +80,6 @@ public final class ComputerUseToolDispatcher {
                     maxNodeCount: try optionalPositiveInt("max_tree_nodes", in: arguments),
                     maxDepth: try optionalPositiveInt("max_tree_depth", in: arguments)
                 ),
-                windowPlacement: try parseWindowPlacement(optionalString("window_placement", in: arguments)),
                 observation: SnapshotObservationOptions(
                     includeAX: try strictObservationBool("include_ax", in: arguments),
                     includeScreenshot: try strictObservationBool("include_screenshot", in: arguments)
