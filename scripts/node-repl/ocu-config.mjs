@@ -127,7 +127,7 @@ export function configCommand(argv, env = process.env) {
 function validateKey(key) { if (!settings[key]) throw new Error(`Unknown setting: ${key}`); }
 export const configHelp = `Usage: ocu config [list [--json] | path | get KEY | set KEY VALUE | reset KEY]
 power.keepAwake: prevent idle sleep while MCP runs (all platforms, default false). Restart MCP after changes.
-power.preventLidSleep: request lid protection at MCP startup (default false). Windows requires Do nothing on AC and battery.
+power.preventLidSleep: request lid protection at MCP startup (default false). Windows may activate a temporary power plan until the last client exits.
 Screenshot settings (macOS): ${Object.keys(settings).filter(key => key.startsWith("image.")).join(", ")}
 image.maxLongEdgePixels: maximum long edge in pixels (null disables).
 image.scaleDownAfterMaxSize: true resizes oversized images; false omits them.

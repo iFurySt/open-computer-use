@@ -97,7 +97,7 @@ Run `ocu keep-awake --seconds 3600` in a separate terminal for one hour. Omit `-
 
 This is off by default. The screen can still lock or turn off. Closing the lid, low battery, or system policy can still put the computer to sleep. Linux requires systemd-logind and may also block manual suspend while the request is active. This feature cannot wake a sleeping computer.
 
-Lid protection is opt-in. Run `ocu keep-awake --prevent-lid-sleep --seconds 3600` or set both `power.keepAwake` and `power.preventLidSleep` to `true` and restart MCP. macOS support is experimental, Linux needs logind, and Windows only checks the existing lid policy. Read the [platform limits](docs/configuration.md#keep-running-with-the-lid-closed-optional) and stop protection before packing the laptop.
+Lid protection is opt-in. Run `ocu keep-awake --prevent-lid-sleep --seconds 3600` or set both `power.keepAwake` and `power.preventLidSleep` to `true` and restart MCP. macOS support is experimental, Linux needs logind, and Windows uses a temporary power plan when needed. Read the [platform limits](docs/configuration.md#keep-running-with-the-lid-closed-optional) and stop protection before packing the laptop.
 
 ### Skill
 

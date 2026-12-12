@@ -47,7 +47,7 @@ For one session run `ocu keep-awake --prevent-lid-sleep --seconds 3600`. Without
 
 - **macOS (experimental)**. Start with the lid open and end any active Amphetamine session. OCU uses a low-level macOS lid control without sudo. It declines the first request if it detects disabled lid sleep, an active Amphetamine assertion or no usable lid. Avoid running other lid utilities concurrently. OS updates or switching power sources may invalidate the request. Releasing the last request with the lid closed can put the Mac to sleep immediately.
 - **Linux**. The `handle-lid-switch` inhibitor prevents systemd-logind from handling the lid. The desktop may handle locking or suspend independently. Lock the screen manually if needed.
-- **Windows**. At startup OCU checks that the active plan's “When I close the lid” action is “Do nothing” for both battery and plugged-in power. It leaves the plan unchanged. Policy, later plan changes and firmware can still affect behavior.
+- **Windows**. If both lid actions already say “Do nothing”, OCU keeps the active plan. Otherwise it duplicates the plan, sets both lid actions to “Do nothing” on the copy and activates it. Instances under the same user share the copy. The last exit restores the original and removes the copy. Selecting a different plan takes precedence. Avoid renaming or editing the temporary plan. After a power loss, recovery may wait until the next native `mcp`, `keep-awake` or `doctor` launch. OCU reports policy errors without requesting elevation.
 
 A failed request stops CLI or MCP startup with an error. Successful requests do not guarantee desktop access after lid closure or wake a sleeping computer.
 
@@ -79,7 +79,7 @@ You can use `open-computer-use` in place of `ocu`.
 | Setting | Default | Description | Example command |
 | --- | --- | --- | --- |
 | `power.keepAwake` | `false` | Prevent idle sleep while MCP runs. Restart the server to apply. | `ocu config set power.keepAwake true` |
-| `power.preventLidSleep` | `false` | Request lid protection. Windows only checks the power plan. | `ocu config set power.preventLidSleep true` |
+| `power.preventLidSleep` | `false` | Request lid protection. Windows uses a temporary power plan if needed. | `ocu config set power.preventLidSleep true` |
 | `image.format` | `png` | Output format: `png`, `jpg` or `webp`. WebP is lossless. | `ocu config set image.format webp` |
 | `image.jpegQuality` | `0.8` | JPG quality, from `0` to `1`. Only affects JPG. | `ocu config set image.jpegQuality 0.9` |
 | `image.maxLongEdgePixels` | `1280` | Maximum long edge in pixels. Integer `1–16384`; `null` disables the limit. | `ocu config set image.maxLongEdgePixels 1920` |

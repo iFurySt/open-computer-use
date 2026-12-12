@@ -99,4 +99,11 @@ Installer removal leaves StagedPlugins to authd. Installation waits only for an 
 
 - macOS 在机盖打开且没有其他合盖工具会话时运行 `swift build --product OpenComputerUse && OPEN_COMPUTER_USE_TEST_LID_SLEEP=1 python3 scripts/tests/macos-lid-sleep-smoke.py`。该测试会短时调用真实合盖控制接口，验证并发持有、SIGKILL、SIGTERM、MCP EOF、超时及守护进程故障。只检查请求、进程和锁的生命周期，不自动合盖。内核的合盖控制位与 pmset 的 SleepDisabled 不同，不能用后者验证合盖结果。
 - 若进程与守护进程同时被强杀，或有其他工具并发更改共享位，可能无法恢复预期行为。保持机盖打开，停止其他合盖工具和 OCU 实例，关闭配置，必要时重启 Mac。避免合盖运行时放入包内。
-- Linux 在 `systemd-inhibit --list` 中检查 `handle-lid-switch`，并检查桌面自己的合盖策略。Windows 用 `powercfg /qh SCHEME_CURRENT SUB_BUTTONS` 检查两种电源下的合盖动作，OCU 只读取启动时的电源计划。
+- Linux 在 `systemd-inhibit --list` 中检查 `handle-lid-switch`，并检查桌面自己的合盖策略。Windows 用 `powercfg /getactivescheme` 和 `powercfg /qh SCHEME_CURRENT SUB_BUTTONS` 检查当前计划和两种电源下的合盖动作。
+
+#### Windows 临时计划恢复
+
+- 启动时记录原计划和副本 GUID，恢复文件为 `%LOCALAPPDATA%/OpenComputerUse/Power/session.json`。用户手动选了其他计划时保留选择。若副本名称与标记不匹配、记录损坏或系统拒绝恢复，停止清理并在 stderr 提示。临时计划上的其他编辑不会合并到原计划。
+- 主进程意外结束时守护进程根据管道 EOF 释放。守护进程意外结束时客户端尝试恢复。两者同时被终止、重启或断电时，下一次原生 `mcp`、`keep-awake` 或 `doctor` 会在没有持有者时重试。创建副本到恢复记录落盘之间的中断可能留下未激活副本。组策略、计划切换和 OEM 软件可能影响合盖行为。
+- 恢复异常时先退出所有持有者，执行 `ocu doctor` 重试，检查 `powercfg /list` 和当前计划。若原计划已不存在或恢复失败，在控制面板选择需要的计划后重试。不要删除无法确认归属的计划。
+- 在隔离的 Windows 账户下，设置 `OPEN_COMPUTER_USE_TEST_LID_SLEEP=1` 后在 `apps/OpenComputerUseWindows` 运行 `go test -run TestWindowsLidGuardRoundTrip -v`。该测试也在 GitHub 托管的 Windows runner 上运行，启动两个 CLI 并强制结束，检查活动计划和恢复记录。设备无合盖设置时跳过。不会实际合盖。

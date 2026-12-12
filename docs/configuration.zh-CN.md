@@ -47,7 +47,7 @@ ocu config set power.preventLidSleep true
 
 - **macOS（实验性）**。首次申请时打开机盖，先结束 Amphetamine 等工具的保活会话。OCU 使用 macOS 底层合盖接口，无需 sudo。已检测到合盖睡眠被禁用、存在活跃的 Amphetamine 断言或没有可用机盖时拒绝接管。请勿并用其他合盖工具。系统更新或切换电源可能让请求失效。退出最后一个持有进程后，若仍合盖，系统可能立即睡眠。
 - **Linux**。通过 systemd-logind 的 `handle-lid-switch` 锁阻止 logind 处理合盖。桌面环境仍可能自行处理合盖，包含锁屏和挂起。合盖前按需手动锁屏。
-- **Windows**。仅在启动时检查当前电源计划中“关闭盖子时”接通电源和使用电池两项是否均为“不采取任何操作”。不修改电源计划。检查失败会提示原因并退出。管理员策略、之后的计划变更和设备固件仍可影响结果。
+- **Windows**。如果当前计划接电和电池两项合盖动作均为“不采取任何操作”，直接沿用。否则 OCU 复制当前电源计划，只在副本中将两项设为“不采取任何操作”并切换到副本。同一用户的实例共享该副本，最后一个退出时恢复原计划并删除副本。期间主动切换到其他计划会保留你的选择。请勿重命名或编辑临时计划。若突然断电，恢复可能推迟到下一次运行原生 `mcp`、`keep-awake` 或 `doctor`。系统或组策略拒绝时会报错，不自动提权。
 
 请求失败时命令或 MCP 启动失败。请求成功不保证合盖后的桌面可用，也不会唤醒已睡眠的设备。
 
@@ -79,7 +79,7 @@ ocu config path
 | 配置项 | 默认值 | 说明 | 命令示例 |
 | --- | --- | --- | --- |
 | `power.keepAwake` | `false` | 在 MCP 进程运行期间防止空闲睡眠。重启服务后生效。 | `ocu config set power.keepAwake true` |
-| `power.preventLidSleep` | `false` | 请求合盖保护。Windows 仅检查电源计划。 | `ocu config set power.preventLidSleep true` |
+| `power.preventLidSleep` | `false` | 请求合盖保护。Windows 按需启用临时电源计划。 | `ocu config set power.preventLidSleep true` |
 | `image.format` | `png` | 输出格式，可选 `png`、`jpg`、`webp`。WebP 为无损编码。 | `ocu config set image.format webp` |
 | `image.jpegQuality` | `0.8` | JPG 质量，范围 `0–1`，只影响 JPG。 | `ocu config set image.jpegQuality 0.9` |
 | `image.maxLongEdgePixels` | `1280` | 图片长边上限，单位像素，范围 `1–16384`，整数。设为 `null` 关闭限制。 | `ocu config set image.maxLongEdgePixels 1920` |

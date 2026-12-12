@@ -29,7 +29,7 @@ Equivalent JSON shape:
 
 For optional idle sleep prevention, run `ocu keep-awake --seconds 3600` in a separate terminal or run `ocu config set power.keepAwake true` and restart MCP. The server environment variable `OPEN_COMPUTER_USE_KEEP_AWAKE` overrides the saved value with `1` or `0`. The MCP request lasts for the entire native MCP process, including idle time between tasks. It leaves screen locking and display sleep alone. Lid closure may still cause sleep. On Linux, the logind sleep inhibitor can also block manual suspend.
 
-Lid protection requires a separate opt-in. Use `ocu keep-awake --prevent-lid-sleep --seconds 3600` for a temporary session. For MCP, set `power.preventLidSleep` and `power.keepAwake` to true and restart. macOS uses an experimental shared system lid setting. End other lid sessions first. Linux inhibits logind lid handling. Windows checks that both lid actions already do nothing. Stop protection before carrying the laptop in a bag.
+Lid protection requires a separate opt-in. Use `ocu keep-awake --prevent-lid-sleep --seconds 3600` for a temporary session. For MCP, set `power.preventLidSleep` and `power.keepAwake` to true and restart. macOS uses an experimental shared system lid setting. End other lid sessions first. Linux inhibits logind lid handling. Windows temporarily activates a copy of the current power plan if either lid action requires a change. The last exit restores the original unless the user switched plans. Stop protection before carrying the laptop in a bag.
 
 The MCP server exposes:
 
