@@ -786,6 +786,9 @@ public final class ComputerUseService {
         )
 
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+        if clickMethod != .global {
+            try requireNoUnexposedBlockingModal(snapshot)
+        }
         let button = MouseButtonKind(rawValue: mouseButton.lowercased()) ?? .left
         // 上一次 click 若在附说明前抛错，说明不能带到这一次。
         pendingClickDeliveryNote = nil
@@ -960,6 +963,7 @@ public final class ComputerUseService {
 
     public func performSecondaryAction(app query: String, elementIndex: String, action: String) throws -> ToolCallResult {
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+        try requireNoUnexposedBlockingModal(snapshot)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
 
         if snapshot.mode == .fixture {
@@ -1016,6 +1020,7 @@ public final class ComputerUseService {
 
         if let elementIndex {
             let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+            try requireNoUnexposedBlockingModal(snapshot)
             let record = try lookupElement(snapshot: snapshot, index: elementIndex)
 
             if snapshot.mode == .fixture {
@@ -1057,6 +1062,7 @@ public final class ComputerUseService {
         }
 
         let snapshot = try currentSnapshot(for: query)
+        try requireNoUnexposedBlockingModal(snapshot)
         let windowExtent = snapshot.windowBounds.map { isHorizontal ? $0.width : $0.height }
         if let x, let y {
             guard snapshot.observation.includeScreenshot else {
@@ -1103,6 +1109,7 @@ public final class ComputerUseService {
 
     public func drag(app query: String, fromX: Double, fromY: Double, toX: Double, toY: Double) throws -> ToolCallResult {
         let snapshot = try currentSnapshot(for: query)
+        try requireNoUnexposedBlockingModal(snapshot)
         guard snapshot.observation.includeScreenshot else {
             throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
         }
@@ -1128,6 +1135,7 @@ public final class ComputerUseService {
 
     public func typeText(app query: String, text: String, keyMethod: KeyMethod = .auto) throws -> ToolCallResult {
         let snapshot = try currentSnapshot(for: query)
+        try requireNoUnexposedBlockingModal(snapshot)
         if snapshot.mode == .fixture {
             try requireAutoKeyMethodForFixture(keyMethod)
             try FixtureBridge.post(FixtureCommand(kind: "type_text", identifier: "fixture-input", value: text))
@@ -1148,7 +1156,7 @@ public final class ComputerUseService {
 
         // The focus now, not at the snapshot's read: a key since then (⌘S opening a save sheet,
         // ⌘L) moves it, and text meant for the sheet went into the document under it.
-        guard let focused = Self.focusedElement(pid: snapshot.app.pid) else {
+        guard let focused = Self.focusedElement(pid: snapshot.inputPID) else {
             throw ComputerUseError.stateUnavailable("type_text could not read the app's current focused element. Focus a text entry area and try again.")
         }
         try requireBoundKeyboardFocus(snapshot)
@@ -1157,7 +1165,7 @@ public final class ComputerUseService {
                 throw ComputerUseError.stateUnavailable("The focused element belongs to another window. Focus the observed window or use key_method 'sky_key'.")
             }
         }
-        if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.app.pid) {
+        if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.inputPID) {
             pauseBeforeReadBack(0.1)
             return try actionResult(for: query)
         }
@@ -1166,8 +1174,8 @@ public final class ComputerUseService {
             throw ComputerUseError.stateUnavailable("type_text requires a focused editable text element. Click a text entry area first, or use set_value on a settable text element.")
         }
 
-        try requireCurrentTextFocus(focused, pid: snapshot.app.pid)
-        try InputSimulation.typeText(text, pid: snapshot.app.pid)
+        try requireCurrentTextFocus(focused, pid: snapshot.inputPID)
+        try InputSimulation.typeText(text, pid: snapshot.inputPID)
         return try actionResult(for: query)
     }
 
@@ -1182,6 +1190,7 @@ public final class ComputerUseService {
 
     public func pressKey(app query: String, key: String, keyMethod: KeyMethod = .auto) throws -> ToolCallResult {
         let snapshot = try currentSnapshot(for: query)
+        try requireNoUnexposedBlockingModal(snapshot)
         if snapshot.mode == .fixture {
             try requireAutoKeyMethodForFixture(keyMethod)
             try FixtureBridge.post(FixtureCommand(kind: "press_key", identifier: "fixture-key-capture", value: key))
@@ -1199,14 +1208,27 @@ public final class ComputerUseService {
         }
 
         try requireBoundKeyboardFocus(snapshot)
-        try InputSimulation.pressKey(key, pid: snapshot.app.pid)
+        try InputSimulation.pressKey(key, pid: snapshot.inputPID)
         return try actionResult(for: query)
+    }
+
+    private func requireNoUnexposedBlockingModal(_ snapshot: AppSnapshot) throws {
+        guard let modal = snapshot.blockingModal, let targetWindowID = snapshot.targetWindowID else {
+            return
+        }
+        let windowsAbove = CGWindowListCopyWindowInfo(
+            [.optionOnScreenAboveWindow, .excludeDesktopElements],
+            targetWindowID
+        ) as? [[String: Any]] ?? []
+        if isBlockingModalStillActive(modal, windowsAbove: windowsAbove) {
+            throw ComputerUseError.stateUnavailable(blockingModalActionRefusalMessage(for: modal))
+        }
     }
 
     private func requireBoundKeyboardFocus(_ snapshot: AppSnapshot) throws {
         guard snapshot.windowBound else { return }
         guard let target = snapshot.targetWindowID,
-              SnapshotBuilder.focusedWindowID(pid: snapshot.app.pid) == target else {
+              SnapshotBuilder.focusedWindowID(pid: snapshot.inputPID) == target else {
             throw ComputerUseError.stateUnavailable("The observed window does not hold keyboard focus. Focus it or use key_method 'sky_key'.")
         }
     }
@@ -1226,11 +1248,12 @@ public final class ComputerUseService {
             )
         }
 
-        return SkyKeyboardTarget(windowID: windowID, pid: snapshot.app.pid)
+        return SkyKeyboardTarget(windowID: windowID, pid: snapshot.inputPID)
     }
 
     public func setValue(app query: String, elementIndex: String, value: String) throws -> ToolCallResult {
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+        try requireNoUnexposedBlockingModal(snapshot)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
 
         if snapshot.mode == .fixture {
@@ -1292,6 +1315,7 @@ public final class ComputerUseService {
         selection: TextSelectionMode
     ) throws -> ToolCallResult {
         let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+        try requireNoUnexposedBlockingModal(snapshot)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
 
         if snapshot.mode == .fixture {
@@ -2003,7 +2027,7 @@ public final class ComputerUseService {
 
     /// `point` is a window point (the space of `ElementRecord.localFrame`), not a screenshot pixel.
     private func hitTestElement(at point: CGPoint, in snapshot: AppSnapshot) throws -> ElementRecord? {
-        let appElement = AXUIElementCreateApplication(snapshot.app.pid)
+        let appElement = AXUIElementCreateApplication(snapshot.inputPID)
         let globalPoint = try windowPointToGlobalPoint(snapshot: snapshot, point: point)
         var hitElement: AXUIElement?
         let result = AXUIElementCopyElementAtPosition(appElement, Float(globalPoint.x), Float(globalPoint.y), &hitElement)
@@ -2713,7 +2737,7 @@ public final class ComputerUseService {
             return
         }
 
-        try InputSimulation.scrollTargeted(at: eventPoint, direction: direction, pages: pages, mode: scrollMode, viewportExtent: viewportExtent, pid: snapshot.app.pid)
+        try InputSimulation.scrollTargeted(at: eventPoint, direction: direction, pages: pages, mode: scrollMode, viewportExtent: viewportExtent, pid: snapshot.inputPID)
     }
 
     private func performDragEvent(
@@ -2739,7 +2763,7 @@ public final class ComputerUseService {
             InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
             try InputSimulation.dragGlobally(from: eventStart, to: eventEnd)
         case .appPost:
-            try InputSimulation.dragTargeted(from: eventStart, to: eventEnd, pid: snapshot.app.pid)
+            try InputSimulation.dragTargeted(from: eventStart, to: eventEnd, pid: snapshot.inputPID)
         }
 
         return path
@@ -2773,7 +2797,7 @@ public final class ComputerUseService {
                 at: eventPoint,
                 button: button,
                 clickCount: clickCount,
-                pid: snapshot.app.pid
+                pid: snapshot.inputPID
             )
             return
         } catch {
@@ -2806,7 +2830,7 @@ public final class ComputerUseService {
                 at: eventPoint,
                 button: button,
                 clickCount: clickCount,
-                pid: snapshot.app.pid
+                pid: snapshot.inputPID
             )
         case .skyClick:
             guard let windowBounds = snapshot.windowBounds, let windowID = snapshot.targetWindowID else {
@@ -2821,7 +2845,7 @@ public final class ComputerUseService {
                 windowBounds: windowBounds,
                 windowID: windowID,
                 clickCount: clickCount,
-                pid: snapshot.app.pid
+                pid: snapshot.inputPID
             )
         case .global:
             guard globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) else {

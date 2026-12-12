@@ -156,6 +156,14 @@ public struct AppSnapshot {
     /// Explains when the window frame is outside every active display. Nil when
     /// the window is visible, or when the display list is unavailable.
     var displayNote: String? = nil
+    /// Explains when an unexposed native modal sheet or XPC Open/Save panel
+    /// blocks the observed window.
+    var modalOverlayNote: String? = nil
+    var blockingModal: BlockingModalOverlay? = nil
+    /// Process receiving input when a snapshot was promoted to an XPC panel
+    /// (such as `com.apple.appkit.xpc.openAndSavePanelService`).
+    var inputPIDOverride: pid_t? = nil
+    var inputPID: pid_t { inputPIDOverride ?? app.pid }
     var windowBound = false
 
     public var renderedText: String {
@@ -172,6 +180,11 @@ public struct AppSnapshot {
         if let displayNote {
             lines.append("")
             lines.append(displayNote)
+            lines.append("")
+        }
+        if let modalOverlayNote {
+            lines.append("")
+            lines.append(modalOverlayNote)
             lines.append("")
         }
         lines.append(contentsOf: treeLines)
@@ -244,11 +257,20 @@ enum SnapshotBuilder {
         rootWindow = resolvedFocusedWindow
 
         var windowTitle = stringValue(of: rootWindow, attribute: kAXTitleAttribute)
+        let allowForeignExactOwner = windowID == nil && isOpenSavePanelServiceOwner(
+            bundleIdentifier: app.bundleIdentifier,
+            ownerName: app.name
+        )
         // Bind the AX window to its CGWindowID directly when the SPI allows it, so
         // the tree, the capture and every element frame refer to the same window;
         // the title/area heuristics remain the fallback.
         var windowCapture = TimingLog.measure("snapshot.window_capture") {
-            WindowCapture.resolve(for: app.pid, exactWindowID: windowID ?? SkyLightSPI.shared.windowID(for: rootWindow), capture: observation.includeScreenshot)
+            WindowCapture.resolve(
+                for: app.pid,
+                exactWindowID: windowID ?? SkyLightSPI.shared.windowID(for: rootWindow),
+                capture: observation.includeScreenshot,
+                allowForeignOwner: allowForeignExactOwner
+            )
                 ?? (windowID != nil ? nil : WindowCapture.resolve(for: app.pid, titleHint: windowTitle, capture: observation.includeScreenshot))
         }
         if windowID == nil, windowCapture == nil,
@@ -258,40 +280,102 @@ enum SnapshotBuilder {
             if let recoveredWindow = preferredFocusedWindow(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide) {
                 rootWindow = recoveredWindow
                 windowTitle = stringValue(of: recoveredWindow, attribute: kAXTitleAttribute)
-                windowCapture = WindowCapture.resolve(for: app.pid, exactWindowID: SkyLightSPI.shared.windowID(for: recoveredWindow), capture: observation.includeScreenshot)
+                windowCapture = WindowCapture.resolve(
+                    for: app.pid,
+                    exactWindowID: SkyLightSPI.shared.windowID(for: recoveredWindow),
+                    capture: observation.includeScreenshot,
+                    allowForeignOwner: allowForeignExactOwner
+                )
                     ?? WindowCapture.resolve(for: app.pid, titleHint: windowTitle, capture: observation.includeScreenshot)
             }
         }
 
-        guard let windowCapture else {
+        guard var resolvedCapture = windowCapture else {
             throw ComputerUseError.stateUnavailable(computerUseNoWindowFoundMessage)
         }
 
+        var effectiveAppElement = appElement
+        var effectivePID = app.pid
+        var inputPIDOverride: pid_t? = nil
+        var blockingModal: BlockingModalOverlay? = nil
+        var modalOverlayNote: String? = nil
+
+        if windowID == nil {
+            let windowsAbove = CGWindowListCopyWindowInfo(
+                [.optionOnScreenAboveWindow, .excludeDesktopElements],
+                resolvedCapture.windowID
+            ) as? [[String: Any]] ?? []
+            if let modal = findBlockingModalWindow(
+                aboveWindowID: resolvedCapture.windowID,
+                windowBounds: resolvedCapture.bounds,
+                targetLayer: resolvedCapture.layer,
+                appPID: app.pid,
+                windowsAbove: windowsAbove,
+                bundleIdentifierForPID: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+            ) {
+                var promotedToPanel = false
+                if modal.isOpenSavePanelService {
+                    let panelAppElement = AXUIElementCreateApplication(modal.ownerPID)
+                    if let panelWindow = preferredFocusedWindow(
+                        appElement: panelAppElement,
+                        appPID: modal.ownerPID,
+                        focusedApplication: focusedApplication,
+                        systemWide: systemWide
+                    ),
+                       let panelCapture = WindowCapture.resolve(
+                        for: modal.ownerPID,
+                        exactWindowID: modal.windowID,
+                        capture: observation.includeScreenshot,
+                        allowForeignOwner: true
+                       )
+                    {
+                        rootWindow = panelWindow
+                        windowTitle = stringValue(of: panelWindow, attribute: kAXTitleAttribute) ?? modal.ownerName
+                        resolvedCapture = panelCapture
+                        effectiveAppElement = panelAppElement
+                        effectivePID = modal.ownerPID
+                        inputPIDOverride = modal.ownerPID
+                        promotedToPanel = true
+                    }
+                }
+                if !promotedToPanel {
+                    blockingModal = modal
+                    modalOverlayNote = blockingModalSnapshotNote(for: modal)
+                }
+            }
+        }
+
         let displayNote = windowDisplayNote(
-            windowBounds: windowCapture.bounds,
+            windowBounds: resolvedCapture.bounds,
             activeDisplayBounds: WindowCaptureGeometry.activeDisplayBounds()
         )
 
-        return buildAccessibilitySnapshot(
+        var snapshot = buildAccessibilitySnapshot(
             app: app,
-            appElement: appElement,
+            appElement: effectiveAppElement,
+            effectivePID: effectivePID,
             rootElement: rootWindow,
             windowTitle: windowTitle,
-            windowCapture: windowCapture,
+            windowCapture: resolvedCapture,
             focusedApplication: focusedApplication,
             systemWide: systemWide,
             textLimit: textLimit,
             treeLimits: treeLimits,
-            lazyWebAccessibility: lazyWebAccessibility,
+            lazyWebAccessibility: lazyWebAccessibility && inputPIDOverride == nil,
             observation: observation,
             displayNote: displayNote,
             windowBound: windowID != nil
         )
+        snapshot.inputPIDOverride = inputPIDOverride
+        snapshot.blockingModal = blockingModal
+        snapshot.modalOverlayNote = modalOverlayNote
+        return snapshot
     }
 
     private static func buildAccessibilitySnapshot(
         app: RunningAppDescriptor,
         appElement: AXUIElement,
+        effectivePID: pid_t,
         rootElement: AXUIElement,
         windowTitle: String?,
         windowCapture: WindowCapture,
@@ -316,7 +400,7 @@ enum SnapshotBuilder {
                                windowElement: rootElement, elements: [:], screenshotNote: screenshot.note,
                                observation: observation, displayNote: displayNote, windowBound: windowBound)
         }
-        var focusedElement = preferredFocusedElement(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
+        var focusedElement = preferredFocusedElement(appElement: appElement, appPID: effectivePID, focusedApplication: focusedApplication, systemWide: systemWide)
         // A window read by id need not be the key window; focus held in another window is not its
         // focus, so type_text cannot write into that other window.
         if windowBound, let element = focusedElement, !belongsToWindow(element, window: rootElement) {
@@ -465,15 +549,36 @@ enum SnapshotBuilder {
     }
 
     private static func preferredFocusedWindow(appElement: AXUIElement, appPID: pid_t, focusedApplication: AXUIElement?, systemWide: AXUIElement) -> AXUIElement? {
+        let resolved: AXUIElement?
         if let focusedApplication, pid(of: focusedApplication) == appPID {
-            return usableWindowElement(from: copyElement(systemWide, attribute: kAXFocusedWindowAttribute))
+            resolved = usableWindowElement(from: copyElement(systemWide, attribute: kAXFocusedWindowAttribute))
                 ?? usableWindowElement(from: copyElement(focusedApplication, attribute: kAXFocusedWindowAttribute))
                 ?? firstWindow(for: focusedApplication)
                 ?? usableWindowElement(from: copyElement(appElement, attribute: kAXFocusedWindowAttribute))
                 ?? firstWindow(for: appElement)
+        } else {
+            resolved = usableWindowElement(from: copyElement(appElement, attribute: kAXFocusedWindowAttribute)) ?? firstWindow(for: appElement)
         }
+        guard let resolved else { return nil }
+        return attachedSheet(of: resolved) ?? resolved
+    }
 
-        return usableWindowElement(from: copyElement(appElement, attribute: kAXFocusedWindowAttribute)) ?? firstWindow(for: appElement)
+    /// Promotes a window to an attached modal `AXSheet` (including nested sheets such
+    /// as Open Panel -> Go to Folder) when the host app keeps `AXFocusedWindow` on the
+    /// underlying document window.
+    private static func attachedSheet(of window: AXUIElement, maxDepth: Int = 4) -> AXUIElement? {
+        var current = window
+        var found: AXUIElement? = nil
+        for _ in 0..<maxDepth {
+            let sheet = (copyArray(current, attribute: "AXSheets") ?? [])
+                .first(where: { isUsableWindowElement($0) && stringValue(of: $0, attribute: kAXRoleAttribute) == kAXSheetRole as String })
+                ?? (copyArray(current, attribute: kAXChildrenAttribute) ?? [])
+                .first(where: { isUsableWindowElement($0) && stringValue(of: $0, attribute: kAXRoleAttribute) == kAXSheetRole as String })
+            guard let sheet, !CFEqual(sheet, current) else { break }
+            found = sheet
+            current = sheet
+        }
+        return found
     }
 
     private static func usableWindowElement(from element: AXUIElement?) -> AXUIElement? {
@@ -584,7 +689,7 @@ private struct WindowCapture {
     var imageConfig = ImageCaptureConfig.defaults
 
     /// Exact binding: the window the AX tree was walked from.
-    static func resolve(for pid: pid_t, exactWindowID: CGWindowID?, capture: Bool = true) -> WindowCapture? {
+    static func resolve(for pid: pid_t, exactWindowID: CGWindowID?, capture: Bool = true, allowForeignOwner: Bool = false) -> WindowCapture? {
         guard let exactWindowID,
               let infoList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]
         else {
@@ -593,7 +698,7 @@ private struct WindowCapture {
         for info in infoList {
             guard
                 let number = info[kCGWindowNumber as String] as? NSNumber, number.uint32Value == exactWindowID,
-                let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid,
+                let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, allowForeignOwner || ownerPID == pid,
                 let layer = info[kCGWindowLayer as String] as? Int,
                 let boundsDictionary = info[kCGWindowBounds as String] as? NSDictionary,
                 let bounds = CGRect(dictionaryRepresentation: boundsDictionary), WindowCaptureGeometry.isValid(bounds)
@@ -2653,9 +2758,13 @@ extension SnapshotBuilder {
 
     private static func windowElement(for windowID: CGWindowID, appElement: AXUIElement) -> AXUIElement? {
         let isWindow = { SkyLightSPI.shared.windowID(for: $0) == windowID }
-        // AXWindows leaves sheets out; a sheet is found as the focused window.
-        return copyArray(appElement, attribute: kAXWindowsAttribute)?.first(where: isWindow)
-            ?? copyElement(appElement, attribute: kAXFocusedWindowAttribute).flatMap { isWindow($0) ? $0 : nil }
+        // AXWindows leaves sheets out; check attached sheets and the focused window too.
+        let windows = copyArray(appElement, attribute: kAXWindowsAttribute) ?? []
+        if let direct = windows.first(where: isWindow) { return direct }
+        for window in windows {
+            if let sheet = attachedSheet(of: window), isWindow(sheet) { return sheet }
+        }
+        return copyElement(appElement, attribute: kAXFocusedWindowAttribute).flatMap { isWindow($0) ? $0 : nil }
     }
 
     // Attributes read for every visited node, in one batched IPC call. Position
