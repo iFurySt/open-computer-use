@@ -1,9 +1,7 @@
 # Background input benchmarks (macOS)
 
-> Agent display results below describe the archived implementation. Current builds only use existing displays.
-
 Measured numbers for the background paths in this repo: `sky_click`, `key_method=sky_key`,
-`get_app_state` snapshots, the occlusion keep-alive, and `window_placement=agent_display`.
+`get_app_state` snapshots and the occlusion keep-alive.
 Every number below comes from a test that is in the repo and can be re-run with the commands at
 the end. Nothing here is estimated.
 
@@ -112,22 +110,7 @@ point of the table is that the key settle does not affect success in either stat
 | AX tree walk | 26.4 to 81.4 ms (Chrome, 300 to 600 nodes) |
 | Whole snapshot incl. PNG encoding | 47 ms (5-node app) to 1044 ms (Blender, 5 nodes but slow AX) |
 
-## 5. Agent display (`window_placement=agent_display`)
-
-`AgentDisplayLiveTests` and the parked survey, poll-based waits (no fixed sleeps).
-
-| Step | Measured |
-| --- | --- |
-| Create the virtual display (`applySettings:` returns) | 333 to 353 ms |
-| Display ready (bounds valid and its Space listed by WindowServer) | 407 to 572 ms from creation |
-| Park a window (AX position set, frame inside the display, Space updated) | 144 to 230 ms with the display already up; 518 to 911 ms when the display is created for it |
-| Restore a window to its original origin | 260 ms (live test); 496 to 1149 ms in the survey, dominated by waiting for the frame to report the old origin |
-| Display removed after last restore | yes; online display count returned to 1 every time |
-
-Chromium page on the parked window: `visibilityState` becomes `visible`, the full web tree is
-present, capture and click/type work. Frontmost app and pointer unchanged in every run.
-
-## 6. Reliability counts
+## 5. Reliability counts
 
 | Test | Result |
 | --- | --- |
@@ -136,11 +119,10 @@ present, capture and click/type work. Frontmost app and pointer unchanged in eve
 | `SkyClickLiveTests` (exactly one DOM click, no foreground side effects) | pass |
 | `OcclusionKeepAliveLiveTests` (covered page stays visible, tree and screenshot intact) | pass |
 | `CrossSpaceLiveTests` (window on a real second Desktop; snapshot, click, type; active Space unchanged) | pass |
-| `AgentDisplayLiveTests` (hidden window parked, driven, restored, display removed) | pass |
 | Physical (HID) keystrokes while a target holds synthetic key state | delivered to the real frontmost app, not to the target |
 | `swift test` | 176 tests, 0 failures, 7 live tests skipped by default |
 
-## 7. Multi-app survey (`AppMatrixLiveTests`)
+## 6. Multi-app survey (`AppMatrixLiveTests`)
 
 27 running GUI apps, read-only snapshot each, plus click and type into an empty text field
 where one exists. Input only targets fields whose current value is empty and whose center lies
@@ -162,23 +144,7 @@ inside the window, and the marker is removed afterwards.
 | Safari | WebKit | 409 ms | 394 | yes | 269 KB | candidate was a popover child outside the window; rejected by design |
 | Notes, Mail, Excel, Activity Monitor, Terminal, Helium, Figma, Canva, Linear, Devin | various | `cgWindowNotFound` | | | | apps running with no window; read-only policy does not activate them |
 
-### Parked on the agent display, then restored
-
-| App | Park | Snapshot on display | Nodes | Web tree | Screenshot | Input while parked | Restore | Back at origin |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Zed | 911 ms | 98 ms | 14 | | 335 KB | no empty field | 638 ms | yes |
-| TextEdit | 652 ms | 61 ms | 53 | | 25 KB | no empty field | 550 ms | yes |
-| Safari | 635 ms | 359 ms | 394 | yes | 280 KB | no empty field | 887 ms | yes |
-| Alma | 518 ms | 24 ms | 5 | | 4 KB | no empty field | 496 ms | yes |
-| Slack | 522 ms | 365 ms | 261 | yes | 250 KB | typed and cleared, 132 ms | 983 ms | yes |
-| Google Chrome | 606 ms | 647 ms | 610 | yes | 215 KB | no empty field | 1149 ms | yes |
-| System Settings | 557 ms | 154 ms | 101 | | 152 KB | typed and cleared, 108 ms | 624 ms | yes |
-| KiCad | 689 ms | 74 ms | 27 | | 88 KB | no empty field | 619 ms | yes |
-| VS Code, Blender | skipped | | | | | fullscreen windows cannot be repositioned | | |
-
-Frontmost app and pointer unchanged for the whole run; the display was removed at the end.
-
-## 8. What the numbers do not cover
+## 7. What the numbers do not cover
 
 - One machine, one macOS build (a beta). Private SPI behaviour must be re-measured per release.
 - "Observed" latency includes Chromium's internal processing and the title polling; it is a
