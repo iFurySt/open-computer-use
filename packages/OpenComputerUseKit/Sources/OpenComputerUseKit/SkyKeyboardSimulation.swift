@@ -106,10 +106,15 @@ enum SkyKeyboardDispatcher {
     static func typeText(
         target: SkyKeyboardTarget,
         text: String,
+        perKeystroke: Bool = false,
         spi: SkyLightSPI = .shared
     ) throws {
         try deliver(to: target, spi: spi) {
-            try InputSimulation.typeText(text, pid: target.pid)
+            if perKeystroke {
+                try InputSimulation.typeTextKeystrokes(text, pid: target.pid)
+            } else {
+                try InputSimulation.typeText(text, pid: target.pid)
+            }
         }
     }
 

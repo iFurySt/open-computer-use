@@ -1243,6 +1243,60 @@ final class OpenComputerUseKitTests: XCTestCase {
         )
     }
 
+    func testDateAndStepperRolesAllowKeyboardFallbackEvenWhenNotSettable() {
+        XCTAssertTrue(isDateOrStepperRole(kAXIncrementorRole as String))
+        XCTAssertTrue(isDateOrStepperRole("AXDateField"))
+        XCTAssertFalse(isDateOrStepperRole(kAXTextFieldRole as String))
+
+        XCTAssertTrue(
+            canUseKeyboardTextFallback(
+                role: kAXIncrementorRole as String,
+                roleDescription: "stepper",
+                isValueSettable: false
+            )
+        )
+        XCTAssertTrue(
+            canUseKeyboardTextFallback(
+                role: "AXDateField",
+                roleDescription: "date field",
+                isValueSettable: false
+            )
+        )
+    }
+
+    func testKeystrokeStepsMapDigitsLettersAndSeparators() throws {
+        let dateSteps = InputSimulation.keystrokeSteps(for: "15062026")
+        XCTAssertEqual(
+            dateSteps,
+            ["1", "5", "0", "6", "2", "0", "2", "6"].map { .keyPress($0) }
+        )
+        for case .keyPress(let spec) in dateSteps {
+            _ = try KeyPressParser.parse(spec)
+        }
+
+        let timeSteps = InputSimulation.keystrokeSteps(for: "0930AM\t")
+        XCTAssertEqual(
+            timeSteps,
+            [
+                .keyPress("0"), .keyPress("9"), .keyPress("3"), .keyPress("0"),
+                .keyPress("shift+a"), .keyPress("shift+m"), .keyPress("tab"),
+            ]
+        )
+        for case .keyPress(let spec) in timeSteps {
+            _ = try KeyPressParser.parse(spec)
+        }
+
+        let slashSteps = InputSimulation.keystrokeSteps(for: "06/15")
+        XCTAssertEqual(
+            slashSteps,
+            [
+                .keyPress("0"), .keyPress("6"),
+                .unicode(Array("/".utf16)),
+                .keyPress("1"), .keyPress("5"),
+            ]
+        )
+    }
+
     func testSnapshotRenderedTextStartsDirectlyWithAppHeader() {
         let snapshot = makeSnapshot(
             treeLines: ["\t0 standard window Sample Chat"],

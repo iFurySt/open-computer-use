@@ -189,6 +189,7 @@ open-computer-use snapshot --max-tree-nodes 3000 --max-tree-depth 96 "Google Chr
 - Run `get_app_state` immediately before element-targeted actions.
 - Re-run `get_app_state` after navigation, modal changes, page reloads, or failed actions.
 - Use coordinate actions only when the rendered tree does not expose the target as an element.
+- For browser `<input type="date">` / `<input type="time">` controls on macOS (which expose segmented `AXIncrementor` / `AXDateField` steppers that ignore `set_value`), click the first segment and use `type_text` with the digits (e.g. `"15062026"` in locale segment order, or `key_method: "sky_key"` in the background); `type_text` sends discrete per-character keystrokes so segments accept digits and advance automatically.
 - On macOS, use `app.query` when you know the control's text or role. Bind with
   `await cua.getApp("Safari", { initialState: false })` to skip the initial snapshot.
   Query returns `{ matches, truncated, stop_reason, visited_nodes, window_id, limit, max_nodes }`.
