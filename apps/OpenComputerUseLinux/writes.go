@@ -186,6 +186,15 @@ func typeKeysPausingAtNewlines(pid int, text string, target inputTarget) (via st
 		if line == "" {
 			continue
 		}
+		if needsClipboardPaste(line) {
+			var restore func()
+			via, restore, err = pasteText(line)
+			restore()
+			if err != nil {
+				return via, err
+			}
+			continue
+		}
 		// With the keyboard outside a text field, the first key often opens
 		// one (a file chooser's location entry on "/", a list's type-ahead
 		// search, a spreadsheet cell's editor): it lands first and the rest
@@ -337,6 +346,9 @@ func setElementValue(app appInfo, window *accessible, bounds *frame, element *ac
 	}
 	if now, ok := readText(element, interfaces, role); ok && (now == value || cleanText(now) == value) {
 		return delivered{deliverySatisfied, "set_value"}, nil
+	}
+	if role == "combo box" && !states.has(stateEditable) {
+		return chooseOption(app, window, element, value)
 	}
 	if way, err := writeText(element, interfaces, value); way.took() || err != nil {
 		return way, err
