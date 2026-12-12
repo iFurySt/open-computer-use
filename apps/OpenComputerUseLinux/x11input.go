@@ -252,6 +252,18 @@ func (x *x11Backend) PressKey(key parsedKey) (err error) {
 	return nil
 }
 
+// typesOnLayout reports whether every rune in text exists on the active X11
+// keyboard layout without needing temporary keycode remapping or clipboard paste.
+func (x *x11Backend) typesOnLayout(text string) bool {
+	defer x.lock()()
+	for _, r := range text {
+		if _, _, ok := x.keyFor(keysymForRune(r)); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // TypeText types text as key events, including characters outside the layout.
 func (x *x11Backend) TypeText(text string) (err error) {
 	defer x.lock()()

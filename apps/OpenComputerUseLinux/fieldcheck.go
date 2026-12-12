@@ -20,7 +20,8 @@ func typeAndRead(focused *accessible, editable bool, segment string) (delivered,
 		interfaces, role = focused.Interfaces(), focused.RoleName()
 		before, readable = readText(focused, interfaces, role)
 	}
-	via, err := desktopTypeText(segment)
+	via, restore, err := typeOrPaste(segment)
+	defer restore()
 	if err != nil || !readable {
 		return unverifiedVia(via), err
 	}
@@ -114,12 +115,14 @@ func replaceByKeys(app appInfo, window *accessible, bounds *frame, element *acce
 	}
 	var via string
 	var err error
+	restore := func() {}
 	if value == "" {
 		del, _ := parseKeySpec("BackSpace")
 		via, err = desktopPressKey(del)
 	} else {
-		via, err = desktopTypeText(value)
+		via, restore, err = typeOrPaste(value)
 	}
+	defer restore()
 	if err != nil {
 		return delivered{}, err
 	}
