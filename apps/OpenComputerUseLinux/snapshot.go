@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	defaultMaxTreeNodes = 1200
-	defaultMaxTreeDepth = 64
-	defaultTextLimit    = 500
-	truncatedTreeLine   = "[Accessibility tree truncated: prioritized visible controls; some nodes were omitted.]"
-	incompleteFocusLine = "[Focus search incomplete: node/depth budget reached.]"
+	defaultMaxTreeNodes  = 1200
+	defaultMaxTreeDepth  = 64
+	defaultTextLimit     = 500
+	truncatedTreeLine    = "[Accessibility tree truncated: prioritized visible controls; some nodes were omitted.]"
+	incompleteFocusLine  = "[Focus search incomplete: node/depth budget reached.]"
+	emptyWebAreaHintLine = "Note: web content is empty in AT-SPI; launch Chromium and Electron apps with --force-renderer-accessibility to expose page controls."
 )
 
 // Roles that hold many rows, and roles a person operates: within the budget, controls outside collections are kept
@@ -61,6 +62,8 @@ func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, err
 		snapshot.Elements, snapshot.TreeLines = renderTree(picks, window.ref(), window.ToolkitName())
 		if truncated {
 			snapshot.TreeLines = append(snapshot.TreeLines, truncatedTreeLine)
+		} else if hasOnlyEmptyWebDocuments(picks, maxDepth) {
+			snapshot.TreeLines = append(snapshot.TreeLines, emptyWebAreaHintLine)
 		}
 		// The focus is reported when it is within the budget, as the shared runtimes' bounded focus search does.
 		if focused != nil && !slices.ContainsFunc(picks, func(p treePick) bool { return p.node == focused }) {
@@ -235,6 +238,26 @@ func renderTree(picks []treePick, window atspiRef, toolkit string) ([]elementRec
 		}
 	}
 	return records, lines
+}
+
+// hasOnlyEmptyWebDocuments reports whether the rendered tree includes at least
+// one AT-SPI "document web" container and every such container has zero
+// children (without being cut off by a read error or the depth limit).
+// Chromium and Electron apps started without --force-renderer-accessibility
+// commonly register their window on AT-SPI with an empty document web node.
+func hasOnlyEmptyWebDocuments(picks []treePick, maxDepth int) bool {
+	sawWebDoc := false
+	for _, pick := range picks {
+		n := pick.node
+		if n == nil || n.atspiRole != "document web" {
+			continue
+		}
+		sawWebDoc = true
+		if len(n.children) > 0 || n.cut || pick.depth >= maxDepth {
+			return false
+		}
+	}
+	return sawWebDoc
 }
 
 // shownActions are the node's AT-SPI action names a line prints: GTK 4 lists its widget plumbing (clipboard.copy,

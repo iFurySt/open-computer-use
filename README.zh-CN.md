@@ -59,6 +59,9 @@ brew install open-computer-use
 
 **macOS 第一次使用前，需要授权 `Accessibility` 和 `Screen Recording` 的权限，windows和linux无需执行**
 
+> [!NOTE]
+> 在 Linux 上，Chromium 和 Electron 应用通常需要在启动时附加 `--force-renderer-accessibility`，才能向 AT-SPI2 暴露页面内的可交互控件树。
+
 ```bash
 open-computer-use
 # 或

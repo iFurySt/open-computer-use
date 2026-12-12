@@ -62,6 +62,9 @@ brew install open-computer-use
 
 **On macOS, run it once and grant `Accessibility` and `Screen Recording`. Windows and Linux do not need this step.**
 
+> [!NOTE]
+> On Linux, Chromium and Electron apps may expose an empty web-content tree to AT-SPI2 unless started with `--force-renderer-accessibility`.
+
 ```bash
 open-computer-use
 # or
