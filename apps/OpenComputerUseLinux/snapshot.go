@@ -33,13 +33,13 @@ var (
 		"entry": true, passwordRole: true, "combo box": true, "slider": true, "spin button": true}
 )
 
-// buildSnapshot reads request.App's front window.
+// buildSnapshot reads request.App's targeted window (or front window when window_id is 0).
 func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, error) {
 	app, err := resolveApp(client, request.App)
 	if err != nil {
 		return nil, err
 	}
-	window, err := mainWindowOf(app)
+	window, err := resolveTargetWindow(client, app, request.WindowID)
 	if err != nil {
 		return nil, err
 	}
@@ -47,8 +47,10 @@ func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, err
 	maxNodes := positiveOr(request.MaxTreeNodes, defaultMaxTreeNodes)
 	maxDepth := positiveOr(request.MaxTreeDepth, defaultMaxTreeDepth)
 	bounds := windowScreenFrame(window, app.pid)
+	windowID := windows.idFor(window, app.pid)
 	snapshot := &appSnapshot{
 		App:          appDescriptor{Name: app.name, BundleIdentifier: app.name, PID: app.pid},
+		WindowID:     windowID,
 		WindowTitle:  limitText(window.Name(), textLimit),
 		WindowBounds: bounds,
 	}
@@ -74,7 +76,7 @@ func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, err
 		}
 	}
 	if request.IncludeScreenshot == nil || *request.IncludeScreenshot {
-		snapshot.ScreenshotPNGBase64 = windowPictureBase64(windows.idFor(window, app.pid), bounds)
+		snapshot.ScreenshotPNGBase64 = windowPictureBase64(windowID, bounds)
 	}
 	return snapshot, nil
 }

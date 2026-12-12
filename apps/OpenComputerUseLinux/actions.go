@@ -133,7 +133,7 @@ func resolveAction(client *atspiClient, request linuxRequest) (actionTarget, err
 	if err != nil {
 		return actionTarget{}, err
 	}
-	window, err := mainWindowOf(app)
+	window, err := resolveTargetWindow(client, app, request.WindowID)
 	if err != nil {
 		return actionTarget{}, err
 	}

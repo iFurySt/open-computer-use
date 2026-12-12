@@ -23,7 +23,7 @@ var keyMethodValues = []string{"auto", "sky_key"}
 
 var windowPlacementValues = []string{"keep", "agent_display", "restore"}
 
-const serverInstructions = "Computer Use tools let you interact with Linux desktop apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Linux actions use AT-SPI2 semantic actions and editable text APIs first. Coordinate mouse and key synthesis are best-effort fallbacks and are not a universal Wayland background input model."
+const serverInstructions = "Computer Use tools let you interact with Linux desktop apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, list_windows, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value. `list_windows` returns JSON for a running app's windows with their `window_id`; pass `window_id` to `get_app_state` to observe a specific window, and subsequent actions target that window until `get_app_state` is called without `window_id` or the window closes.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Linux actions use AT-SPI2 semantic actions and editable text APIs first. Coordinate mouse and key synthesis are best-effort fallbacks and are not a universal Wayland background input model."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -85,6 +85,7 @@ type elementRecord struct {
 type appSnapshot struct {
 	ScreenshotOmitted   bool            `json:"-"`
 	App                 appDescriptor   `json:"app"`
+	WindowID            int             `json:"windowId,omitempty"`
 	WindowTitle         string          `json:"windowTitle,omitempty"`
 	WindowBounds        *frame          `json:"windowBounds,omitempty"`
 	ScreenshotPNGBase64 string          `json:"screenshotPngBase64,omitempty"`
@@ -143,6 +144,7 @@ type linuxRequest struct {
 
 	Tool         string         `json:"tool"`
 	App          string         `json:"app,omitempty"`
+	WindowID     int            `json:"window_id,omitempty"`
 	Element      *elementRecord `json:"element,omitempty"`
 	X            *float64       `json:"x,omitempty"`
 	Y            *float64       `json:"y,omitempty"`
@@ -198,6 +200,8 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 	switch name {
 	case "list_apps":
 		return s.listApps()
+	case "list_windows":
+		return s.listWindows(requiredString(args, "app"))
 	case "get_app_state":
 		maxTreeNodes, err := optionalPositiveInt(args, "max_tree_nodes")
 		if err != nil {
@@ -218,8 +222,9 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 		if windowPlacement != "keep" {
 			return textResult("window_placement '"+windowPlacement+"' is not supported on Linux", true)
 		}
-		if _, ok := args["window_id"]; ok {
-			return textResult("window_id is not supported on Linux", true)
+		windowID, err := optionalPositiveInt(args, "window_id")
+		if err != nil {
+			return textResult(err.Error(), true)
 		}
 		includeAX, err := optionalBool(args, "include_ax")
 		if err != nil {
@@ -232,7 +237,7 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 		if includeAX != nil && !*includeAX && includeScreenshot != nil && !*includeScreenshot {
 			return textResult("At least one of include_ax or include_screenshot must be true", true)
 		}
-		return s.getAppState(requiredString(args, "app"), textLimit, maxTreeNodes, maxTreeDepth, includeAX, includeScreenshot)
+		return s.getAppState(requiredString(args, "app"), textLimit, maxTreeNodes, maxTreeDepth, windowID, includeAX, includeScreenshot)
 	case "click":
 		clickMethod, err := parseClickMethod(optionalString(args, "click_method"))
 		if err != nil {
@@ -305,7 +310,24 @@ func (s *service) listApps() toolCallResult {
 	return textResult(response.Text, false)
 }
 
-func (s *service) getAppState(app string, textLimit *textLimit, maxTreeNodes, maxTreeDepth *int, includeAX, includeScreenshot *bool) toolCallResult {
+func (s *service) listWindows(app string) toolCallResult {
+	if app == "" {
+		return textResult("Missing required argument: app", true)
+	}
+	response, err := s.run(linuxRequest{Tool: "list_windows", App: app})
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	if !response.OK {
+		return textResult(response.Error, true)
+	}
+	if strings.TrimSpace(response.Text) == "" {
+		response.Text = `{"windows":[]}`
+	}
+	return textResult(response.Text, false)
+}
+
+func (s *service) getAppState(app string, textLimit *textLimit, maxTreeNodes, maxTreeDepth, windowID *int, includeAX, includeScreenshot *bool) toolCallResult {
 	if app == "" {
 		return textResult("Missing required argument: app", true)
 	}
@@ -319,9 +341,18 @@ func (s *service) getAppState(app string, textLimit *textLimit, maxTreeNodes, ma
 	if maxTreeDepth != nil {
 		request.MaxTreeDepth = *maxTreeDepth
 	}
+	if windowID != nil {
+		request.WindowID = *windowID
+	}
 	snapshot, result := s.refreshSnapshot(app, request)
 	if result.IsError {
 		return result
+	}
+	if windowID == nil {
+		// Observing without window_id unpins any earlier explicit window_id target.
+		snapshot.WindowID = 0
+	} else if snapshot.WindowID == 0 {
+		snapshot.WindowID = *windowID
 	}
 	result = snapshot.result()
 	if includeAX != nil && !*includeAX {
@@ -359,6 +390,7 @@ func (s *service) click(app, elementIndex string, x, y *float64, clickCount int,
 	request := linuxRequest{
 		Tool:         "click",
 		App:          app,
+		WindowID:     snapshot.WindowID,
 		X:            x,
 		Y:            y,
 		ClickCount:   clickCount,
@@ -394,7 +426,7 @@ func (s *service) performSecondaryAction(app, elementIndex, action string) toolC
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "perform_secondary_action", App: app, Element: record, Action: action})
+	return s.actionResult(app, linuxRequest{Tool: "perform_secondary_action", App: app, WindowID: snapshot.WindowID, Element: record, Action: action})
 }
 
 func (s *service) scroll(app, direction, elementIndex string, pages float64) toolCallResult {
@@ -419,7 +451,7 @@ func (s *service) scroll(app, direction, elementIndex string, pages float64) too
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "scroll", App: app, Element: record, Direction: normalized, Pages: pages})
+	return s.actionResult(app, linuxRequest{Tool: "scroll", App: app, WindowID: snapshot.WindowID, Element: record, Direction: normalized, Pages: pages})
 }
 
 func (s *service) drag(app string, fromX, fromY, toX, toY *float64) toolCallResult {
@@ -445,7 +477,7 @@ func (s *service) drag(app string, fromX, fromY, toX, toY *float64) toolCallResu
 	if snapshot.ScreenshotOmitted {
 		return textResult("Screenshot omitted by include_screenshot=false; request a screenshot before screenshot-coordinate actions.", true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "drag", App: app, FromX: fromX, FromY: fromY, ToX: toX, ToY: toY, WindowBounds: snapshot.WindowBounds})
+	return s.actionResult(app, linuxRequest{Tool: "drag", App: app, WindowID: snapshot.WindowID, FromX: fromX, FromY: fromY, ToX: toX, ToY: toY, WindowBounds: snapshot.WindowBounds})
 }
 
 func (s *service) typeText(app, text, keyMethod string) toolCallResult {
@@ -458,10 +490,11 @@ func (s *service) typeText(app, text, keyMethod string) toolCallResult {
 	if keyMethod == "sky_key" {
 		return textResult("key_method 'sky_key' is not supported on Linux", true)
 	}
-	if s.currentSnapshot(app) == nil {
+	snapshot := s.currentSnapshot(app)
+	if snapshot == nil {
 		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "type_text", App: app, Text: text})
+	return s.actionResult(app, linuxRequest{Tool: "type_text", App: app, WindowID: snapshot.WindowID, Text: text})
 }
 
 func (s *service) pressKey(app, key, keyMethod string) toolCallResult {
@@ -474,10 +507,11 @@ func (s *service) pressKey(app, key, keyMethod string) toolCallResult {
 	if keyMethod == "sky_key" {
 		return textResult("key_method 'sky_key' is not supported on Linux", true)
 	}
-	if s.currentSnapshot(app) == nil {
+	snapshot := s.currentSnapshot(app)
+	if snapshot == nil {
 		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "press_key", App: app, Key: key})
+	return s.actionResult(app, linuxRequest{Tool: "press_key", App: app, WindowID: snapshot.WindowID, Key: key})
 }
 
 func (s *service) setValue(app, elementIndex, value string) toolCallResult {
@@ -495,7 +529,7 @@ func (s *service) setValue(app, elementIndex, value string) toolCallResult {
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "set_value", App: app, Element: record, Value: value})
+	return s.actionResult(app, linuxRequest{Tool: "set_value", App: app, WindowID: snapshot.WindowID, Element: record, Value: value})
 }
 
 func (s *service) actionResult(app string, request linuxRequest) toolCallResult {
@@ -1266,14 +1300,14 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "get_app_state",
-			Description: "Get the state of an already running app's key window. By default returns a screenshot and accessibility tree; include_ax/include_screenshot can opt out of either collection. This must be called once per assistant turn before interacting with the app. This tool is part of plugin `Computer Use`.",
+			Description: "Get the state of an already running app's key window (or a specific window_id from list_windows). By default returns a screenshot and accessibility tree; include_ax/include_screenshot can opt out of either collection. This must be called once per assistant turn before interacting with the app. This tool is part of plugin `Computer Use`.",
 			Annotations: readOnlyAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":            stringProperty("App name or bundle identifier"),
-				"text_limit":     textLimitProperty("Maximum text characters to return. Use \"max\" for full text. Defaults to 500."),
-				"max_tree_nodes": positiveIntegerProperty("Maximum accessibility tree nodes to render. Defaults to 1200."),
-				"max_tree_depth": positiveIntegerProperty("Maximum accessibility tree depth to render. Defaults to 64."),
-
+				"app":                stringProperty("App name or bundle identifier"),
+				"text_limit":         textLimitProperty("Maximum text characters to return. Use \"max\" for full text. Defaults to 500."),
+				"max_tree_nodes":     positiveIntegerProperty("Maximum accessibility tree nodes to render. Defaults to 1200."),
+				"max_tree_depth":     positiveIntegerProperty("Maximum accessibility tree depth to render. Defaults to 64."),
+				"window_id":          positiveIntegerProperty("A window_id from list_windows: observe that window of the app instead of its main window. Later actions on the app target that window until get_app_state is called without window_id or the window closes."),
 				"include_ax":         map[string]any{"type": "boolean", "default": true, "description": "Include accessibility tree, focus and selection. False skips AX collection and invalidates prior element indexes; coordinate actions remain available."},
 				"include_screenshot": map[string]any{"type": "boolean", "default": true, "description": "Capture and return a screenshot. False skips capture and PNG encoding."},
 			}, []string{"app"}),
@@ -1283,6 +1317,14 @@ func toolDefinitions() []toolDefinition {
 			Description: "List the apps on this computer. Returns the set of apps that are currently running, as well as any that have been used in the last 14 days, including details on usage frequency. This tool is part of plugin `Computer Use`.",
 			Annotations: readOnlyAnnotations(),
 			InputSchema: objectSchema(map[string]any{}, nil),
+		},
+		{
+			Name:        "list_windows",
+			Description: "List a running app's windows as accessibility reports them: window_id (what get_app_state takes), title, subrole, focused, minimized, modal, and bounds in screen pixels. Does not launch, activate or raise the app. This tool is part of plugin `Computer Use`.",
+			Annotations: readOnlyAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app": stringProperty("App name or bundle identifier"),
+			}, []string{"app"}),
 		},
 		{
 			Name:        "perform_secondary_action",
@@ -1433,7 +1475,7 @@ func runCLI(args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		app, textLimit, maxTreeNodes, maxTreeDepth, err := parseSnapshotArgs(snapshotArgs)
+		app, textLimit, maxTreeNodes, maxTreeDepth, windowID, err := parseSnapshotArgs(snapshotArgs)
 		if err != nil {
 			return err
 		}
@@ -1447,6 +1489,9 @@ func runCLI(args []string, stdout io.Writer) error {
 		}
 		if maxTreeDepth != nil {
 			toolArgs["max_tree_depth"] = *maxTreeDepth
+		}
+		if windowID != nil {
+			toolArgs["window_id"] = *windowID
 		}
 		result := newService().callTool("get_app_state", toolArgs)
 		if result.IsError {
@@ -1504,58 +1549,69 @@ func parseSnapshotObservationArgs(args []string) ([]string, map[string]any, erro
 	return remaining, options, nil
 }
 
-func parseSnapshotArgs(args []string) (string, *textLimit, *int, *int, error) {
+func parseSnapshotArgs(args []string) (string, *textLimit, *int, *int, *int, error) {
 	var app string
 	var textLimit *textLimit
 	var maxTreeNodes *int
 	var maxTreeDepth *int
+	var windowID *int
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
 		switch arg {
 		case "--text-limit":
 			index++
 			if index >= len(args) {
-				return "", nil, nil, nil, errors.New("--text-limit requires a positive integer or max value")
+				return "", nil, nil, nil, nil, errors.New("--text-limit requires a positive integer or max value")
 			}
 			value, err := parseTextLimitOption(args[index], "--text-limit")
 			if err != nil {
-				return "", nil, nil, nil, err
+				return "", nil, nil, nil, nil, err
 			}
 			textLimit = value
 		case "--max-tree-nodes":
 			index++
 			if index >= len(args) {
-				return "", nil, nil, nil, errors.New("--max-tree-nodes requires a positive integer value")
+				return "", nil, nil, nil, nil, errors.New("--max-tree-nodes requires a positive integer value")
 			}
 			value, err := parsePositiveIntegerOption(args[index], "--max-tree-nodes")
 			if err != nil {
-				return "", nil, nil, nil, err
+				return "", nil, nil, nil, nil, err
 			}
 			maxTreeNodes = &value
 		case "--max-tree-depth":
 			index++
 			if index >= len(args) {
-				return "", nil, nil, nil, errors.New("--max-tree-depth requires a positive integer value")
+				return "", nil, nil, nil, nil, errors.New("--max-tree-depth requires a positive integer value")
 			}
 			value, err := parsePositiveIntegerOption(args[index], "--max-tree-depth")
 			if err != nil {
-				return "", nil, nil, nil, err
+				return "", nil, nil, nil, nil, err
 			}
 			maxTreeDepth = &value
+		case "--window-id":
+			index++
+			if index >= len(args) {
+				return "", nil, nil, nil, nil, errors.New("--window-id requires a positive integer value")
+			}
+			value, err := parsePositiveIntegerOption(args[index], "--window-id")
+			if err != nil {
+				return "", nil, nil, nil, nil, err
+			}
+			windowID = &value
 		default:
 			if strings.HasPrefix(arg, "-") {
-				return "", nil, nil, nil, fmt.Errorf("unknown snapshot option: %s", arg)
+				return "", nil, nil, nil, nil, fmt.Errorf("unknown snapshot option: %s", arg)
 			}
 			if app != "" {
-				return "", nil, nil, nil, errors.New("snapshot accepts exactly one app name, process name, window title, or pid")
+				return "", nil, nil, nil, nil, errors.New("snapshot accepts exactly one app name, process name, window title, or pid")
 			}
 			app = arg
 		}
 	}
 	if app == "" {
-		return "", nil, nil, nil, errors.New("snapshot requires an app name, process name, window title, or pid")
+		return "", nil, nil, nil, nil, errors.New("snapshot requires an app name, process name, window title, or pid")
 	}
-	return app, textLimit, maxTreeNodes, maxTreeDepth, nil
+	return app, textLimit, maxTreeNodes, maxTreeDepth, windowID, nil
 }
 
 func parseTextLimitOption(value, option string) (*textLimit, error) {
