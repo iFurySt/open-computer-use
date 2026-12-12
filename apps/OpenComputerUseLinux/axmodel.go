@@ -295,6 +295,13 @@ func (r *windowRegistry) idFor(window *accessible, pid int) int {
 	return id
 }
 
+func (r *windowRegistry) lookup(id int) (atspiRef, bool) {
+	r.mu.Lock()
+	ref, ok := r.byID[id]
+	r.mu.Unlock()
+	return ref, ok
+}
+
 // --- reading a window as AX nodes --------------------------------------------
 
 type axReadOptions struct {

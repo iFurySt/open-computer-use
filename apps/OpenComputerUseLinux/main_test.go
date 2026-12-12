@@ -13,8 +13,8 @@ import (
 )
 
 func TestToolDefinitionCount(t *testing.T) {
-	if got := len(toolDefinitions()); got != 9 {
-		t.Fatalf("toolDefinitions() count = %d, want 9", got)
+	if got := len(toolDefinitions()); got != 10 {
+		t.Fatalf("toolDefinitions() count = %d, want 10", got)
 	}
 }
 
@@ -360,62 +360,65 @@ func TestGetAppStateSchemaIncludesTextLimit(t *testing.T) {
 }
 
 func TestParseSnapshotArgsSupportsTextLimit(t *testing.T) {
-	app, textLimit, maxTreeNodes, maxTreeDepth, err := parseSnapshotArgs([]string{"--text-limit", "1000", "Text Editor"})
+	app, textLimit, maxTreeNodes, maxTreeDepth, windowID, err := parseSnapshotArgs([]string{"--text-limit", "1000", "Text Editor"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if app != "Text Editor" || textLimit == nil || textLimit.runtimeValue() != 1000 || maxTreeNodes != nil || maxTreeDepth != nil {
-		t.Fatalf("parseSnapshotArgs = (%q, %#v, %v, %v), want (Text Editor, 1000, nil, nil)", app, textLimit, maxTreeNodes, maxTreeDepth)
+	if app != "Text Editor" || textLimit == nil || textLimit.runtimeValue() != 1000 || maxTreeNodes != nil || maxTreeDepth != nil || windowID != nil {
+		t.Fatalf("parseSnapshotArgs = (%q, %#v, %v, %v, %v), want (Text Editor, 1000, nil, nil, nil)", app, textLimit, maxTreeNodes, maxTreeDepth, windowID)
 	}
 
-	app, textLimit, maxTreeNodes, maxTreeDepth, err = parseSnapshotArgs([]string{"Text Editor", "--text-limit", "max"})
+	app, textLimit, maxTreeNodes, maxTreeDepth, windowID, err = parseSnapshotArgs([]string{"Text Editor", "--text-limit", "max"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if app != "Text Editor" || textLimit == nil || textLimit.runtimeValue() != "max" || maxTreeNodes != nil || maxTreeDepth != nil {
-		t.Fatalf("parseSnapshotArgs max = (%q, %#v, %v, %v), want (Text Editor, max, nil, nil)", app, textLimit, maxTreeNodes, maxTreeDepth)
+	if app != "Text Editor" || textLimit == nil || textLimit.runtimeValue() != "max" || maxTreeNodes != nil || maxTreeDepth != nil || windowID != nil {
+		t.Fatalf("parseSnapshotArgs max = (%q, %#v, %v, %v, %v), want (Text Editor, max, nil, nil, nil)", app, textLimit, maxTreeNodes, maxTreeDepth, windowID)
 	}
 
-	app, textLimit, maxTreeNodes, maxTreeDepth, err = parseSnapshotArgs([]string{"Text Editor"})
+	app, textLimit, maxTreeNodes, maxTreeDepth, windowID, err = parseSnapshotArgs([]string{"Text Editor"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if app != "Text Editor" || textLimit != nil || maxTreeNodes != nil || maxTreeDepth != nil {
-		t.Fatalf("parseSnapshotArgs default = (%q, %#v, %v, %v), want (Text Editor, nil, nil, nil)", app, textLimit, maxTreeNodes, maxTreeDepth)
+	if app != "Text Editor" || textLimit != nil || maxTreeNodes != nil || maxTreeDepth != nil || windowID != nil {
+		t.Fatalf("parseSnapshotArgs default = (%q, %#v, %v, %v, %v), want (Text Editor, nil, nil, nil, nil)", app, textLimit, maxTreeNodes, maxTreeDepth, windowID)
 	}
 
-	app, textLimit, maxTreeNodes, maxTreeDepth, err = parseSnapshotArgs([]string{"--max-tree-nodes", "3000", "--max-tree-depth", "96", "Text Editor"})
+	app, textLimit, maxTreeNodes, maxTreeDepth, windowID, err = parseSnapshotArgs([]string{"--max-tree-nodes", "3000", "--max-tree-depth", "96", "--window-id", "42", "Text Editor"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if app != "Text Editor" || textLimit != nil || maxTreeNodes == nil || *maxTreeNodes != 3000 || maxTreeDepth == nil || *maxTreeDepth != 96 {
-		t.Fatalf("parseSnapshotArgs custom tree budget = (%q, %#v, %v, %v), want (Text Editor, nil, 3000, 96)", app, textLimit, maxTreeNodes, maxTreeDepth)
+	if app != "Text Editor" || textLimit != nil || maxTreeNodes == nil || *maxTreeNodes != 3000 || maxTreeDepth == nil || *maxTreeDepth != 96 || windowID == nil || *windowID != 42 {
+		t.Fatalf("parseSnapshotArgs custom tree budget = (%q, %#v, %v, %v, %v), want (Text Editor, nil, 3000, 96, 42)", app, textLimit, maxTreeNodes, maxTreeDepth, windowID)
 	}
 }
 
 func TestParseSnapshotArgsRejectsInvalidTextLimit(t *testing.T) {
 	for _, value := range []string{"0", "-1", "1.5", "full"} {
-		if _, _, _, _, err := parseSnapshotArgs([]string{"--text-limit", value, "Text Editor"}); err == nil || err.Error() != "--text-limit must be a positive integer or max" {
+		if _, _, _, _, _, err := parseSnapshotArgs([]string{"--text-limit", value, "Text Editor"}); err == nil || err.Error() != "--text-limit must be a positive integer or max" {
 			t.Fatalf("invalid text_limit %q error = %v", value, err)
 		}
 	}
-	if _, _, _, _, err := parseSnapshotArgs([]string{"--text-limit"}); err == nil || err.Error() != "--text-limit requires a positive integer or max value" {
+	if _, _, _, _, _, err := parseSnapshotArgs([]string{"--text-limit"}); err == nil || err.Error() != "--text-limit requires a positive integer or max value" {
 		t.Fatalf("missing text_limit error = %v", err)
 	}
-	if _, _, _, _, err := parseSnapshotArgs([]string{"--show-full-text", "Text Editor"}); err == nil || err.Error() != "unknown snapshot option: --show-full-text" {
+	if _, _, _, _, _, err := parseSnapshotArgs([]string{"--show-full-text", "Text Editor"}); err == nil || err.Error() != "unknown snapshot option: --show-full-text" {
 		t.Fatalf("old show_full_text flag error = %v", err)
 	}
 }
 
 func TestParseSnapshotArgsRejectsInvalidTreeBudget(t *testing.T) {
-	if _, _, _, _, err := parseSnapshotArgs([]string{"--max-tree-nodes", "0", "Text Editor"}); err == nil || err.Error() != "--max-tree-nodes must be a positive integer" {
+	if _, _, _, _, _, err := parseSnapshotArgs([]string{"--max-tree-nodes", "0", "Text Editor"}); err == nil || err.Error() != "--max-tree-nodes must be a positive integer" {
 		t.Fatalf("invalid max_tree_nodes error = %v", err)
 	}
-	if _, _, _, _, err := parseSnapshotArgs([]string{"--max-tree-depth", "1.5", "Text Editor"}); err == nil || err.Error() != "--max-tree-depth must be a positive integer" {
+	if _, _, _, _, _, err := parseSnapshotArgs([]string{"--max-tree-depth", "1.5", "Text Editor"}); err == nil || err.Error() != "--max-tree-depth must be a positive integer" {
 		t.Fatalf("invalid max_tree_depth error = %v", err)
 	}
-	if _, _, _, _, err := parseSnapshotArgs([]string{"--max-tree-nodes"}); err == nil || err.Error() != "--max-tree-nodes requires a positive integer value" {
+	if _, _, _, _, _, err := parseSnapshotArgs([]string{"--max-tree-nodes"}); err == nil || err.Error() != "--max-tree-nodes requires a positive integer value" {
 		t.Fatalf("missing max_tree_nodes error = %v", err)
+	}
+	if _, _, _, _, _, err := parseSnapshotArgs([]string{"--window-id", "0", "Text Editor"}); err == nil || err.Error() != "--window-id must be a positive integer" {
+		t.Fatalf("invalid window_id error = %v", err)
 	}
 }
 
@@ -720,9 +723,9 @@ func TestLinuxWindowPlacementSchemaAndUnsupportedAgentDisplay(t *testing.T) {
 	if !result.IsError || result.Content[0].Text != "window_placement 'agent_display' is not supported on Linux" {
 		t.Fatalf("agent_display result = %#v", result)
 	}
-	result = newService().callTool("get_app_state", map[string]any{"app": "Text Editor", "window_id": 41})
-	if !result.IsError || result.Content[0].Text != "window_id is not supported on Linux" {
-		t.Fatalf("window_id result = %#v", result)
+	result = newService().callTool("get_app_state", map[string]any{"app": "Text Editor", "window_id": 0})
+	if !result.IsError || result.Content[0].Text != "window_id must be a positive integer" {
+		t.Fatalf("invalid window_id result = %#v", result)
 	}
 }
 
