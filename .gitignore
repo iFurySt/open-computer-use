@@ -8,4 +8,5 @@ artifacts/codex-dumps/
 research/
 __pycache__/
 *.pyc
+apps/OpenComputerUseLinux/opencomputeruselinux
 docs/references/codex-computer-use-reverse-engineering/assets/official-bundles/computer-use/*.zip

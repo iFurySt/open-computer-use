@@ -106,7 +106,8 @@ func (x *x11Backend) topLevel(client xproto.Window) (xproto.Window, error) {
 	return top, nil
 }
 
-// CaptureWindow is a client window's visible pixels, as macOS's window capture gives them.
+// CaptureWindow is a client window's visible pixels, as macOS's window capture gives them,
+// with any mapped same-PID override-redirect popups/menus composited where they overlap.
 func (x *x11Backend) CaptureWindow(client xproto.Window) (*image.RGBA, error) {
 	defer x.lock()()
 	place, err := x.placeOf(client)
@@ -120,7 +121,71 @@ func (x *x11Backend) CaptureWindow(client xproto.Window) (*image.RGBA, error) {
 	if after, err := x.placeOf(client); err != nil || after != place {
 		return nil, refusal(codeStale, "the window moved, resized or closed while it was captured; capture it again")
 	}
+	x.compositePopups(client, place, img)
 	return img, nil
+}
+
+// compositePopups overlays any mapped override-redirect popups/menus owned by
+// the same PID onto dst where they overlap place.onScr, ignoring our own cursor overlay.
+func (x *x11Backend) compositePopups(client xproto.Window, place windowPlace, dst *image.RGBA) {
+	pids := x.cardinals(client, "_NET_WM_PID")
+	if len(pids) == 0 {
+		return
+	}
+	ownerPID := pids[0]
+	above, err := x.stackedAbove(place.top)
+	if err != nil || len(above) == 0 {
+		return
+	}
+	attrs := make([]xproto.GetWindowAttributesCookie, len(above))
+	geoms := make([]xproto.GetGeometryCookie, len(above))
+	pidCookies := make([]xproto.GetPropertyCookie, len(above))
+	for i, w := range above {
+		attrs[i] = xproto.GetWindowAttributes(x.conn, w)
+		geoms[i] = xproto.GetGeometry(x.conn, xproto.Drawable(w))
+		pidCookies[i] = x.getProperty(w, "_NET_WM_PID", 1)
+	}
+	for i, w := range above {
+		a, aerr := attrs[i].Reply()
+		g, gerr := geoms[i].Reply()
+		p := decodeCardinals(propertyValue(pidCookies[i]))
+		if aerr != nil || gerr != nil || !a.OverrideRedirect || a.MapState != xproto.MapStateViewable || a.Class == xproto.WindowClassInputOnly {
+			continue
+		}
+		if len(p) == 0 || p[0] != ownerPID {
+			continue
+		}
+		popRect := image.Rect(int(g.X), int(g.Y), int(g.X)+int(g.Width), int(g.Y)+int(g.Height))
+		overlap := popRect.Intersect(place.onScr)
+		if overlap.Empty() {
+			continue
+		}
+		srcRect := overlap.Sub(popRect.Min)
+		popImg, err := x.readPopupImage(w, srcRect)
+		if err != nil || popImg == nil {
+			continue
+		}
+		dstOff := overlap.Min.Sub(place.onScr.Min)
+		for row := 0; row < overlap.Dy(); row++ {
+			for col := 0; col < overlap.Dx(); col++ {
+				so := popImg.PixOffset(col, row)
+				do := dst.PixOffset(dstOff.X+col, dstOff.Y+row)
+				copy(dst.Pix[do:do+4], popImg.Pix[so:so+4])
+			}
+		}
+	}
+}
+
+func (x *x11Backend) readPopupImage(popup xproto.Window, rect image.Rectangle) (*image.RGBA, error) {
+	if x.composite {
+		if pixmap, err := xproto.NewPixmapId(x.conn); err == nil {
+			if composite.NameWindowPixmapChecked(x.conn, popup, pixmap).Check() == nil {
+				defer xproto.FreePixmap(x.conn, pixmap)
+				return x.readImage(xproto.Drawable(pixmap), rect)
+			}
+		}
+	}
+	return x.readImage(xproto.Drawable(popup), rect)
 }
 
 func (x *x11Backend) readWindow(place windowPlace) (*image.RGBA, error) {
