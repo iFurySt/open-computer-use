@@ -4,6 +4,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 export const settings = {
+  "power.preventLidSleep": { default: false, env: "OPEN_COMPUTER_USE_PREVENT_LID_SLEEP", boolean: true },
+  "power.keepAwake": { default: false, env: "OPEN_COMPUTER_USE_KEEP_AWAKE", boolean: true },
   "image.format": { default: "png", env: "OPEN_COMPUTER_USE_IMAGE_FORMAT", choices: ["png", "jpg", "webp"] },
   "image.jpegQuality": { default: 0.8, env: "OPEN_COMPUTER_USE_IMAGE_JPEG_QUALITY", min: 0, max: 1 },
   "image.maxLongEdgePixels": { default: 1280, env: "OPEN_COMPUTER_USE_IMAGE_MAX_DIMENSION", min: 1, max: 16384, integer: true, nullable: true },
@@ -47,7 +49,7 @@ export function readConfig(file) {
   try { value = JSON.parse(readFileSync(file, "utf8")); }
   catch (error) { throw new Error(`Cannot read config ${file}: ${error.message}`); }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Config must be a JSON object");
-  for (const section of ["image"]) {
+  for (const section of ["image", "power"]) {
     if (value[section] !== undefined && (!value[section] || typeof value[section] !== "object" || Array.isArray(value[section]))) throw new Error(`Config ${section} must be an object`);
   }
   return value;
@@ -67,7 +69,9 @@ export function inspectConfig(env = process.env) {
       catch (error) { warnings.push(error.message); }
     }
     if (env[spec.env] !== undefined) {
-      try { value = validateSetting(key, env[spec.env], { fromText: true }); source = "env"; }
+      let raw = env[spec.env];
+      if (section === "power" && (raw === "1" || raw === "0")) raw = raw === "1";
+      try { value = validateSetting(key, raw, { fromText: true }); source = "env"; }
       catch (error) {
         warnings.push(`${spec.env}: ${error.message}`);
       }
@@ -122,13 +126,16 @@ export function configCommand(argv, env = process.env) {
 }
 function validateKey(key) { if (!settings[key]) throw new Error(`Unknown setting: ${key}`); }
 export const configHelp = `Usage: ocu config [list [--json] | path | get KEY | set KEY VALUE | reset KEY]
-Settings (macOS): ${Object.keys(settings).join(", ")}
+power.keepAwake: prevent idle sleep while MCP runs (all platforms, default false). Restart MCP after changes.
+power.preventLidSleep: request lid protection at MCP startup (default false). Windows requires Do nothing on AC and battery.
+Screenshot settings (macOS): ${Object.keys(settings).filter(key => key.startsWith("image.")).join(", ")}
 image.maxLongEdgePixels: maximum long edge in pixels (null disables).
 image.scaleDownAfterMaxSize: true resizes oversized images; false omits them.
 image.discardBelowPixelCount: omit when width * height is below this total pixel count (0 disables).
 Formats: png (default), jpg, webp (lossless); jpeg is a jpg alias.
-Precedence: environment > config file > defaults. Changes apply on the next capture.
+Precedence: environment > config file > defaults. Image changes apply on the next capture.
 Examples:
+  ocu config set power.keepAwake true
   ocu config set image.format jpg
   ocu config set image.maxLongEdgePixels 1024
   ocu config reset image.format`;
