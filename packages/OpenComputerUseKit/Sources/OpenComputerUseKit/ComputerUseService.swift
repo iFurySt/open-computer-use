@@ -722,8 +722,19 @@ public final class ComputerUseService {
 
     /// An action's result reads the window back, so the app gets a beat to redraw
     /// first. Without read-back nothing is read, so there is no wait.
-    private func pauseBeforeReadBack(_ interval: TimeInterval) {
+    /// When `OPEN_COMPUTER_USE_EVENT_SETTLE=1` is set and a target `pid` is known,
+    /// waits for structural stability instead of a blind sleep.
+    private func pauseBeforeReadBack(_ interval: TimeInterval, pid: pid_t? = nil, initialSignature: String? = nil) {
         guard actionReadBack else {
+            return
+        }
+
+        if UISettleDetector.isEnabled(), let pid {
+            _ = UISettleDetector.waitForAppSettle(
+                pid: pid,
+                initialSignature: initialSignature,
+                config: .defaults
+            )
             return
         }
 
@@ -985,7 +996,7 @@ public final class ComputerUseService {
             throw ComputerUseError.message("AXUIElementPerformAction failed with \(result.rawValue)")
         }
 
-        pauseBeforeReadBack(0.15)
+        pauseBeforeReadBack(0.15, pid: snapshot.app.pid)
         return try actionResult(for: query)
     }
 
@@ -1158,7 +1169,7 @@ public final class ComputerUseService {
             }
         }
         if try typeTextUsingAccessibility(text, on: focused, pid: snapshot.app.pid) {
-            pauseBeforeReadBack(0.1)
+            pauseBeforeReadBack(0.1, pid: snapshot.app.pid)
             return try actionResult(for: query)
         }
 
@@ -1701,7 +1712,9 @@ public final class ComputerUseService {
         guard try clickAttributeWasSet(result, attribute: kAXSelectedChildrenAttribute) else {
             return false
         }
-        pauseBeforeReadBack(0.15)
+        var elementPid: pid_t = 0
+        let resolvedPid: pid_t? = AXUIElementGetPid(element, &elementPid) == .success ? elementPid : nil
+        pauseBeforeReadBack(0.15, pid: resolvedPid)
         return true
     }
 
@@ -1826,7 +1839,7 @@ public final class ComputerUseService {
         if preferContainingWebRowAXClick,
            try performContainingWebRowClick(for: record, snapshot: snapshot, button: button, clickCount: clickCount)
         {
-            pauseBeforeReadBack(0.15)
+            pauseBeforeReadBack(0.15, pid: snapshot.app.pid)
             return true
         }
 
@@ -1838,14 +1851,14 @@ public final class ComputerUseService {
         if !preferContainingWebRowAXClick && !windowIndexClick {
             if try performPreferredClick(on: record, button: button, clickCount: clickCount) {
                 debugClickDecision("handled by preferred target \(clickDebugDescription(record))")
-                pauseBeforeReadBack(0.15)
+                pauseBeforeReadBack(0.15, pid: snapshot.app.pid)
                 return true
             }
 
             for candidate in descendantClickCandidates(for: record, snapshot: snapshot) where isAtTarget(candidate) {
                 if try performPreferredClick(on: candidate, button: button, clickCount: clickCount) {
                     debugClickDecision("handled by descendant \(clickDebugDescription(candidate))")
-                    pauseBeforeReadBack(0.15)
+                    pauseBeforeReadBack(0.15, pid: snapshot.app.pid)
                     return true
                 }
             }
@@ -1860,7 +1873,7 @@ public final class ComputerUseService {
                        try performPreferredClick(on: hitRecord, button: button, clickCount: clickCount)
                     {
                         debugClickDecision("handled by hit record \(clickDebugDescription(hitRecord))")
-                        pauseBeforeReadBack(0.15)
+                        pauseBeforeReadBack(0.15, pid: snapshot.app.pid)
                         return true
                     }
 
@@ -1875,7 +1888,7 @@ public final class ComputerUseService {
                         ) where isAtTarget(candidate) {
                             if try performPreferredClick(on: candidate, button: button, clickCount: clickCount) {
                                 debugClickDecision("handled by hit descendant \(clickDebugDescription(candidate))")
-                                pauseBeforeReadBack(0.15)
+                                pauseBeforeReadBack(0.15, pid: snapshot.app.pid)
                                 return true
                             }
                         }
@@ -1896,7 +1909,7 @@ public final class ComputerUseService {
 
         if try activateClickTarget(element: element, availableActions: record.rawActions) {
             debugClickDecision("handled by activation fallback \(clickDebugDescription(record))")
-            pauseBeforeReadBack(0.15)
+            pauseBeforeReadBack(0.15, pid: snapshot.app.pid)
             return true
         }
 
