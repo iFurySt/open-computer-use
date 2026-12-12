@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import XCTest
@@ -7,8 +8,25 @@ import XCTest
 /// Opt-in live regression: a snapshot taken while an isolated Chrome window is
 /// visible pins its visible state, so after another window fully covers it the
 /// next snapshot still contains the web content and the page stays visible.
+///
+/// Assumes an idle desktop during execution: moving the pointer, clicking, or
+/// switching Spaces while the test runs can change frontmost focus or uncover
+/// Chrome and cause false failures.
 @MainActor
 final class OcclusionKeepAliveLiveTests: XCTestCase {
+    func testCoveringFrameContainsTargetAcrossDisplayHeights() {
+        for target in [
+            CGRect(x: 200, y: 200, width: 600, height: 420),
+            CGRect(x: 200, y: 200, width: 600, height: 420).offsetBy(dx: 0, dy: 500),
+            CGRect(x: 10, y: 30, width: 800, height: 500),
+        ] {
+            let cover = Self.coveringFrame(for: target)
+            XCTAssertTrue(cover.contains(target), "cover \(cover) must fully contain target \(target)")
+            XCTAssertGreaterThanOrEqual(cover.minX, 0)
+            XCTAssertGreaterThanOrEqual(cover.minY, 25)
+        }
+    }
+
     func testCoveredChromeKeepsWebContentAfterVisibleSnapshot() throws {
         guard ProcessInfo.processInfo.environment["OPEN_COMPUTER_USE_RUN_OCCLUSION_LIVE_TEST"] == "1" else {
             throw XCTSkip("Set OPEN_COMPUTER_USE_RUN_OCCLUSION_LIVE_TEST=1 to run the isolated Chrome live test")
@@ -79,8 +97,18 @@ final class OcclusionKeepAliveLiveTests: XCTestCase {
             stop(cover)
         }
         _ = try waitForWindow(pid: cover.processIdentifier, nameContaining: "OpenComputerUseFixture", onScreenOnly: true)
+        // OpenComputerUseFixture positions itself with an AppKit bottom-up
+        // contentRect, which leaves Chrome's top edge uncovered on displays
+        // taller than ~1030 pt. Align the covering window over Chrome's exact
+        // Quartz bounds via Accessibility so the test is display-height independent.
+        let desiredCover = Self.coveringFrame(for: window.bounds)
+        try positionWindowViaAccessibility(pid: cover.processIdentifier, frame: desiredCover)
+        let coverBounds = try waitForCoveringBounds(
+            pid: cover.processIdentifier,
+            nameContaining: "OpenComputerUseFixture",
+            covering: window.bounds
+        )
         RunLoop.current.run(until: Date().addingTimeInterval(2.5))
-        let coverBounds = try XCTUnwrap(waitForWindow(pid: cover.processIdentifier, nameContaining: "OpenComputerUseFixture", onScreenOnly: true).bounds)
         XCTAssertTrue(coverBounds.contains(window.bounds), "the fixture must fully cover Chrome")
         XCTAssertNotEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, window.pid)
 
@@ -103,6 +131,58 @@ final class OcclusionKeepAliveLiveTests: XCTestCase {
         let pid: pid_t
         let bounds: CGRect
         let name: String
+    }
+
+    static func coveringFrame(for target: CGRect, padding: CGFloat = 24) -> CGRect {
+        let x = max(0, floor(target.minX - padding))
+        let y = max(25, floor(target.minY - padding))
+        let right = ceil(target.maxX + padding)
+        let bottom = ceil(target.maxY + padding)
+        return CGRect(
+            x: x,
+            y: y,
+            width: max(target.width + padding * 2, right - x),
+            height: max(target.height + padding * 2, bottom - y)
+        )
+    }
+
+    private func positionWindowViaAccessibility(pid: pid_t, frame: CGRect) throws {
+        let appElement = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement],
+              let windowElement = windows.first
+        else {
+            throw ComputerUseError.message("Could not resolve fixture AX window to position cover")
+        }
+        var origin = frame.origin
+        var size = frame.size
+        guard let positionValue = AXValueCreate(.cgPoint, &origin),
+              let sizeValue = AXValueCreate(.cgSize, &size)
+        else {
+            throw ComputerUseError.message("Could not encode cover window AX geometry")
+        }
+        // Apply size, then position, then size again so AppKit window constraints
+        // don't clamp the move before expansion (or vice versa).
+        _ = AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, sizeValue)
+        let posResult = AXUIElementSetAttributeValue(windowElement, kAXPositionAttribute as CFString, positionValue)
+        let sizeResult = AXUIElementSetAttributeValue(windowElement, kAXSizeAttribute as CFString, sizeValue)
+        guard posResult == .success, sizeResult == .success else {
+            throw ComputerUseError.message("Failed to position cover fixture via AX (pos=\(posResult.rawValue), size=\(sizeResult.rawValue))")
+        }
+    }
+
+    private func waitForCoveringBounds(pid: pid_t, nameContaining marker: String, covering target: CGRect) throws -> CGRect {
+        let deadline = Date().addingTimeInterval(5)
+        var lastBounds = CGRect.zero
+        while Date() < deadline {
+            lastBounds = try waitForWindow(pid: pid, nameContaining: marker, onScreenOnly: true).bounds
+            if lastBounds.contains(target) {
+                return lastBounds
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        return lastBounds
     }
 
     private func waitForWindow(pid: pid_t, nameContaining marker: String, onScreenOnly: Bool) throws -> WindowRecord {
