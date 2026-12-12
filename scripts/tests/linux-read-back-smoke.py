@@ -41,6 +41,8 @@ def fixture(name, state_file, focus_checks=False, hidden_checks=False):
         notebook.append_page(hidden_box, Gtk.Label(label="Other page"))
         reveal = Gtk.Button(label="Reveal page")
         box.pack_start(reveal, False, False, 0)
+        focus_hidden = Gtk.Button(label="Focus other field")
+        box.pack_start(focus_hidden, False, False, 0)
     else:
         window.add(box)
     entry = Gtk.Entry()
@@ -58,6 +60,8 @@ def fixture(name, state_file, focus_checks=False, hidden_checks=False):
         state["selected"] = entry.get_text()[bounds[0]:bounds[1]] if bounds else ""
         if notebook is not None:
             state["page"] = notebook.get_current_page()
+            state["hidden_text"] = hidden_entry.get_text()
+            state["hidden_focus"] = window.get_focus() == hidden_entry
         temporary = state_file.with_suffix(".tmp")
         temporary.write_text(json.dumps(state))
         temporary.replace(state_file)
@@ -81,6 +85,9 @@ def fixture(name, state_file, focus_checks=False, hidden_checks=False):
     entry.connect("notify::has-focus", publish)
     if notebook is not None:
         reveal.connect("clicked", lambda *_: notebook.set_current_page(1))
+        focus_hidden.connect("clicked", lambda *_: hidden_entry.grab_focus())
+        hidden_entry.connect("notify::has-focus", publish)
+        hidden_entry.connect("changed", publish)
         hidden_button.connect("clicked", lambda *_: notebook.set_current_page(0))
         notebook.connect("switch-page", lambda *_: GLib.idle_add(publish))
     window.connect("destroy", Gtk.main_quit)
@@ -221,6 +228,26 @@ def check_hidden(client, native, name, state_file, stderr):
     expect_snapshot(observed)
     row = hidden_row(observed)
     assert "(offscreen)" in row and "Frame:" not in row, row
+    wait_for(lambda: json.loads(state_file.read_text())["focused"], "visible entry focus")
+    for x, y in ((5000, 5000), (-50, -50), (-0.1, 30)):
+        result = client.call("click", name, x=x, y=y)
+        assert result.get("isError") and "outside the window" in text(result), text(result)
+    index = element_index(observed, "Hidden input")
+    for tool, args in (("click", {}), ("set_value", {"value": "wrong field"})):
+        result = client.call(tool, name, element_index=index, **args)
+        assert result.get("isError") and "offscreen" in text(result), text(result)
+        assert json.loads(state_file.read_text())["focused"], state_file.read_text()
+
+    # GTK can focus a widget on an inactive page independently of an OCU click.
+    result = client.call("click", name, element_index=element_index(observed, "Focus other field"),
+                         click_method="accessibility")
+    assert not result.get("isError"), text(result)
+    wait_for(lambda: json.loads(state_file.read_text())["hidden_focus"], "app moved focus to hidden field")
+    observed = client.call("get_app_state", name)
+    result = client.call("type_text", name, text="wrong field 中文🙂")
+    assert result.get("isError") and "offscreen" in text(result), text(result)
+    actual = json.loads(state_file.read_text())
+    assert actual["page"] == 0 and actual["text"] == "" and actual["hidden_text"] == "hidden-value-中文🙂", actual
     result = client.call("click", name, element_index=element_index(observed, "Reveal page"),
                          click_method="accessibility")
     assert not result.get("isError"), result

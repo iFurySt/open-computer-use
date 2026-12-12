@@ -26,6 +26,20 @@ const (
 	valuePoll         = 50 * time.Millisecond
 )
 
+// Only an explicit off-screen mark is conclusive. A covered window can lack SHOWING,
+// and some toolkits expose text without reporting any geometry.
+func offscreenField(node *accessible) bool {
+	if node == nil {
+		return false
+	}
+	coords := coordTypeWindow
+	if node.c.screenPositionsHold(node.Dest) {
+		coords = coordTypeScreen
+	}
+	_, marked := node.placedIn(coords)
+	return marked && (textRoles[node.RoleName()] || node.States().has(stateEditable))
+}
+
 // focusedEditable is the app's focused element, with whether it takes
 // EditableText calls.
 func focusedEditable(window *accessible) (*accessible, bool) {
@@ -46,6 +60,9 @@ func typeIntoApp(app appInfo, window *accessible, text string) (delivered, error
 		return delivered{}, nil
 	}
 	focused, editable := focusedEditable(window)
+	if offscreenField(focused) {
+		return delivered{}, refusal(codeStateUnavailable, "the focused text field is offscreen; focus a visible field first (nothing was typed)")
+	}
 	if focused == nil || !editable && !readsTyping(focused) {
 		target, err := focusWindow(app, window)
 		if err != nil {
@@ -86,10 +103,13 @@ func typeIntoApp(app appInfo, window *accessible, text string) (delivered, error
 			}
 			way.delivery = deliveryUnverified
 			time.Sleep(60 * time.Millisecond)
-			if segment == "" {
+			if segment == "" && i == len(segments)-1 {
 				continue
 			}
 			focused, editable = refocusedEditable(window, focused)
+			if offscreenField(focused) {
+				return delivered{}, uncertain("focus moved to an offscreen text field after Return; earlier input may have been delivered")
+			}
 		}
 		if segment == "" {
 			continue
@@ -298,6 +318,9 @@ func notDelivered(err error) bool {
 // disabled field is refused before anything is written: Qt applies a write to a read-only line edit (6 of 6).
 // A value the element already reads is satisfied with nothing sent.
 func setElementValue(app appInfo, window *accessible, bounds *frame, element *accessible, value string) (delivered, error) {
+	if offscreenField(element) {
+		return delivered{}, refusal(codeStateUnavailable, "the text field is offscreen; show it before setting its value (nothing was written)")
+	}
 	interfaces := element.Interfaces()
 	states := element.States()
 	role := element.RoleName()
