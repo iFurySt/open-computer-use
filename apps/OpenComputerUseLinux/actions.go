@@ -175,6 +175,7 @@ func performDrag(app appInfo, window *accessible, bounds *frame, request linuxRe
 	if err := target.pointerReaches(fromX, fromY); err != nil {
 		return delivered{}, err
 	}
+	defaultVisualCursor.Carry(float64(fromX), float64(fromY), float64(toX), float64(toY), bounds)
 	via, err := desktopDrag(fromX, fromY, toX, toY)
 	return unverifiedVia(via), err
 }
@@ -263,6 +264,7 @@ func performScroll(app appInfo, window *accessible, bounds *frame, request linux
 			return delivered{}, lerr
 		}
 		if err = target.pointerReaches(x, y); err == nil {
+			defaultVisualCursor.MoveAndSettle(float64(x), float64(y), bounds)
 			return wheel(target, x, y, request.Direction, clicks)
 		}
 	}

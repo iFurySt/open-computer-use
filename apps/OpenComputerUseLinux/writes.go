@@ -327,6 +327,9 @@ func setElementValue(app appInfo, window *accessible, bounds *frame, element *ac
 	if err := refuseUnsettable(states, role); err != nil {
 		return delivered{}, err
 	}
+	if cx, cy, hasCenter := elementScreenCenter(bounds, nil, element); hasCenter {
+		defaultVisualCursor.MoveAndSettle(cx, cy, bounds)
+	}
 	// A spin button's number goes through its Value, and is judged there, never by its text: text typed into it
 	// stays uncommitted until it is activated, so the entry can read "7" while the app holds 4 (a set judged by the
 	// text sent nothing and answered ok). Setting the number it already holds changes nothing.

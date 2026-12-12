@@ -133,6 +133,8 @@ func (x *x11Backend) readWindow(place windowPlace) (*image.RGBA, error) {
 		return nil, err
 	}
 	if len(hidden) == 0 && onScreen == place.onScr {
+		resume := defaultVisualCursor.SuspendForCapture()
+		defer resume()
 		return x.readImage(xproto.Drawable(x.root), onScreen)
 	}
 	if !x.composite || !x.damage {
@@ -171,6 +173,9 @@ func (x *x11Backend) hiddenParts(top xproto.Window, rect image.Rectangle) ([]ima
 	}
 	var hidden []image.Rectangle
 	for i := range windows {
+		if isCursorOverlayWindow(windows[i]) {
+			continue
+		}
 		a, aerr := attributes[i].Reply()
 		g, gerr := geometries[i].Reply()
 		if aerr != nil || gerr != nil {
