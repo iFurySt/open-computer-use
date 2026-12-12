@@ -15,6 +15,33 @@ import (
 
 func delivery(err error) string { return kindOf(err)["delivery"] }
 
+func TestOffscreenFieldRefusesInputBeforeFocusOrWrite(t *testing.T) {
+	bus := startFakeBus(t, "")
+	app, field := fakeField(t, bus, "GTK")
+	field.offMark = true
+	field.text = "original"
+	client := bus.client(t)
+	window, node := client.node(app.name, "/f/window"), client.node(app.name, "/f/field")
+	target := actionTarget{window: window, element: node, bounds: &frame{Width: 500, Height: 400}}
+	for _, tool := range []string{"click", "set_value", "type_text"} {
+		request := linuxRequest{Tool: tool, Element: &elementRecord{ControlType: "entry"}, Text: "probe", Value: "probe"}
+		if tool == "type_text" {
+			target.element, request.Element = nil, nil
+		}
+		_, err := performResolved(target, request)
+		if err == nil || delivery(err) != deliveryNotDelivered || !strings.Contains(err.Error(), "offscreen") {
+			t.Fatalf("%s: expected offscreen refusal, got %v", tool, err)
+		}
+	}
+	if field.text != "original" || app.called("EditableText.InsertText") || app.called("EditableText.SetTextContents") || app.called("Component.GrabFocus") {
+		t.Fatal("the hidden field was focused or written to")
+	}
+	field.offMark, field.noFrame = false, true
+	if offscreenField(node) {
+		t.Fatal("missing geometry alone is not an offscreen mark")
+	}
+}
+
 // B2: an insert the app leaves unanswered is uncertain, so the caller types nothing after it.
 func TestUnansweredInsertIsUncertainNeverRetyped(t *testing.T) {
 	bus := startFakeBus(t, "")

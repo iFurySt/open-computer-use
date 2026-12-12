@@ -219,6 +219,7 @@ func (f *fakeApp) add(t *testing.T, n *fakeNode) *fakeNode {
 			},
 		},
 		atspiPrefix + "Component": {
+			"GrabFocus": func() (bool, *dbus.Error) { return false, f.answer("Component.GrabFocus") },
 			"GetExtents": func(uint32) (struct{ X, Y, W, H int32 }, *dbus.Error) {
 				if n.noFrame {
 					return struct{ X, Y, W, H int32 }{0, 0, 0, 0}, f.answer("Component.GetExtents")

@@ -6,6 +6,24 @@ import (
 	"github.com/jezek/xgb/xproto"
 )
 
+func TestClickPointChecksWindowBeforeAndAfterRounding(t *testing.T) {
+	bounds := &frame{X: -120, Y: 40, Width: 100, Height: 80}
+	for _, point := range [][2]float64{
+		{5000, 5000}, {-50, -50}, {-0.1, 30}, {12, -0.1}, {100, 10}, {10, 80}, {99.9, 0}, {0, 79.9},
+	} {
+		_, _, err := clickPoint(bounds, nil, &point[0], &point[1])
+		if err == nil || delivery(err) != deliveryNotDelivered {
+			t.Errorf("point %v: expected refusal, got %v", point, err)
+		}
+	}
+	for _, point := range [][2]float64{{0, 0}, {99, 79}} {
+		x, y, err := clickPoint(bounds, nil, &point[0], &point[1])
+		if err != nil || x != int(point[0])-120 || y != int(point[1])+40 {
+			t.Errorf("point %v: got %d, %d, %v", point, x, y, err)
+		}
+	}
+}
+
 // B25, T18: same-title twins of one process are told apart by screen position or by being the active one, and refused
 // when nothing separates them, never matched to the first one found.
 func TestPickWindowTellsTwinsApartOrRefuses(t *testing.T) {

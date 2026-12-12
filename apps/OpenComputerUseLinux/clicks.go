@@ -80,6 +80,10 @@ func fills(inner, outer *frame) bool {
 // --- performing an action -----------------------------------------------------
 
 func performClick(app appInfo, window *accessible, bounds *frame, request linuxRequest, element *accessible) (delivered, error) {
+	// GrabFocus can move the caret to a hidden notebook page even when the click ultimately fails.
+	if offscreenField(element) {
+		return delivered{}, refusal(codeStateUnavailable, "the text field is offscreen; show it before clicking (nothing was clicked)")
+	}
 	button := defaultString(request.MouseButton, "left")
 	count := request.ClickCount
 	if count < 1 {
@@ -138,6 +142,22 @@ func leaveOver(bounds *frame, element *accessible) {
 	}
 }
 
+// Validate both the requested window point and the pixel it rounds to before raising any window.
+// An element may live in a separate popup, so its receiver is checked at the point of delivery.
+func clickPoint(bounds *frame, record *elementRecord, x, y *float64) (int, int, error) {
+	px, py, err := screenPoint(bounds, record, x, y)
+	if err != nil || record != nil && record.Frame != nil {
+		return px, py, err
+	}
+	inside := func(x, y float64) bool {
+		return x >= 0 && x < bounds.Width && y >= 0 && y < bounds.Height
+	}
+	if !inside(*x, *y) || !inside(float64(px)-bounds.X, float64(py)-bounds.Y) {
+		return 0, 0, refusalf(codeInvalidArgs, "the point (%g, %g) is outside the window, so nothing was clicked", *x, *y)
+	}
+	return px, py, nil
+}
+
 // pointerClick clicks where the element (or the given point) is now, once the window is in front and nothing else
 // is at that point.
 func pointerClick(app appInfo, window *accessible, bounds *frame, request linuxRequest, element *accessible, button string, count int) (delivered, error) {
@@ -156,7 +176,7 @@ func pointerClick(app appInfo, window *accessible, bounds *frame, request linuxR
 			record = &copy
 		}
 	}
-	x, y, err := screenPoint(bounds, record, request.X, request.Y)
+	x, y, err := clickPoint(bounds, record, request.X, request.Y)
 	if err != nil {
 		return delivered{}, err
 	}
