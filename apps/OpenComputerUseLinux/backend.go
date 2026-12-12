@@ -70,6 +70,12 @@ func runLinuxRequest(request linuxRequest) (response *linuxResponse, err error) 
 			return &linuxResponse{Error: err.Error()}, nil
 		}
 		return &linuxResponse{OK: true, Text: text}, nil
+	case "query":
+		text, lite, err := runQuery(client, request)
+		if err != nil {
+			return &linuxResponse{Error: err.Error()}, nil
+		}
+		return &linuxResponse{OK: true, Text: text, Snapshot: lite}, nil
 	case "get_app_state":
 		snapshot, err := buildSnapshot(client, request)
 		if err != nil {

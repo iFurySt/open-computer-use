@@ -11,9 +11,9 @@
 
 | 区域 | 评分 | 原因 | 下一步 |
 | --- | --- | --- | --- |
-| 产品面 | B | 已经有 Swift 本地 `computer-use` MCP server、默认 app 模式权限引导，以及共享的 9 个核心 tools；macOS 另有 query 和 select_text，macOS / Windows 都支持 list_windows、get_app_state 的 window_id 和对应的 JS 接口。 | 继续收敛复杂 AX 场景下的 state rendering 细节、权限 UI 和更清晰的用户错误提示。 |
+| 产品面 | B | 已经有 Swift 本地 `computer-use` MCP server、默认 app 模式权限引导，以及共享的 9 个核心 tools；macOS 另有 `query` 和 `select_text`，Linux 已支持 `query` 与无索引坐标/居中 `scroll`，macOS / Windows 都支持 `list_windows`、`get_app_state` 的 `window_id` 和对应的 JS 接口。 | 继续收敛复杂 AX 场景下的 state rendering 细节、权限 UI 和更清晰的用户错误提示。 |
 | Windows runtime | C | 已新增独立 Go `.exe`，通过 Windows UI Automation + Win32 window message 暴露同样 9 个 tools、MCP server 和 `call --calls`；默认不再自动启动 app、执行 `SetFocus`，或让 `type_text` 走可能抢前台的 UIA text fallback；截图会过滤隐藏、最小化、cloaked、离屏和退化窗口，并在 Go 层复核 PNG，但整体仍是功能性第一版。 | 维护 WPF 观察 / 输入 / 截图边界 fixture 和 Windows PR smoke，扩展更多工具与 toolkit；补 installer/signing，以及更原生的 Go UIA 实现或更稳定的 bridge。 |
-| Linux runtime | C | 独立 Go binary 在进程内经 D-Bus 直接读写 AT-SPI2（不依赖 Python），暴露同样 9 个 tools、MCP server 和 `call --calls`；截图在 X11 取窗口自身像素，GNOME Wayland 经 Screenshot portal；已接入 npm bundled artifact 分发。coordinate input 仍不是通用后台模型。 | 扩展隔离 GTK smoke 的工具覆盖；布局打不出的字符经剪贴板粘贴、combo box 选项的 `set_value`。 |
+| Linux runtime | C | 独立纯 Go binary（`CGO_ENABLED=0`）在进程内经 D-Bus 直接读写 AT-SPI2（不依赖 Python），暴露 9 个核心 tools 与 `query`、支持无索引坐标/居中 `scroll` 以及 X11 同进程弹窗/菜单截图合成；已接入 npm bundled artifact 分发。coordinate input 仍不是通用后台模型。 | 扩展隔离 GTK smoke 的工具覆盖；补齐 `list_windows`/`window_id`、剪贴板粘贴回退、combo box 选项的 `set_value` 与视觉光标叠加层。 |
 | macOS Locked Use | D | 已有签名 Broker / 插件、双进程保护、原生租约与恢复入口，离线和遮罩 rehearsal 有回归；安装恢复和无许可双保护释放已实测，独立无遮罩 Return 解锁 / 重锁已实测，受保护自动解锁 / AX / SCK / 重锁及隔离 legacy Keychain 已有一轮实测通过，完整会话认证状态 / 故障链路尚未通过实测；正常启用改为管理员 enable 与签名校验，普通 enable / 正常 MCP 的完整 GUI 闭环已实测。 | 物理覆盖已确认，继续完成 Data Protection / 会话认证状态、Secure Input / 崩溃 / 显示器故障回归及正式发布制品检查。 |
 | 架构文档 | B | 顶层结构、fixture bridge、app 模式和验证路径已经落文档。 | 后续补 release artifact、code signing / notarization 和 host 集成方式。 |
 | 测试 | B | `swift test` + smoke suite 已覆盖 9 个 tools 的回归，并新增了针对“前台焦点是否被抢占”的手工对比样本沉淀。 | 增加更多普通 app 的录制回归，减少只依赖 fixture 和一次性手工检查。 |
