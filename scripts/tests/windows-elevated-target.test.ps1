@@ -18,7 +18,10 @@ public static class OCUWin32 {
 function Assert($condition, $message) { if (-not $condition) { throw $message } }
 function Start-Sleep { param($Milliseconds) }
 function Resolve-App($query) { [pscustomobject]@{ Id = 42; ProcessName = "fixture"; MainWindowHandle = [IntPtr]42 } }
+function Get-ForegroundHandle { [IntPtr]::Zero }
+function Get-ForegroundTakenNote { }
 function Assert-WindowResponds($hwnd, $name) { }
+function Assert-AppNotRefused($process) { }
 function Find-Element($process, $record) { $null }
 function Send-Key($hwnd, $key, $method) { $script:sent++ }
 function Resolve-ObservationOptions($operation) { [pscustomobject]@{ include_ax = $true; include_screenshot = $true } }

@@ -6,13 +6,20 @@ import (
 	"encoding/json"
 	"image"
 	"image/png"
+	"os"
 	"strings"
 	"testing"
 )
 
+// A developer machine may set OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 for daily use; tests that want it set it themselves.
+func TestMain(m *testing.M) {
+	os.Unsetenv("OPEN_COMPUTER_USE_STRICT_BACKGROUND")
+	os.Exit(m.Run())
+}
+
 func TestToolDefinitionCount(t *testing.T) {
-	if got := len(toolDefinitions()); got != 10 {
-		t.Fatalf("toolDefinitions() count = %d, want 10", got)
+	if got := len(toolDefinitions()); got != 15 {
+		t.Fatalf("toolDefinitions() count = %d, want 15", got)
 	}
 }
 
@@ -64,6 +71,23 @@ func TestWindowsGlobalClickRequiresGlobalPointerFallbackOptIn(t *testing.T) {
 	result = newService().click("Notepad", "", &x, &y, 1, "left", "global")
 	if !result.IsError || !strings.Contains(result.Content[0].Text, "No app state is available") {
 		t.Fatalf("authorized global click result = %#v", result)
+	}
+}
+
+func TestStrictBackgroundRefusesGlobalInputEvenWhenAllowed(t *testing.T) {
+	x, y := 10.0, 20.0
+	t.Setenv("OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS", "1")
+	t.Setenv("OPEN_COMPUTER_USE_STRICT_BACKGROUND", "1")
+	if globalPointerFallbacksEnabled() {
+		t.Fatal("strict background left global pointer fallbacks on")
+	}
+	for name, result := range map[string]toolCallResult{
+		"click": newService().click("Notepad", "", &x, &y, 1, "left", "global"),
+		"key":   newService().pressKey("Notepad", "Return", "global"),
+	} {
+		if !result.IsError || !strings.Contains(result.Content[0].Text, "OPEN_COMPUTER_USE_STRICT_BACKGROUND=1") || !strings.Contains(result.Content[0].Text, "nothing was sent") {
+			t.Fatalf("strict background %s result = %#v", name, result)
+		}
 	}
 }
 

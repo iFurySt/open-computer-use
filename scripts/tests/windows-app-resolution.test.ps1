@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RuntimePath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Get-TaskbarWindows", "Resolve-WindowById", "Test-PopupWindow", "Test-PopupOwner", "Get-PopupWindows", "List-Windows")
+$names = @("Resolve-App", "Resolve-ModalWindow", "Get-AppWindows", "List-Apps", "Test-EnvFlagEnabled", "Test-TaskbarClass", "Select-UsableWindow", "Select-AppWindow", "Select-OrdinaryWindow", "Test-GlobalPointerFallbackEnabled", "Get-TaskbarWindows", "Resolve-WindowById", "Test-PopupWindow", "Test-PopupOwner", "Get-PopupWindows", "List-Windows")
 $functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $true)
 if ($functions.Count -ne $names.Count) { throw "Production resolution functions missing: $($names | Where-Object { $_ -notin @($functions | ForEach-Object Name) })" }
 foreach ($function in $functions) { Invoke-Expression $function.Extent.Text }
@@ -25,6 +25,9 @@ public static class OCUWin32 {
 }
 "@
 function Assert($condition, $message) { if (-not $condition) { throw $message } }
+# A window below 24 px a side is a helper; frames are only consulted when nothing is capturable.
+$script:degenerate = @{}
+function Test-DegenerateWindow($hwnd) { [bool]$script:degenerate[[int][int64]$hwnd] }
 # Process.MainWindowHandle as Windows reports it: ApplicationFrameHost owns every UWP frame and names one of them;
 # the UWP apps themselves have none.
 function Get-Process {
@@ -143,11 +146,43 @@ Assert ($listed.Count -eq 7 -and $listed[0].window_id -eq 2004 -and $listed[0].k
     @($listed | Where-Object window_id -eq 3000).Count -eq 0) "list_windows did not return the app's windows"
 Write-Output "Windows: window_id by title, pid and owned window, other-app refusal, missing id, popup classification and list_windows passed."
 
+# A Tauri/WebView2 app: its topmost window is a 16x16 singleton helper, its main window sits below.
+function Get-CapturableWindowFrame($hwnd) { if ($script:capturable -contains [int][int64]$hwnd) { [pscustomobject]@{ x = 0; y = 0; width = 800; height = 600 } } else { $null } }
+function Get-Process { @([pscustomobject]@{ Id = 1200; ProcessName = "modeling-agent"; MainWindowHandle = [IntPtr]1201; MainWindowTitle = "" }) }
+[OCUWin32]::windows.Clear()
+[OCUWin32]::Add(1201, 1200, "", 0, $true, "tao_singleton")
+[OCUWin32]::Add(1202, 1200, "Modeling Agent", 0, $true, "Tauri Window")
+$script:degenerate = @{ 1201 = $true }
+$script:capturable = @(1202)
+foreach ($query in @("1200", "modeling-agent")) {
+    Assert ((Resolve $query).MainWindowHandle -eq [IntPtr]1202) "'$query' picked the 16x16 helper over the main window"
+}
+$script:capturable = @()
+foreach ($query in @("1200", "modeling-agent")) {
+    Assert ((Resolve $query).MainWindowHandle -eq [IntPtr]1202) "'$query' with a minimized main window picked the 16x16 helper"
+}
+# The same windows owned by a hidden parking window (WinForms with ShowInTaskbar off): only a pid reaches them.
+[OCUWin32]::windows.Clear()
+[OCUWin32]::Add(1201, 1200, "", 1299, $true, "tao_singleton")
+[OCUWin32]::Add(1202, 1200, "Modeling Agent", 1299, $true, "Tauri Window")
+Assert ((Resolve "1200").MainWindowHandle -eq [IntPtr]1202) "A pid whose windows are all owned picked the 16x16 helper"
+Write-Output "Helper windows: a pid or name prefers the main window over a 16x16 helper, captured or minimized."
+# OPEN_COMPUTER_USE_STRICT_BACKGROUND=1 turns off app launch and global input even when their switches are on.
+$env:OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS = "1"; $env:OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH = "1"; $env:OPEN_COMPUTER_USE_STRICT_BACKGROUND = "1"
+function Start-Process { throw "Strict background launched an app" }
+try {
+    Assert (-not (Test-GlobalPointerFallbackEnabled)) "Strict background left global pointer fallbacks on"
+    Assert ((Resolve "not-running-app") -match 'appNotFound') "Strict background did not refuse an app launch"
+} finally { Remove-Item Env:OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS, Env:OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH, Env:OPEN_COMPUTER_USE_STRICT_BACKGROUND; Remove-Item Function:Start-Process }
+Write-Output "Strict background: global input and app launch stay off with their switches on."
 # Production dispatch must never post to the host frame when it is mapped to another app.
 $dispatch=@($ast.EndBlock.Statements|Where-Object{$_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -match '\$operation\.tool'})
 $script:windowEnabled=$true;$script:hosted=$true
 function Resolve-App($query) { [pscustomobject]@{Id=300;ProcessName='hosted';MainWindowHandle=[IntPtr]90;ContentWindowHandle=91;HostProcessId=600;Hosted=$script:hosted;Enabled=$script:windowEnabled} }
+function Get-ForegroundHandle { [IntPtr]::Zero }
+function Get-ForegroundTakenNote { }
 function Assert-InputAllowed($process) { }
+function Assert-AppNotRefused($process) { }
 function Assert-WindowResponds($hwnd,$name) { }
 function Find-Element($process,$record) { $null }
 function Invoke-TypeText($process,$text) { $false }

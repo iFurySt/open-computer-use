@@ -45,9 +45,12 @@ Assert ((Get-MainElement $process) -eq "window" -and [OCUWin32]::probes -eq 1) "
 function Start-Sleep { param($Milliseconds) }
 function Resolve-App($query) { $process }
 function Assert-InputAllowed($process) { }
+function Assert-AppNotRefused($process) { }
 function Find-Element($proc, $record) { $null }
 function Send-Key($hwnd, $key, $method) { $script:sent++ }
 function Build-Snapshot { [pscustomobject]@{ app = [pscustomobject]@{ pid = 42 } } }
+function Get-ForegroundHandle { [IntPtr]::Zero }
+function Get-ForegroundTakenNote { }
 function Dispatch($operation) { $response = $null; Invoke-Expression $dispatch[0].Extent.Text; return $response }
 Reset @($true, $true)
 $r = Dispatch ([pscustomobject]@{ tool = "press_key"; app = "fixture"; key = "Return" })
