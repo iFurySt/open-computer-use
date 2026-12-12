@@ -255,7 +255,16 @@ func performScroll(app appInfo, window *accessible, bounds *frame, request linux
 		pages = 1
 	}
 	clicks := int(math.Ceil(pages * 5))
-	x, y, err := screenPoint(bounds, request.Element, nil, nil)
+	var x, y int
+	var err error
+	if request.Element != nil || (request.X != nil && request.Y != nil) {
+		x, y, err = screenPoint(bounds, request.Element, request.X, request.Y)
+	} else if bounds != nil && bounds.Width > 0 && bounds.Height > 0 {
+		x = int(math.Round(bounds.X + bounds.Width/2))
+		y = int(math.Round(bounds.Y + bounds.Height/2))
+	} else {
+		err = refusal(codeStateUnavailable, "scroll requires an element, coordinates, or window bounds")
+	}
 	if err == nil {
 		// The wheel goes to the window under the pointer: no activation, so long as nothing covers the point.
 		target, lerr := locateWindow(app, window)

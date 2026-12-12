@@ -23,7 +23,7 @@ var keyMethodValues = []string{"auto", "sky_key"}
 
 var windowPlacementValues = []string{"keep", "agent_display", "restore"}
 
-const serverInstructions = "Computer Use tools let you interact with Linux desktop apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Linux actions use AT-SPI2 semantic actions and editable text APIs first. Coordinate mouse and key synthesis are best-effort fallbacks and are not a universal Wayland background input model."
+const serverInstructions = "Computer Use tools let you interact with Linux desktop apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, query, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Linux actions use AT-SPI2 semantic actions and editable text APIs first. Coordinate mouse and key synthesis are best-effort fallbacks and are not a universal Wayland background input model."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -164,6 +164,10 @@ type linuxRequest struct {
 	MaxTreeNodes int            `json:"max_tree_nodes,omitempty"`
 	MaxTreeDepth int            `json:"max_tree_depth,omitempty"`
 	SkipReadBack bool           `json:"skip_read_back,omitempty"`
+	QueryText    string         `json:"query_text,omitempty"`
+	QueryRole    string         `json:"query_role,omitempty"`
+	QueryExact   bool           `json:"query_exact,omitempty"`
+	QueryLimit   int            `json:"query_limit,omitempty"`
 }
 
 type textLimit struct {
@@ -198,6 +202,27 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 	switch name {
 	case "list_apps":
 		return s.listApps()
+	case "query":
+		exact, err := optionalBool(args, "exact")
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		limit, err := optionalPositiveInt(args, "limit")
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		maxNodes, err := optionalPositiveInt(args, "max_nodes")
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		return s.query(
+			requiredString(args, "app"),
+			optionalString(args, "text"),
+			optionalString(args, "role"),
+			exact != nil && *exact,
+			limit,
+			maxNodes,
+		)
 	case "get_app_state":
 		maxTreeNodes, err := optionalPositiveInt(args, "max_tree_nodes")
 		if err != nil {
@@ -257,7 +282,9 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 		return s.scroll(
 			requiredString(args, "app"),
 			requiredString(args, "direction"),
-			requiredElementIndex(args),
+			optionalElementIndex(args),
+			optionalFloat(args, "x"),
+			optionalFloat(args, "y"),
 			floatValue(optionalFloat(args, "pages"), 1),
 		)
 	case "drag":
@@ -301,6 +328,39 @@ func (s *service) listApps() toolCallResult {
 	}
 	if strings.TrimSpace(response.Text) == "" {
 		response.Text = "No running top-level apps are visible to this Linux runtime."
+	}
+	return textResult(response.Text, false)
+}
+
+func (s *service) query(app, text, role string, exact bool, limit, maxNodes *int) toolCallResult {
+	if app == "" {
+		return textResult("Missing required argument: app", true)
+	}
+	if strings.TrimSpace(text) == "" && strings.TrimSpace(role) == "" {
+		return textResult("query requires text and/or role", true)
+	}
+	req := linuxRequest{
+		Tool:       "query",
+		App:        app,
+		QueryText:  text,
+		QueryRole:  role,
+		QueryExact: exact,
+	}
+	if limit != nil {
+		req.QueryLimit = *limit
+	}
+	if maxNodes != nil {
+		req.MaxTreeNodes = *maxNodes
+	}
+	response, err := s.run(req)
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+	if !response.OK {
+		return textResult(response.Error, true)
+	}
+	if response.Snapshot != nil {
+		s.rememberSnapshot(app, response.Snapshot)
 	}
 	return textResult(response.Text, false)
 }
@@ -397,12 +457,12 @@ func (s *service) performSecondaryAction(app, elementIndex, action string) toolC
 	return s.actionResult(app, linuxRequest{Tool: "perform_secondary_action", App: app, Element: record, Action: action})
 }
 
-func (s *service) scroll(app, direction, elementIndex string, pages float64) toolCallResult {
+func (s *service) scroll(app, direction, elementIndex string, x, y *float64, pages float64) toolCallResult {
 	if app == "" {
 		return textResult("Missing required argument: app", true)
 	}
-	if elementIndex == "" {
-		return textResult("Missing required argument: element_index", true)
+	if (x == nil) != (y == nil) {
+		return textResult("scroll x and y must be provided together", true)
 	}
 	normalized := strings.ToLower(direction)
 	if normalized != "up" && normalized != "down" && normalized != "left" && normalized != "right" {
@@ -415,11 +475,26 @@ func (s *service) scroll(app, direction, elementIndex string, pages float64) too
 	if snapshot == nil {
 		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
 	}
-	record, err := lookupElement(snapshot, elementIndex)
-	if err != nil {
-		return textResult(err.Error(), true)
+	if elementIndex == "" && x != nil && y != nil && snapshot.ScreenshotOmitted {
+		return textResult("Screenshot omitted by include_screenshot=false; request a screenshot before screenshot-coordinate actions.", true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "scroll", App: app, Element: record, Direction: normalized, Pages: pages})
+	req := linuxRequest{
+		Tool:         "scroll",
+		App:          app,
+		X:            x,
+		Y:            y,
+		Direction:    normalized,
+		Pages:        pages,
+		WindowBounds: snapshot.WindowBounds,
+	}
+	if elementIndex != "" {
+		record, err := lookupElement(snapshot, elementIndex)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		req.Element = record
+	}
+	return s.actionResult(app, req)
 }
 
 func (s *service) drag(app string, fromX, fromY, toX, toY *float64) toolCallResult {
@@ -1305,15 +1380,30 @@ func toolDefinitions() []toolDefinition {
 			}, []string{"app", "key"}),
 		},
 		{
+			Name:        "query",
+			Description: "Targeted accessibility lookup: find controls in the app's current window using bounded AX traversal, with no full snapshot and no screenshot. Returns matches with truncated, stop_reason, visited_nodes and window_id metadata. Each match has a session-local `index` usable by element actions. Requires text and/or role. This tool is part of plugin `Computer Use`.",
+			Annotations: readOnlyAnnotations(),
+			InputSchema: objectSchema(map[string]any{
+				"app":       stringProperty("App name or bundle identifier"),
+				"text":      stringProperty("Match text in the control's title, description or value. Case-insensitive substring unless exact is true."),
+				"role":      stringProperty("Match this accessibility role (the AX prefix is optional, e.g. button or AXButton)"),
+				"exact":     map[string]any{"type": "boolean", "description": "Require a complete text match instead of a substring. Defaults to false."},
+				"limit":     positiveIntegerProperty("Maximum matches to return. Defaults to 20; capped at 100."),
+				"max_nodes": positiveIntegerProperty("Node cap for AX traversal. Defaults to 500; capped at 5000."),
+			}, []string{"app"}),
+		},
+		{
 			Name:        "scroll",
-			Description: "Scroll an element in a direction by a number of pages. This tool is part of plugin `Computer Use`.",
+			Description: "Scroll an element by index, at screenshot pixel coordinates (x, y), or at the window center when neither is given. This tool is part of plugin `Computer Use`.",
 			Annotations: defaultAnnotations(),
 			InputSchema: objectSchema(map[string]any{
 				"app":           stringProperty("App name or bundle identifier"),
 				"direction":     stringProperty("Scroll direction: up, down, left, or right"),
-				"element_index": stringProperty("Element identifier"),
+				"element_index": stringProperty("Optional element identifier to scroll. Omit to scroll at (x, y) or the window center."),
+				"x":             numberProperty("Optional X coordinate in screenshot pixel coordinates (must be paired with y)"),
+				"y":             numberProperty("Optional Y coordinate in screenshot pixel coordinates (must be paired with x)"),
 				"pages":         numberProperty("Number of pages to scroll. Fractional values are supported. Defaults to 1"),
-			}, []string{"app", "element_index", "direction"}),
+			}, []string{"app", "direction"}),
 		},
 		{
 			Name:        "set_value",
