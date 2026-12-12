@@ -116,6 +116,9 @@ func performClick(app appInfo, window *accessible, bounds *frame, request linuxR
 		if ok, err := semantic(); err != nil {
 			return delivered{}, err
 		} else if ok {
+			if cx, cy, hasCenter := elementScreenCenter(bounds, request.Element, element); hasCenter {
+				defaultVisualCursor.MoveAndClick(cx, cy, count, button, bounds)
+			}
 			if strings.EqualFold(verb, "clickAncestor") {
 				leaveOver(bounds, element)
 			}
@@ -199,6 +202,7 @@ func pointerClick(app appInfo, window *accessible, bounds *frame, request linuxR
 		return hitsElement(root, element, x, y)
 	}
 	var via string
+	defaultVisualCursor.MoveAndClick(float64(x), float64(y), count, button, bounds)
 	err = pressEach(count, receiver, func() (err error) { via, err = desktopClick(x, y, button, 1); return err })
 	return unverifiedVia(via), err
 }
@@ -268,6 +272,9 @@ func invokeSecondaryAction(element *accessible, action string) (delivered, error
 				}
 				if !ok {
 					return delivered{}, refusalf(codeActionFailed, "%s was declined by the app (nothing ran)", action)
+				}
+				if cx, cy, hasCenter := elementScreenCenter(nil, nil, element); hasCenter {
+					defaultVisualCursor.MoveAndClick(cx, cy, 1, "right", nil)
 				}
 				return unverifiedVia("atspi_action:" + candidate.Name), nil
 			}

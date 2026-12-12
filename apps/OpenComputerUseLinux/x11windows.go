@@ -99,6 +99,9 @@ func (x *x11Backend) unmanagedTopLevels() []uint32 {
 	}
 	var ids []uint32
 	for _, w := range tree.Children {
+		if isCursorOverlayWindow(w) {
+			continue
+		}
 		attributes, err := xproto.GetWindowAttributes(x.conn, w).Reply()
 		if err != nil || attributes.MapState != xproto.MapStateViewable || attributes.OverrideRedirect {
 			continue
@@ -132,7 +135,11 @@ func (x *x11Backend) Windows() []x11Window {
 	}
 	windows := make([]x11Window, 0, len(ids))
 	for i, id := range ids {
-		windows = append(windows, asks[i].window(xproto.Window(id)))
+		w := xproto.Window(id)
+		if isCursorOverlayWindow(w) {
+			continue
+		}
+		windows = append(windows, asks[i].window(w))
 	}
 	return windows
 }
