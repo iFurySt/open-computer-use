@@ -60,3 +60,11 @@ func (a *accessible) setCurrentValue(value float64) error {
 	}
 	return nil
 }
+
+func (a *accessible) selectChild(index int) (bool, error) {
+	return a.boolWrite("selecting the item", "Selection.SelectChild", int32(index))
+}
+
+func (a *accessible) clearSelection() (bool, error) {
+	return a.boolWrite("clearing the selection", "Selection.ClearSelection")
+}

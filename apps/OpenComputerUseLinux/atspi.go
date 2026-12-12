@@ -45,6 +45,7 @@ const (
 	stateIconified  = 15
 	stateModal      = 16
 	stateMultiLine  = 17
+	stateMultiSel   = 18
 	statePressed    = 20
 	stateSelectable = 22
 	stateSelected   = 23
