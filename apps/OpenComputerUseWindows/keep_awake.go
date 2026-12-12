@@ -104,7 +104,7 @@ func runKeepAwake(args []string, out io.Writer, acquire sleepRequest) error {
 			limit = fmt.Sprintf(" for %d s", seconds)
 		}
 		if options.lid {
-			limit += " (verified lid policy at startup)"
+			limit += " (lid protection requested on AC and battery)"
 		}
 		if _, err := fmt.Fprintf(out, "Preventing idle system sleep%s. Press Ctrl+C to stop.\n", limit); err != nil {
 			return err

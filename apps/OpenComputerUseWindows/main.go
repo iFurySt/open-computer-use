@@ -1168,7 +1168,11 @@ func textLimitProperty(description string) map[string]any {
 }
 
 func main() {
-	if err := runCLI(os.Args[1:], os.Stdout); err != nil {
+	handled, err := powerStartup(os.Args[1:])
+	if !handled {
+		err = runCLI(os.Args[1:], os.Stdout)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -1586,7 +1590,7 @@ func helpText(command string) string {
 	case "mcp":
 		return "Usage:\n  open-computer-use.exe mcp\n\nStart the stdio MCP server.\nSet power.keepAwake to true in the OCU config or use OPEN_COMPUTER_USE_KEEP_AWAKE=1 to prevent idle sleep for this server's lifetime.\npower.preventLidSleep requests separate lid protection (OPEN_COMPUTER_USE_PREVENT_LID_SLEEP=1).\n"
 	case "keep-awake":
-		return "Usage:\n  open-computer-use.exe keep-awake [--seconds N] [--prevent-lid-sleep]\n\nPrevent idle system sleep until Ctrl+C or the specified number of seconds.\nThe screen can still lock or turn off. Use --prevent-lid-sleep to verify that closing the lid does nothing on AC and battery. No power plan changes.\n"
+		return "Usage:\n  open-computer-use.exe keep-awake [--seconds N] [--prevent-lid-sleep]\n\nPrevent idle system sleep until Ctrl+C or the specified number of seconds.\nThe screen can still lock or turn off. Use --prevent-lid-sleep for a temporary power plan with no lid action on AC or battery.\n"
 	case "call":
 		return "Usage:\n  open-computer-use.exe call <tool> [--args '<json-object>']\n  open-computer-use.exe call --calls '<json-array>'\n\nThe JSON array form keeps all calls in one process so element_index state can be reused.\n"
 	case "snapshot":

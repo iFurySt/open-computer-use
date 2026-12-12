@@ -7,12 +7,15 @@ import (
 )
 
 func acquireSleepRequest(options sleepOptions) (func(), error) {
+	releaseLid := func() {}
 	if options.lid {
-		if err := checkLidPolicy(); err != nil {
+		var err error
+		releaseLid, err = startLidGuard()
+		if err != nil {
 			return nil, err
 		}
 		if !options.idle {
-			return func() {}, nil
+			return releaseLid, nil
 		}
 	}
 	const (
@@ -25,10 +28,12 @@ func acquireSleepRequest(options sleepOptions) (func(), error) {
 	previous, _, err := setState.Call(continuous | systemRequired)
 	if previous == 0 {
 		runtime.UnlockOSThread()
+		releaseLid()
 		return nil, fmt.Errorf("SetThreadExecutionState failed: %w", err)
 	}
 	return func() {
 		setState.Call(continuous | previous)
 		runtime.UnlockOSThread()
+		releaseLid()
 	}, nil
 }
