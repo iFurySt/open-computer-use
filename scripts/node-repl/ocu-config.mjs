@@ -4,7 +4,6 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 export const settings = {
-  "virtualDisplay.enabled": { default: false, env: "OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED", boolean: true },
   "image.format": { default: "png", env: "OPEN_COMPUTER_USE_IMAGE_FORMAT", choices: ["png", "jpg", "webp"] },
   "image.jpegQuality": { default: 0.8, env: "OPEN_COMPUTER_USE_IMAGE_JPEG_QUALITY", min: 0, max: 1 },
   "image.maxLongEdgePixels": { default: 1280, env: "OPEN_COMPUTER_USE_IMAGE_MAX_DIMENSION", min: 1, max: 16384, integer: true, nullable: true },
@@ -48,7 +47,7 @@ export function readConfig(file) {
   try { value = JSON.parse(readFileSync(file, "utf8")); }
   catch (error) { throw new Error(`Cannot read config ${file}: ${error.message}`); }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Config must be a JSON object");
-  for (const section of ["image", "virtualDisplay"]) {
+  for (const section of ["image"]) {
     if (value[section] !== undefined && (!value[section] || typeof value[section] !== "object" || Array.isArray(value[section]))) throw new Error(`Config ${section} must be an object`);
   }
   return value;
@@ -70,7 +69,6 @@ export function inspectConfig(env = process.env) {
     if (env[spec.env] !== undefined) {
       try { value = validateSetting(key, env[spec.env], { fromText: true }); source = "env"; }
       catch (error) {
-        if (key === "virtualDisplay.enabled") { value = false; source = "default"; }
         warnings.push(`${spec.env}: ${error.message}`);
       }
     }
@@ -95,7 +93,7 @@ export function configCommand(argv, env = process.env) {
   if (action === "list" && (argv.length <= 1 || (argv.length === 2 && argv[1] === "--json"))) {
     const report = inspectConfig(env);
     if (argv[1] === "--json") return JSON.stringify(report, null, 2);
-    return [`Config: ${report.path}`, "Screenshot and virtual display settings apply to macOS.", ...Object.entries(report.values).map(([key, value]) => `${key} = ${value} (${report.sources[key]})`), ...report.warnings.map(w => `Warning: ${w}`)].join("\n");
+    return [`Config: ${report.path}`, "Screenshot settings apply to macOS.", ...Object.entries(report.values).map(([key, value]) => `${key} = ${value} (${report.sources[key]})`), ...report.warnings.map(w => `Warning: ${w}`)].join("\n");
   }
   if (action === "get" && argv.length === 2) {
     validateKey(argv[1]); return String(inspectConfig(env).values[argv[1]]);
@@ -129,10 +127,8 @@ image.maxLongEdgePixels: maximum long edge in pixels (null disables).
 image.scaleDownAfterMaxSize: true resizes oversized images; false omits them.
 image.discardBelowPixelCount: omit when width * height is below this total pixel count (0 disables).
 Formats: png (default), jpg, webp (lossless); jpeg is a jpg alias.
-Precedence: environment > config file > defaults. Changes apply on the next capture or tools/list; reconnect MCP clients to refresh cached schemas.
-virtualDisplay.enabled: false by default; true exposes window_placement and permits virtual display creation.
+Precedence: environment > config file > defaults. Changes apply on the next capture.
 Examples:
-  ocu config set virtualDisplay.enabled true
   ocu config set image.format jpg
   ocu config set image.maxLongEdgePixels 1024
   ocu config reset image.format`;

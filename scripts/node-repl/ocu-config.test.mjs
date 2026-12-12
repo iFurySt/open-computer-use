@@ -116,28 +116,10 @@ test("removed byte budgets are rejected and stale values are ignored", t => {
 });
 
 
-test("virtual displays default off and persist independently of screenshot settings", t => {
+test("retired display settings cannot enable placement", t => {
   const env = fixture(t);
-  assert.equal(configCommand(["get", "virtualDisplay.enabled"], env), "false");
-  configCommand(["set", "image.format", "jpg"], env);
-  configCommand(["set", "virtualDisplay.enabled", "true"], env);
-  assert.equal(inspectConfig(env).values["virtualDisplay.enabled"], true);
-  assert.equal(inspectConfig({ ...env, OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "false" }).values["virtualDisplay.enabled"], false);
-  assert.equal(inspectConfig({ ...env, OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED: "1" }).values["virtualDisplay.enabled"], false);
-  assert.throws(() => configCommand(["set", "virtualDisplay.enabled", "1"], env), /true or false/);
-  configCommand(["reset", "virtualDisplay.enabled"], env);
-  assert.equal(inspectConfig(env).values["virtualDisplay.enabled"], false);
-  assert.equal(inspectConfig(env).values["image.format"], "jpg");
-  assert.equal(JSON.parse(readFileSync(env.OPEN_COMPUTER_USE_CONFIG_FILE)).virtualDisplay.enabled, undefined);
-  configCommand(["set", "virtualDisplay.enabled", "true"], env);
-  configCommand(["reset", "image.format"], env);
-  assert.equal(inspectConfig(env).values["virtualDisplay.enabled"], true);
-});
-
-test("invalid persisted virtual display values do not enable the feature", t => {
-  const env = fixture(t);
-  for (const enabled of [1, "true", null, [], {}]) {
-    writeFileSync(env.OPEN_COMPUTER_USE_CONFIG_FILE, JSON.stringify({ virtualDisplay: { enabled } }));
-    assert.equal(inspectConfig(env).values["virtualDisplay.enabled"], false);
-  }
+  writeFileSync(env.OPEN_COMPUTER_USE_CONFIG_FILE, JSON.stringify({ virtualDisplay: { enabled: true } }));
+  env.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED = "true";
+  assert.equal(inspectConfig(env).values["virtualDisplay.enabled"], undefined);
+  assert.throws(() => configCommand(["set", "virtualDisplay.enabled", "true"], env));
 });

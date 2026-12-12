@@ -9,7 +9,6 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { inspectConfig } from "./ocu-config.mjs";
 import { createLoopGuard, waitForSettledState } from "./loop-guard.mjs";
 
 const require = createRequire(import.meta.url);
@@ -41,7 +40,7 @@ The runtime exposes an asynchronous app-bound API:
 - \`await cua.getApp(nameOrBundleID, { initialState? })\`: bind an app; initialState defaults to true. Use false for a lightweight binding before query.
 - \`await app.query({ text?, role?, exact?, limit?, maxNodes?, windowId? })\`: macOS-only AX lookup; returns matches and truncation metadata, with indexes usable in this native session.
 - \`await app.listWindows()\`: macOS and Windows; lists the app's windows as \`[{ window_id, title, bounds, ... } ]\`.
-- \`await app.getAXState({ emit?, textLimit?, maxTreeNodes?, maxTreeDepth?, windowPlacement?, windowId? })\`: windowId (macOS or Windows) selects one of those windows; later actions stay on it until a read without windowId.
+- \`await app.getAXState({ emit?, textLimit?, maxTreeNodes?, maxTreeDepth?, windowId? })\`: windowId (macOS or Windows) selects one of those windows; later actions stay on it until a read without windowId.
 - \`await app.getScreenshot({ emit? })\`
 - \`await app.getAXStateAndScreenshot(options?)\`
 - Optional observation on macOS, Windows and Linux: \`app.getScreenshot({ includeAX: false })\` skips AX/focus/selection and invalidates prior element indexes; refresh AX before element actions. \`app.getAXState({ includeScreenshot: false })\` skips capture; screenshot-coordinate actions require a fresh screenshot. Omitted options retain full native observation.
@@ -56,18 +55,8 @@ The runtime exposes an asynchronous app-bound API:
 
 After actions, call \`getAXState()\` in the same js invocation when the next decision depends on the updated UI. Re-derive element indexes from fresh state after navigation or layout changes. Prefer element indexes over coordinates. Open Computer Use keeps its existing local safety gates, including password-manager denial and explicit authorization for global pointer fallbacks.`;
 
-export function virtualDisplayEnabled(environment = process.env, platform = process.platform) {
-  if (platform !== "darwin") return false;
-  const override = environment.OPEN_COMPUTER_USE_VIRTUAL_DISPLAY_ENABLED;
-  if (override !== undefined) return override === "true";
-  try { return inspectConfig(environment).values["virtualDisplay.enabled"] === true; }
-  catch { return false; }
-}
-
-export function computerUseGuidance(environment = process.env, platform = process.platform) {
-  return virtualDisplayEnabled(environment, platform)
-    ? COMPUTER_USE_GUIDANCE
-    : COMPUTER_USE_GUIDANCE.replace(", windowPlacement?", "");
+export function computerUseGuidance() {
+  return COMPUTER_USE_GUIDANCE;
 }
 
 function asError(error) {
@@ -275,11 +264,8 @@ function optionsToSnapshotArgs(options = {}) {
   if (options.textLimit !== undefined) args.text_limit = options.textLimit;
   if (options.maxTreeNodes !== undefined) args.max_tree_nodes = options.maxTreeNodes;
   if (options.maxTreeDepth !== undefined) args.max_tree_depth = options.maxTreeDepth;
-  if (options.windowPlacement !== undefined) {
-    if (options.windowPlacement === "agent_display" && !virtualDisplayEnabled()) {
-      throw new Error("windowPlacement 'agent_display' is disabled by virtualDisplay.enabled");
-    }
-    args.window_placement = options.windowPlacement;
+  if (options.windowPlacement !== undefined && options.windowPlacement !== "keep") {
+    throw new Error("windowPlacement is no longer supported");
   }
   if (options.windowId !== undefined) args.window_id = options.windowId;
   for (const [option, argument] of [["includeAX", "include_ax"], ["includeScreenshot", "include_screenshot"]]) {

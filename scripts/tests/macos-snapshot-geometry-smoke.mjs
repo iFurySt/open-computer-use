@@ -97,17 +97,9 @@ try {
       writeFileSync(config, JSON.stringify({ virtualDisplay: { enabled } }));
       const snapshot = text(await call('get_app_state', { include_screenshot: false }));
       assert.match(snapshot, /Window:.*\n\n--- display note ---\nThe target window is outside every active display/);
-      assert.equal(snapshot.includes('window_placement=agent_display'), enabled);
+      assert.doesNotMatch(snapshot, /window_placement/);
     }
-    return { virtualDisplayOptIn: 'passed' };
-  });
-  if (displayNoteOnly) await check('parked-window-display-note', async () => {
-    try {
-      const parked = text(await call('get_app_state', { window_placement: 'agent_display', include_screenshot: false }));
-      assert.doesNotMatch(parked, /--- display note ---/);
-    } finally {
-      await call('get_app_state', { window_placement: 'restore', include_screenshot: false });
-    }
+    return { offscreenNote: 'passed' };
   });
   for (const invalid of displayNoteOnly ? [] : ['bad-position', 'bad-size']) await check(invalid, async () => {
     await mode(invalid);

@@ -758,45 +758,11 @@ public final class ComputerUseService {
         app query: String,
         textLimit: SnapshotTextLimit = .defaults,
         treeLimits: AccessibilityTreeLimits = .defaults,
-        windowPlacement: WindowPlacement = .keep,
         observation: SnapshotObservationOptions = .defaults,
         windowID: CGWindowID? = nil
     ) throws -> ToolCallResult {
-        if windowPlacement == .agentDisplay { try VirtualDisplayConfig.current.requireEnabled() }
         try observation.validate()
-        guard windowPlacement != .keep else {
-            return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation, windowID: windowID), style: .fullState)
-        }
-
-        // Explicit placements never activate or raise; they only move the frame.
-        let snapshot = try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, windowID: windowID)
-        guard snapshot.mode != .fixture else {
-            throw ComputerUseError.message("window_placement '\(windowPlacement.rawValue)' is not supported for fixture apps")
-        }
-        switch windowPlacement {
-        case .agentDisplay:
-            guard var windowID = snapshot.targetWindowID, var windowElement = snapshot.windowElement else {
-                throw ComputerUseError.stateUnavailable("window_placement 'agent_display' requires a current target window. Run get_app_state again.")
-            }
-            // A sheet cannot move on its own; park its window and the sheet goes along.
-            if stringValue(of: windowElement, attribute: kAXRoleAttribute) == kAXSheetRole as String {
-                guard let parent = copyParent(of: windowElement),
-                      stringValue(of: parent, attribute: kAXRoleAttribute) == kAXWindowRole as String,
-                      let parentID = SkyLightSPI.shared.windowID(for: parent), parentID != windowID
-                else {
-                    throw ComputerUseError.stateUnavailable("window_placement 'agent_display' requires the sheet's parent window. Run get_app_state again.")
-                }
-                windowElement = parent
-                windowID = parentID
-            }
-            try AgentDisplay.shared.park(windowID: windowID, pid: snapshot.app.pid, window: windowElement)
-        case .restore:
-            try AgentDisplay.shared.restoreAll(pid: snapshot.app.pid)
-        case .keep:
-            break
-        }
-
-        return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, recoveryPolicy: .readOnly, observation: observation, windowID: windowID), style: .fullState)
+        return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation, windowID: windowID), style: .fullState)
     }
 
     public func click(

@@ -90,16 +90,4 @@ final class WindowDisplayNoteTests: XCTestCase {
         XCTAssertFalse(rendered.contains("--- display note ---"))
         XCTAssertEqual(rendered.components(separatedBy: "\n").count, 3)
     }
-
-    func testVirtualDisplayHintRequiresOptIn() throws {
-        let bounds = CGRect(x: 4000, y: 1200, width: 900, height: 700)
-        let disabled = try XCTUnwrap(windowDisplayNote(
-            windowBounds: bounds, activeDisplayBounds: [mainDisplay], virtualDisplayEnabled: false
-        ))
-        let enabled = try XCTUnwrap(windowDisplayNote(
-            windowBounds: bounds, activeDisplayBounds: [mainDisplay], virtualDisplayEnabled: true
-        ))
-        XCTAssertFalse(disabled.contains("agent_display"))
-        XCTAssertTrue(enabled.contains("window_placement=agent_display"))
-    }
 }

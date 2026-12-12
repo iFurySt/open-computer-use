@@ -131,5 +131,4 @@ final class WindowOcclusionKeepAlive: @unchecked Sendable {
 /// boundary. The exit hooks remain a final best-effort fallback.
 public func resetOpenComputerUseBackgroundWindowState() {
     WindowOcclusionKeepAlive.shared.releaseAll()
-    AgentDisplay.shared.restoreAll()
 }
