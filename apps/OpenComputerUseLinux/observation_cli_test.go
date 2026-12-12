@@ -10,7 +10,7 @@ func TestSnapshotObservationFlagsPreserveBudgetsAndBooleanTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app, _, nodes, _, err := parseSnapshotArgs(args)
+	app, _, nodes, _, _, err := parseSnapshotArgs(args)
 	if err != nil || app != "Editor" || nodes == nil || *nodes != 2000 || flags["include_screenshot"] != false {
 		t.Fatalf("%v %v %v", args, flags, err)
 	}

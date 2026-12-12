@@ -70,6 +70,12 @@ func runLinuxRequest(request linuxRequest) (response *linuxResponse, err error) 
 			return &linuxResponse{Error: err.Error()}, nil
 		}
 		return &linuxResponse{OK: true, Text: text}, nil
+	case "list_windows":
+		text, err := listWindowsJSON(client, request.App)
+		if err != nil {
+			return &linuxResponse{Error: err.Error()}, nil
+		}
+		return &linuxResponse{OK: true, Text: text}, nil
 	case "get_app_state":
 		snapshot, err := buildSnapshot(client, request)
 		if err != nil {
@@ -90,7 +96,7 @@ func runLinuxRequest(request linuxRequest) (response *linuxResponse, err error) 
 		return &linuxResponse{OK: true}, nil
 	}
 	effectAfter(at.app, since, watched)
-	snapshot, err := buildSnapshot(client, linuxRequest{App: request.App, IncludeAX: request.IncludeAX,
+	snapshot, err := buildSnapshot(client, linuxRequest{App: request.App, WindowID: request.WindowID, IncludeAX: request.IncludeAX,
 		IncludeScreenshot: request.IncludeScreenshot, TextLimit: request.TextLimit,
 		MaxTreeNodes: request.MaxTreeNodes, MaxTreeDepth: request.MaxTreeDepth})
 	if err != nil {
