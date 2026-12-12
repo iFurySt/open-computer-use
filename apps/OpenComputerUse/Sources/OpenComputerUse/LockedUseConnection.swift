@@ -9,6 +9,7 @@ final class LockedUseConnection: @unchecked Sendable {
     private let mutex = NSLock()
     private let logger = Logger(subsystem: "dev.opencomputeruse.locked-use", category: "AgentRecovery")
     private let clientSocket: Int32
+    private let agentSocketMissing: () -> Bool
     private let prepareDisplay: () -> LockedUseDisplayHold?
     private let connectForAcquisition: (Int32) throws -> LockedUseIPCClient
     private var broker: LockedUseIPCClient?
@@ -32,12 +33,16 @@ final class LockedUseConnection: @unchecked Sendable {
 
     init(
         clientSocket: Int32,
+        agentSocketMissing: @escaping () -> Bool = {
+            Darwin.access(LockedUseIPCEndpoint.agent.path, F_OK) != 0 && errno == ENOENT
+        },
         prepareDisplay: @escaping () -> LockedUseDisplayHold? = LockedUseConnection.prepareDisplay,
         connectForAcquisition: @escaping (Int32) throws -> LockedUseIPCClient = {
             try LockedUseIPCClient(endpoint: .agent,
                 brokerRequirement: LockedUseSigningIdentity.brokerRequirement(), clientSocket: $0)
         }
     ) {
+        self.agentSocketMissing = agentSocketMissing
         self.prepareDisplay = prepareDisplay
         self.connectForAcquisition = connectForAcquisition
         self.clientSocket = dup(clientSocket)
@@ -76,9 +81,16 @@ final class LockedUseConnection: @unchecked Sendable {
         return hold
     }
 
+    private static var unavailableBroker: ComputerUseError {
+        .stateUnavailable("The Mac is locked and Locked Use is unavailable. Unlock normally or run `ocu locked-use status --json` to check the installation.")
+    }
+
     func acquire(session: LockedUseSession, recoveryProbe: Bool = false) throws {
         mutex.lock(); let existing = lease; let denied = stopped || clientDisconnected; mutex.unlock()
         if existing != nil || denied { try validateAction(); return }
+        // Skip the display wake when Locked Use is absent. The socket can also
+        // disappear between this check and the authenticated connection below.
+        if agentSocketMissing() { throw Self.unavailableBroker }
         // Dark-display insurance before the broker's startup deadline starts counting:
         // wake a sleeping display and keep it awake through the whole episode. See
         // LockedUseDisplayPreflight for the failure modes this prevents.
@@ -90,7 +102,12 @@ final class LockedUseConnection: @unchecked Sendable {
         guard !cancelled else {
             throw ComputerUseError.stateUnavailable("Computer Use client disconnected during display preparation.")
         }
-        let connection = try connectForAcquisition(clientSocket)
+        let connection: LockedUseIPCClient
+        do {
+            connection = try connectForAcquisition(clientSocket)
+        } catch let error as POSIXError where error.code == .ENOENT || error.code == .ECONNREFUSED {
+            throw Self.unavailableBroker
+        }
         let reply = try connection.request(.init(operation: recoveryProbe ? .beginRecoveryProbe : .begin, session: session))
         let now = ProcessInfo.processInfo.systemUptime
         let startupDeadline = reply.startupDeadline ?? now + LockedUseStateMachine.unlockTimeout
