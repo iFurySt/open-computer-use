@@ -119,10 +119,11 @@ enum InputSimulation {
         )
     }
 
-    static func typeTextWithSkyLight(_ text: String, windowID: CGWindowID, pid: pid_t) throws {
+    static func typeTextWithSkyLight(_ text: String, windowID: CGWindowID, pid: pid_t, perKeystroke: Bool = false) throws {
         try SkyKeyboardDispatcher.typeText(
             target: SkyKeyboardTarget(windowID: windowID, pid: pid),
-            text: text
+            text: text,
+            perKeystroke: perKeystroke
         )
     }
 
@@ -260,28 +261,73 @@ enum InputSimulation {
         }
     }
 
+    enum KeystrokeStep: Equatable {
+        case keyPress(String)
+        case unicode([UniChar])
+    }
+
+    static func keystrokeSteps(for text: String) -> [KeystrokeStep] {
+        text.map { character in
+            if character.isASCII, let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 {
+                switch scalar.value {
+                case 48...57, 97...122: // '0'...'9', 'a'...'z'
+                    return .keyPress(String(character))
+                case 65...90: // 'A'...'Z'
+                    return .keyPress("shift+\(character.lowercased())")
+                case 9:
+                    return .keyPress("tab")
+                case 10, 13:
+                    return .keyPress("return")
+                case 32:
+                    return .keyPress("space")
+                default:
+                    break
+                }
+            }
+            return .unicode(Array(String(character).utf16))
+        }
+    }
+
+    /// Sends text one discrete key event at a time, using real virtual keyCodes for
+    /// ASCII digits/letters/whitespace so segmented web controls such as Chrome and
+    /// Safari `<input type="date">` accept digits and auto-advance between segments.
+    static func typeTextKeystrokes(_ text: String, pid: pid_t) throws {
+        for step in keystrokeSteps(for: text) {
+            switch step {
+            case .keyPress(let specification):
+                try pressKey(specification, pid: pid)
+            case .unicode(let chunk):
+                try postUnicodeChunk(chunk, pid: pid)
+            }
+        }
+    }
+
     static func typeText(_ text: String, pid: pid_t) throws {
         for chunk in keyboardUnicodeChunks(for: text) {
-            try requireUsableComputerUseSession()
-            var mutableChunk = chunk
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
-                throw ComputerUseError.message("Failed to create keyboard event.")
+            try postUnicodeChunk(chunk, pid: pid)
+        }
+    }
+
+    private static func postUnicodeChunk(_ chunk: [UniChar], pid: pid_t) throws {
+        try requireUsableComputerUseSession()
+        var mutableChunk = chunk
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+            throw ComputerUseError.message("Failed to create keyboard event.")
+        }
+
+        mutableChunk.withUnsafeMutableBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else {
+                return
             }
 
-            mutableChunk.withUnsafeMutableBufferPointer { buffer in
-                guard let baseAddress = buffer.baseAddress else {
-                    return
-                }
-
-                down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: baseAddress)
-                up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: baseAddress)
-            }
-            down.postToPid(pid)
-            up.postToPid(pid)
-            if InputTiming.typeChunkDelay > 0 {
-                Thread.sleep(forTimeInterval: InputTiming.typeChunkDelay)
-            }
+            down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: baseAddress)
+            up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: baseAddress)
+        }
+        down.postToPid(pid)
+        up.postToPid(pid)
+        if InputTiming.typeChunkDelay > 0 {
+            Thread.sleep(forTimeInterval: InputTiming.typeChunkDelay)
         }
     }
 

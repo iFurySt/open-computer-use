@@ -630,8 +630,14 @@ func canUseActivationOnlyClickFallback(role: String?) -> Bool {
     return isSnapshotRootRole(role)
 }
 
+/// Stepper and date-segment controls (such as Chrome and Safari `<input type="date">`
+/// segments) ignore AX string writes and expect discrete per-character keyboard events.
+func isDateOrStepperRole(_ role: String?) -> Bool {
+    role == kAXIncrementorRole as String || role == "AXDateField"
+}
+
 func canUseKeyboardTextFallback(role: String?, roleDescription: String?, isValueSettable: Bool) -> Bool {
-    if isValueSettable {
+    if isValueSettable || isDateOrStepperRole(role) {
         return true
     }
 
@@ -650,6 +656,8 @@ func canUseKeyboardTextFallback(role: String?, roleDescription: String?, isValue
     return roleDescription.contains("text field")
         || roleDescription.contains("text area")
         || roleDescription.contains("text entry")
+        || roleDescription.contains("stepper")
+        || roleDescription.contains("date field")
 }
 
 func isElectronScopedWebRowClickOptimizationTarget(appName: String, bundleIdentifier: String?) -> Bool {
@@ -1139,7 +1147,14 @@ public final class ComputerUseService {
 
         if keyMethod == .skyKey {
             let target = try skyKeyTarget(for: snapshot)
-            try InputSimulation.typeTextWithSkyLight(text, windowID: target.windowID, pid: target.pid)
+            let focusedRole = Self.focusedElement(pid: snapshot.app.pid)
+                .flatMap { stringValue(of: $0, attribute: kAXRoleAttribute) }
+            try InputSimulation.typeTextWithSkyLight(
+                text,
+                windowID: target.windowID,
+                pid: target.pid,
+                perKeystroke: isDateOrStepperRole(focusedRole)
+            )
             return snapshotResult(
                 for: try refreshBoundSnapshot(for: query, recoveryPolicy: keyActionSnapshotRecoveryPolicy(for: keyMethod)),
                 style: .actionResult
@@ -1167,7 +1182,11 @@ public final class ComputerUseService {
         }
 
         try requireCurrentTextFocus(focused, pid: snapshot.app.pid)
-        try InputSimulation.typeText(text, pid: snapshot.app.pid)
+        if isDateOrStepperRole(stringValue(of: focused, attribute: kAXRoleAttribute)) {
+            try InputSimulation.typeTextKeystrokes(text, pid: snapshot.app.pid)
+        } else {
+            try InputSimulation.typeText(text, pid: snapshot.app.pid)
+        }
         return try actionResult(for: query)
     }
 
@@ -2264,6 +2283,7 @@ public final class ComputerUseService {
 
     private func typeTextUsingAccessibility(_ text: String, on element: AXUIElement, pid: pid_t) throws -> Bool {
         if isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) { return false }
+        if isDateOrStepperRole(stringValue(of: element, attribute: kAXRoleAttribute)) { return false }
         let attribute: String
         let value: String
         var caret: Int?
