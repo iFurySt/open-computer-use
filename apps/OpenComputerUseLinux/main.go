@@ -1731,6 +1731,8 @@ func readJSONSource(inline, file string) (string, error) {
 }
 
 func runMCP(stdin io.Reader, stdout io.Writer) error {
+	defaultVisualCursor.Enable()
+	defer defaultVisualCursor.Shutdown()
 	svc := newService()
 	return runMCPTransport(stdin, stdout, func(request map[string]any) map[string]any {
 		return handleMCPRequest(request, svc)
@@ -1738,12 +1740,16 @@ func runMCP(stdin io.Reader, stdout io.Writer) error {
 }
 
 func handleMCPRequest(request map[string]any, svc *service) map[string]any {
+	method, _ := request["method"].(string)
+	if method == "notifications/turn-ended" {
+		defaultVisualCursor.Reset()
+		return nil
+	}
 	// Notifications never execute request methods or produce a response.
 	if _, hasID := request["id"]; !hasID {
 		return nil
 	}
 	id := request["id"]
-	method, _ := request["method"].(string)
 	params, _ := request["params"].(map[string]any)
 	switch method {
 	case "initialize":
