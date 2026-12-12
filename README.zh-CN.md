@@ -87,6 +87,14 @@ Windows 下可直接在 PowerShell 运行。默认写入 `%USERPROFILE%\.codex\c
 }
 ```
 
+### 防止空闲睡眠（可选）
+
+在单独的终端运行 `ocu keep-awake --seconds 3600` 可保活一小时。省略 `--seconds 3600` 时持续到按 Ctrl+C 或进程退出。需要跟随 MCP 时，运行 `ocu config set power.keepAwake true`，再重启服务器。单个服务可用环境变量 `OPEN_COMPUTER_USE_KEEP_AWAKE=1` 或 `0` 覆盖[全局配置](docs/configuration.zh-CN.md)。即使没有任务，只要该 MCP 进程还在运行，就会继续耗电。
+
+默认关闭。锁屏和熄屏仍可正常发生，合盖、低电量或系统策略仍可能触发睡眠。Linux 需要 systemd-logind，保活期间也可能阻止手动挂起。此功能无法唤醒已睡眠的电脑。
+
+合盖保活单独开启。临时使用 `ocu keep-awake --prevent-lid-sleep --seconds 3600`，或同时设置 `power.keepAwake` 和 `power.preventLidSleep` 为 `true` 后重启 MCP。macOS 为实验性支持，Linux 依赖 logind，Windows 按需切换到临时电源计划。请先阅读[平台限制](docs/configuration.zh-CN.md#合盖时保持运行可选)，收纳电脑前结束保活。
+
 ### Skill
 
 一键安装skill：

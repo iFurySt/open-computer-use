@@ -82,3 +82,28 @@ Locked Use Broker uses a one-second timer only when idle or awaiting manual unlo
 Known-peer heartbeat/message revalidation on macOS 14.4+ uses kernel code-hash requirements instead of repeated certificate/disk assessment on the control queue. Forwarded SCM_RIGHTS clients also enter through the signature worker pool with an eight-second deadline; cancellation releases only the borrowed descriptor after in-flight verification finishes, preventing descriptor reuse races without shutting down the caller’s live transport.
 
 Installer removal leaves StagedPlugins to authd. Installation waits only for an existing mismatched cache to disappear or match the expected signature hash, for at most 15 seconds. The smoke controller retains its verified demo after relock/dual release even if manual-unlock observation times out; that timeout remains a failed manual check.
+
+## 防止空闲睡眠
+
+用 `ocu keep-awake --seconds 60` 短时申请，另开终端检查。也可运行 `ocu config set power.keepAwake true` 并重启 MCP。若效果与预期不同，用 `ocu config list --json` 查看来源，再检查宿主的配置路径和环境变量 `OPEN_COMPUTER_USE_KEEP_AWAKE`。MCP 的请求持续到该进程退出，停止当前任务不会释放。多实例时分别核对，每个进程结束后对应请求应消失。
+
+| 平台 | 观察方式 | 回归 |
+| --- | --- | --- |
+| macOS | `pmset -g assertions` 中按 PID 查找 `Open Computer Use keep-awake` 和 `PreventUserIdleSystemSleep` | `swift build --product OpenComputerUse && python3 scripts/tests/macos-keep-awake-smoke.py`，直连 CLI 验证超时、终止和 MCP EOF，不执行锁屏、合盖或睡眠 |
+| Windows | 在管理员终端用 `powercfg /requests` 检查 SYSTEM | 在 Windows 运行 `(cd apps/OpenComputerUseWindows && go test -run TestSleepRequestWindowsState)`，核对线程执行状态的建立与恢复 |
+| Linux | `systemd-inhibit --list` 查找 Open Computer Use 的 sleep 锁 | 在带 dbus-daemon 的 Linux 环境运行 `(cd apps/OpenComputerUseLinux && go test -run TestLogindSleepRequestLifetime)`，通过独立总线和模拟 logind 验证文件描述符生命周期 |
+
+请求成功只表示系统已接受请求。遇到合盖后睡眠，检查系统合盖策略。Linux 如需手动挂起，先结束保活进程。锁屏后的桌面访问仍由平台和 Locked Use 各自控制。
+
+### 合盖保护
+
+- macOS 在机盖打开且没有其他合盖工具会话时运行 `swift build --product OpenComputerUse && OPEN_COMPUTER_USE_TEST_LID_SLEEP=1 python3 scripts/tests/macos-lid-sleep-smoke.py`。该测试会短时调用真实合盖控制接口，验证并发持有、SIGKILL、SIGTERM、MCP EOF、超时及守护进程故障。只检查请求、进程和锁的生命周期，不自动合盖。内核的合盖控制位与 pmset 的 SleepDisabled 不同，不能用后者验证合盖结果。
+- 若进程与守护进程同时被强杀，或有其他工具并发更改共享位，可能无法恢复预期行为。保持机盖打开，停止其他合盖工具和 OCU 实例，关闭配置，必要时重启 Mac。避免合盖运行时放入包内。
+- Linux 在 `systemd-inhibit --list` 中检查 `handle-lid-switch`，并检查桌面自己的合盖策略。Windows 用 `powercfg /getactivescheme` 和 `powercfg /qh SCHEME_CURRENT SUB_BUTTONS` 检查当前计划和两种电源下的合盖动作。
+
+#### Windows 临时计划恢复
+
+- 启动时记录原计划和副本 GUID，恢复文件为 `%LOCALAPPDATA%/OpenComputerUse/Power/session.json`。用户手动选了其他计划时保留选择。若副本名称与标记不匹配、记录损坏或系统拒绝恢复，停止清理并在 stderr 提示。临时计划上的其他编辑不会合并到原计划。
+- 主进程意外结束时守护进程根据管道 EOF 释放。守护进程意外结束时客户端尝试恢复。两者同时被终止、重启或断电时，下一次原生 `mcp`、`keep-awake` 或 `doctor` 会在没有持有者时重试。创建副本到恢复记录落盘之间的中断可能留下未激活副本。组策略、计划切换和 OEM 软件可能影响合盖行为。
+- 恢复异常时先退出所有持有者，执行 `ocu doctor` 重试，检查 `powercfg /list` 和当前计划。若原计划已不存在或恢复失败，在控制面板选择需要的计划后重试。不要删除无法确认归属的计划。
+- 在隔离的 Windows 账户下，设置 `OPEN_COMPUTER_USE_TEST_LID_SLEEP=1` 后在 `apps/OpenComputerUseWindows` 运行 `go test -run TestWindowsLidGuardRoundTrip -v`。该测试也在 GitHub 托管的 Windows runner 上运行，启动两个 CLI 并强制结束，检查活动计划和恢复记录。设备无合盖设置时跳过。不会实际合盖。

@@ -91,6 +91,14 @@ Or add it to your own client manually:
 }
 ```
 
+### Prevent idle sleep (optional)
+
+Run `ocu keep-awake --seconds 3600` in a separate terminal for one hour. Omit `--seconds 3600` to keep the request active until Ctrl+C or process exit. To keep the machine awake whenever MCP runs, use `ocu config set power.keepAwake true` and restart the server. A server can override the [saved setting](docs/configuration.md) with `OPEN_COMPUTER_USE_KEEP_AWAKE=1` or `0`. A long-running server can drain the battery even between tasks.
+
+This is off by default. The screen can still lock or turn off. Closing the lid, low battery, or system policy can still put the computer to sleep. Linux requires systemd-logind and may also block manual suspend while the request is active. This feature cannot wake a sleeping computer.
+
+Lid protection is opt-in. Run `ocu keep-awake --prevent-lid-sleep --seconds 3600` or set both `power.keepAwake` and `power.preventLidSleep` to `true` and restart MCP. macOS support is experimental, Linux needs logind, and Windows uses a temporary power plan when needed. Read the [platform limits](docs/configuration.md#keep-running-with-the-lid-closed-optional) and stop protection before packing the laptop.
+
 ### Skill
 
 Install the skill directly:

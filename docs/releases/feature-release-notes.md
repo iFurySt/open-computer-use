@@ -4,6 +4,7 @@
 
 | 日期 | 功能域 | 用户价值 | 变更摘要 |
 | --- | --- | --- | --- |
+| 2026-12-12 | 防止空闲与合盖睡眠 | 长任务中可让系统保持运行，仍可锁屏和熄屏。 | 新增 `ocu keep-awake`、`--prevent-lid-sleep` 和两个默认关闭的 MCP 配置。macOS 合盖保护为实验性，Windows 按需切换临时电源计划，Linux 依赖 logind。见[配置说明](../configuration.zh-CN.md)。 |
 | 2026-12-10 | v1.1.7 补丁版本 | 修复 macOS 撤罩回复丢失后的重连；支持按窗口选择目标，Linux 不再依赖 Python。 | 版本和平台产物同步到 1.1.7。见[英文发布说明](github/v1.1.7.md)。 |
 | 2026-12-10 | macOS Locked Use | 撤罩回复在传输中丢失后，手动解锁不再因此被旧遮罩持续阻挡。 | 原 Guardian 重连可再次取得已批准的释放指令；开始下一租约仍需双方确认退出。见[故障回放](../locked-use-incident-replay.md)。 |
 

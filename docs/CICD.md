@@ -33,6 +33,8 @@ workflow 显示名为 `locked-use-distribution-tests`，只是测试入口，不
 
 ## Windows 观察与输入回归
 
+Windows Go 测试日志会列出 `TestWindowsLidGuardRoundTrip` 的执行结果，包括是否启用了临时电源计划。缺少合盖设置时会记录跳过原因。手动复现与恢复步骤见 [Windows 临时计划恢复](RELIABILITY.md#windows-临时计划恢复)。
+
 `.github/workflows/windows-observation.yml` 在相关 PR 上运行 Windows Go 测试、PowerShell 生产采集函数测试，以及独立 WPF / native MCP smoke，也支持手动触发。工作流仅需 `contents: read`，沿用固定 SHA 的 checkout / setup-node / setup-go，不发布制品。桌面 smoke 使用自己的窗口，验证采集开关、索引与 UIA 设值，以及正常 / 1x1 / 最小化 / cloaked 窗口的截图边界。输入回归另外验证默认窗口消息滚动、四向物理滚轮、点击 / 拖拽 / 组合键和 stale / 遮挡拒绝，并运行 PowerShell 故障注入测试检查释放保护。复现命令见 [按需观察](selective-observation.md)与 [Windows 输入](windows-input.md)。
 
 ## 推荐接入顺序

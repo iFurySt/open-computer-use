@@ -1168,7 +1168,11 @@ func textLimitProperty(description string) map[string]any {
 }
 
 func main() {
-	if err := runCLI(os.Args[1:], os.Stdout); err != nil {
+	handled, err := powerStartup(os.Args[1:])
+	if !handled {
+		err = runCLI(os.Args[1:], os.Stdout)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -1191,7 +1195,16 @@ func runCLI(args []string, stdout io.Writer) error {
 	case "-v", "--version", "version":
 		fmt.Fprintln(stdout, version)
 		return nil
+	case "keep-awake":
+		return runKeepAwake(args[1:], stdout, acquireSleepRequest)
 	case "mcp":
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			fmt.Fprint(stdout, helpText("mcp"))
+			return nil
+		}
+		if options := mcpSleepOptions(); options.idle || options.lid {
+			return runWithSleepPrevention(options, acquireSleepRequest, func() error { return runMCP(os.Stdin, stdout) })
+		}
 		return runMCP(os.Stdin, stdout)
 	case "doctor":
 		if len(args) > 1 && args[1] == "--json" {
@@ -1575,7 +1588,9 @@ func jsonRPCError(id any, code int, message string) map[string]any {
 func helpText(command string) string {
 	switch command {
 	case "mcp":
-		return "Usage:\n  open-computer-use.exe mcp\n\nStart the stdio MCP server.\n"
+		return "Usage:\n  open-computer-use.exe mcp\n\nStart the stdio MCP server.\nSet power.keepAwake to true in the OCU config or use OPEN_COMPUTER_USE_KEEP_AWAKE=1 to prevent idle sleep for this server's lifetime.\npower.preventLidSleep requests separate lid protection (OPEN_COMPUTER_USE_PREVENT_LID_SLEEP=1).\n"
+	case "keep-awake":
+		return "Usage:\n  open-computer-use.exe keep-awake [--seconds N] [--prevent-lid-sleep]\n\nPrevent idle system sleep until Ctrl+C or the specified number of seconds.\nThe screen can still lock or turn off. Use --prevent-lid-sleep for a temporary power plan with no lid action on AC or battery.\n"
 	case "call":
 		return "Usage:\n  open-computer-use.exe call <tool> [--args '<json-object>']\n  open-computer-use.exe call --calls '<json-array>'\n\nThe JSON array form keeps all calls in one process so element_index state can be reused.\n"
 	case "snapshot":
@@ -1588,6 +1603,7 @@ Usage:
 
 Commands:
   mcp                  Start the stdio MCP server.
+  keep-awake           Prevent idle system sleep until stopped or timed out.
   doctor               Print Windows runtime notes.
   list-apps            Print running apps with top-level windows.
   snapshot <app>       Print the current UI Automation snapshot for an app.
