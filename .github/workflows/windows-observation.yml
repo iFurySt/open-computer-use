@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'apps/OpenComputerUseWindows/**'
+      - 'scripts/node-repl/open-computer-use-cli*'
+      - 'scripts/install-config-helper.mjs'
       - 'scripts/tests/windows-observation*'
       - 'scripts/tests/windows-input*'
       - 'scripts/tests/windows-target*'
@@ -47,6 +49,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: false
+      - name: Windows Codex MCP installer
+        run: node --test --test-name-pattern "Windows install-codex-mcp" scripts/node-repl/open-computer-use-cli.test.mjs
       - name: Windows Go tests and build
         working-directory: apps/OpenComputerUseWindows
         run: |

@@ -76,6 +76,8 @@ open-computer-use install-codex-mcp
 ocu install-codex-mcp
 ```
 
+On Windows, run the same command in PowerShell. It writes to `%USERPROFILE%\.codex\config.toml` or the directory set by `CODEX_HOME`.
+
 Or add it to your own client manually:
 
 ```json

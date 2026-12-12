@@ -1,6 +1,7 @@
 import { configCommand, configHelp } from "./ocu-config.mjs";
 import { spawn } from "node:child_process";
 import { constants as fsConstants, accessSync, existsSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import readline from "node:readline";
@@ -480,7 +481,7 @@ export async function main({
       return 0;
     }
     if (command === "help" && installCommands.has(argv[1])) {
-      writeLine(output, installHelp(installCommands.get(argv[1]), installerUsage(argv[1])));
+      writeLine(output, installHelp(platform === "win32" && argv[1] === "install-codex-mcp" ? "install-config-helper.mjs" : installCommands.get(argv[1]), installerUsage(argv[1])));
       return 0;
     }
     if (command === "config") {
@@ -516,6 +517,17 @@ export async function main({
       }
       assertCodeCapability(report);
       return await runInteractiveRepl({ options, paths, env, input, output, errorOutput });
+    }
+    if (platform === "win32" && command === "install-codex-mcp") {
+      if (["-h", "--help"].includes(argv[1])) {
+        writeLine(output, installHelp("install-config-helper.mjs", installerUsage(command)));
+        return 0;
+      }
+      if (argv.length > 1) throw new Error(`Unknown argument: ${argv[1]}`);
+      const helper = path.join(packageRoot, "scripts", "install-config-helper.mjs");
+      if (!existsSync(helper)) throw new Error(`Missing installer helper at ${helper}.`);
+      const codexHome = env.CODEX_HOME || path.join(env.USERPROFILE || os.homedir(), ".codex");
+      return await runChild(execPath, [helper, "codex-mcp", path.join(codexHome, "config.toml"), "open-computer-use", "open-computer-use"], { env, spawnFn });
     }
     if (installCommands.has(command)) {
       if (platform === "win32") throw new Error(`${command} currently requires a POSIX shell. Configure your MCP client with command "open-computer-use" and args ["mcp"] on Windows.`);
