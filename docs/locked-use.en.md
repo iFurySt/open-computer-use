@@ -24,6 +24,8 @@ ocu locked-use status
 ocu locked-use disable
 ```
 
+If the Mac is locked and Locked Use is unavailable, unlock normally or check the installation with `ocu locked-use status --json`.
+
 Updating OCU does not replace the system components installed by `enable`. If `status` reports different installed and bundled plug-in versions, finish any recovery, run `ocu locked-use disable`, then `ocu locked-use enable` from the updated signed app.
 
 ## Required permissions
