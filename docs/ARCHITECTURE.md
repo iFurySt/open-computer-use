@@ -5,7 +5,7 @@
 ## 当前目录结构
 
 - `apps/OpenComputerUse`
-  主入口，负责 `mcp`、`doctor`、`list-apps`、`snapshot`、`call`、`turn-ended` 等 CLI 命令，以及 `-h` / `--help` / `-v` / `--version` 这类全局参数；不带参数启动时会先检查权限，只有缺失时才进入无 Dock 图标的 app 模式权限引导窗口，`doctor` 也只会在检测到缺失权限时拉起这套 onboarding UI。
+  主入口，负责 `mcp`、`keep-awake`、`doctor`、`list-apps`、`snapshot`、`call`、`turn-ended` 等 CLI 命令，以及 `-h` / `--help` / `-v` / `--version` 这类全局参数；不带参数启动时会先检查权限，只有缺失时才进入无 Dock 图标的 app 模式权限引导窗口，`doctor` 也只会在检测到缺失权限时拉起这套 onboarding UI。
 - `apps/OpenComputerUseFixture`
   本地 GUI fixture app，用来承载低风险、可预测的点击/输入/滚动/拖拽验证路径。
 - `apps/OpenComputerUseSmokeSuite`
@@ -210,6 +210,22 @@
   - `open-computer-use snapshot <app>`
   - `open-computer-use call list_apps`
   - `open-computer-use call --calls '[{"tool":"get_app_state","args":{"app":"TextEdit"}}]'`
+
+## 防止空闲睡眠
+
+三端的 `keep-awake [--seconds N]` 由前台进程持有请求，N 为 1 到 4294967295 的十进制整数，省略时持续到进程退出。原生 `mcp` 在启动时依次读取有效的 `OPEN_COMPUTER_USE_KEEP_AWAKE`（`1` / `true` 或 `0` / `false`）、用户配置 `power.keepAwake`（JSON 布尔值），默认关闭。独立命令始终主动申请。请求跟随进程，跨越 turn，包含等待任务的时间。多个持有者各自释放。申请失败时输出错误并以非零状态退出，MCP stdout 仅写协议消息。
+
+- macOS 在 CLI 或 MCP 代理进程申请 IOKit `PreventUserIdleSystemSleep`，不交给常驻 app agent。已有 Locked Use 显示器预检独立运行。
+- Windows 将 Go 调用方固定到同一 OS 线程，通过 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` 申请，退出时恢复原线程状态。
+- Linux 通过系统总线请求 logind `Inhibit("sleep", …, "block")`，持有返回的文件描述符直到释放。该锁也可能拦截手动挂起。缺少 logind 或权限不足时申请会失败。
+
+独立命令增加 `--prevent-lid-sleep` 同时请求合盖保护和空闲保活。MCP 启动时按相同优先级独立解析 `OPEN_COMPUTER_USE_PREVENT_LID_SLEEP` 和 `power.preventLidSleep`，默认关闭。独立命令不读取两个 MCP 配置项。
+
+- macOS 用同一可执行文件启动普通用户权限的合盖守护进程。通过 `IOPMrootDomain` 的 `kPMSetClamshellSleepState` 设置共享位，按用户目录中的文件锁串行化首个申请与最后一次释放。守护进程在主进程断开管道或死亡时清理，已确认启动的守护进程异常退出时由仍在运行的主进程尝试恢复。此接口不提供按进程拥有的令牌。检测到既有禁用策略或 Amphetamine 活跃断言时拒绝首次申请，其他用户、第三方并发写入以及电源切换无法完全协调。未引入管理员安装或 pmset 持久化修改。
+- Linux 根据两个开关分别或一起申请 logind 的 `sleep` 和 `handle-lid-switch`，共用一个文件描述符。独立处理合盖的桌面不一定遵循 logind 策略。
+- Windows 由同一二进制的无控制台子进程持有合盖保护。通过 PowrProf 检查组策略、接电和电池动作。两者均为 0 时直接沿用，否则复制、标记电源计划，先保存恢复信息，再修改并激活副本，读回验证。文件共享模式协调同一用户的多个实例，父进程管道断开后，最后一个持有者尝试恢复原计划并删除已验证归属的副本。若用户已切换计划则保留其选择。中断恢复和限制见[合盖保护](RELIABILITY.md#合盖保护)。
+
+不模拟用户输入、不改写用户的原电源计划、不主动阻止锁屏或熄屏。合盖、低电量及系统策略仍可能导致睡眠。已经睡眠的主机需要独立的唤醒源。排查与回归见[可靠性说明](RELIABILITY.md#防止空闲睡眠)。
 
 ## 用户配置
 

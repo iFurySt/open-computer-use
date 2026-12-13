@@ -3,6 +3,7 @@ import Foundation
 public enum OpenComputerUseCLICommand: Equatable {
     case launchOnboarding
     case mcp
+    case keepAwake(seconds: UInt32?, preventLidSleep: Bool = false)
     case doctor(json: Bool = false)
     case lockedUseStatus(json: Bool)
     case lockedUseManagement(action: String, validation: Bool)
@@ -36,7 +37,7 @@ public func shouldUseMacOSAppAgentProxy(
         return !runningFromLaunchServicesAppInstance
     case .mcp, .doctor, .lockedUseStatus, .listApps, .snapshot, .call:
         return true
-    case .lockedUseManagement, .turnEnded, .help, .version:
+    case .keepAwake, .lockedUseManagement, .turnEnded, .help, .version:
         return false
     }
 }
@@ -105,6 +106,27 @@ public func parseOpenComputerUseCLI(arguments: [String]) throws -> OpenComputerU
         }
 
         return .version
+    case "keep-awake":
+        if arguments.count == 2, ["-h", "--help"].contains(arguments[1]) {
+            return .help(command: first)
+        }
+        var seconds: UInt32?
+        var lid = false
+        var options = arguments.dropFirst()
+        while let option = options.popFirst() {
+            switch option {
+            case "--prevent-lid-sleep" where !lid: lid = true
+            case "--seconds" where seconds == nil:
+                guard let raw = options.popFirst(), raw.utf8.allSatisfy({ (48...57).contains($0) }),
+                      let value = UInt32(raw), value > 0 else {
+                    throw OpenComputerUseCLIError(message: "Expected --seconds with a positive 32-bit integer", helpCommand: first)
+                }
+                seconds = value
+            default:
+                throw OpenComputerUseCLIError(message: "Invalid or repeated keep-awake option: \(option)", helpCommand: first)
+            }
+        }
+        return .keepAwake(seconds: seconds, preventLidSleep: lid)
     case "mcp":
         return try parseSimpleCommand(name: "mcp", arguments: Array(arguments.dropFirst()), result: .mcp)
     case "doctor":
@@ -143,6 +165,7 @@ public func openComputerUseHelpText(command: String? = nil) -> String {
 
         Commands:
           mcp                  Start the stdio MCP server.
+          keep-awake           Prevent idle system sleep until stopped or timed out.
           doctor               Print permission status and launch onboarding if needed.
           locked-use status    Print experimental macOS Locked Use readiness.
           list-apps            Print running or recently used apps.
@@ -166,6 +189,17 @@ public func openComputerUseHelpText(command: String? = nil) -> String {
           open-computer-use mcp
 
         Start the stdio MCP server.
+        Set power.keepAwake to true in the OCU config or use OPEN_COMPUTER_USE_KEEP_AWAKE=1 to prevent idle sleep for this server's lifetime.
+        power.preventLidSleep requests separate lid protection (OPEN_COMPUTER_USE_PREVENT_LID_SLEEP=1).
+        """
+    case "keep-awake":
+        return """
+        Usage:
+          open-computer-use keep-awake [--seconds N] [--prevent-lid-sleep]
+
+        Prevent idle system sleep until Ctrl+C or the specified number of seconds.
+        The screen can still lock or turn off. --prevent-lid-sleep requests experimental
+        lid protection on an open Mac laptop. Avoid other lid utilities and keep the Mac ventilated.
         """
     case "doctor":
         return """

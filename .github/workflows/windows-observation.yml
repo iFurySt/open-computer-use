@@ -54,7 +54,7 @@ jobs:
       - name: Windows Go tests and build
         working-directory: apps/OpenComputerUseWindows
         run: |
-          go test ./...
+          go test -v ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -o "$env:RUNNER_TEMP/ocu-observation.exe" .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

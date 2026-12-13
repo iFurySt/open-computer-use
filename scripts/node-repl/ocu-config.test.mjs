@@ -123,3 +123,51 @@ test("retired display settings cannot enable placement", t => {
   assert.equal(inspectConfig(env).values["virtualDisplay.enabled"], undefined);
   assert.throws(() => configCommand(["set", "virtualDisplay.enabled", "true"], env));
 });
+
+test("power.keepAwake persists independently and reports the effective source", t => {
+  const env = fixture(t);
+  const key = "power.keepAwake";
+  assert.equal(configCommand(["get", key], env), "false");
+  assert.equal(inspectConfig(env).sources[key], "default");
+  configCommand(["set", "image.format", "jpg"], env);
+  configCommand(["set", key, "true"], env);
+  assert.deepEqual(JSON.parse(readFileSync(env.OPEN_COMPUTER_USE_CONFIG_FILE)), {
+    image: { format: "jpg" }, power: { keepAwake: true },
+  });
+  assert.equal(configCommand(["get", key], env), "true");
+  assert.equal(inspectConfig(env).sources[key], "file");
+  for (const [raw, value] of [["0", false], ["1", true], ["false", false], ["true", true]]) {
+    const report = inspectConfig({ ...env, OPEN_COMPUTER_USE_KEEP_AWAKE: raw });
+    assert.equal(report.values[key], value);
+    assert.equal(report.sources[key], "env");
+    assert.deepEqual(report.warnings, []);
+  }
+  const invalid = inspectConfig({ ...env, OPEN_COMPUTER_USE_KEEP_AWAKE: "bad" });
+  assert.equal(invalid.sources[key], "file");
+  assert.equal(invalid.warnings.length, 1);
+  assert.throws(() => configCommand(["set", key, "yes"], env));
+  configCommand(["reset", key], env);
+  assert.equal(inspectConfig(env).values[key], false);
+  assert.equal(inspectConfig(env).values["image.format"], "jpg");
+  writeFileSync(env.OPEN_COMPUTER_USE_CONFIG_FILE, '{"power":{"keepAwake":1}}');
+  assert.equal(inspectConfig(env).values[key], false);
+  writeFileSync(env.OPEN_COMPUTER_USE_CONFIG_FILE, '{"power":false}');
+  assert.throws(() => configCommand(["set", key, "true"], env), /power must be an object/);
+});
+
+test("lid prevention is independently opt-in and honors environment overrides", t => {
+  const env = fixture(t), lid = "power.preventLidSleep";
+  assert.equal(configCommand(["get", lid], env), "false");
+  configCommand(["set", lid, "true"], env);
+  assert.equal(inspectConfig(env).values["power.keepAwake"], false);
+  assert.equal(inspectConfig(env).values[lid], true);
+  for (const [raw, expected] of [["0", false], ["false", false], ["1", true], ["true", true]]) {
+    const report = inspectConfig({ ...env, OPEN_COMPUTER_USE_PREVENT_LID_SLEEP: raw });
+    assert.equal(report.values[lid], expected);
+    assert.equal(report.sources[lid], "env");
+  }
+  configCommand(["set", "power.keepAwake", "true"], env);
+  configCommand(["reset", lid], env);
+  assert.equal(configCommand(["get", lid], env), "false");
+  assert.equal(configCommand(["get", "power.keepAwake"], env), "true");
+});

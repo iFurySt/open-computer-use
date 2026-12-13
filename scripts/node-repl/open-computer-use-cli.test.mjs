@@ -72,6 +72,7 @@ test("capability report keeps js and repl discoverable when components are missi
     assert.match(report.capabilities.js.unavailableReasons.join("\n"), /adapter is missing/);
     assert.match(launcherHelp(report), /js <code>/);
     assert.match(launcherHelp(report), /repl/);
+    assert.match(launcherHelp(report), /keep-awake.*--seconds/);
     assert.match(launcherHelp(report), /unavailable:/);
     assert.match(renderCapabilityReport(report), /ocu js:\s+unavailable/);
   } finally {

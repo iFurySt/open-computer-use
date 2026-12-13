@@ -124,7 +124,8 @@ Commands:
   mcp                  Start the native 9-tool stdio MCP server.
   js <code>            Run JavaScript once with the asynchronous cua API.
   repl                 Start a persistent interactive JavaScript session.
-  config               View or persist macOS screenshot settings.
+  keep-awake           Prevent idle system sleep until Ctrl+C or --seconds N. Optional --prevent-lid-sleep.
+  config               View or persist power and screenshot settings.
   capabilities         Report Node, adapter, native, js, and repl availability.
   doctor               Print permission status and launch onboarding if needed on macOS.
   locked-use           macOS status, settings, enable, disable, or recovery.
