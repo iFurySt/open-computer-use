@@ -12,7 +12,7 @@ Codex（GPT-6），macOS 本地开发、Linux 容器和 GitHub 托管 Windows �
 
 - 增加 `keep-awake [--seconds N]` 前台命令和可选的原生 MCP 环境开关 `OPEN_COMPUTER_USE_KEEP_AWAKE=1`。默认不申请，允许锁屏、熄屏。进程级生命周期让用户可以单独限时使用，也允许宿主覆盖等待任务的间隔。
 - macOS 在代理端持有系统空闲断言，Windows 固定调用线程设置和恢复执行状态，Linux 通过 logind 获取 sleep 锁。申请失败时报告错误退出，不改变全局设置或 MCP 工具列表。仅开启空闲保活时，合盖仍由平台决定，Linux 也可能阻止手动挂起。
-- 同步 CLI 帮助、双语 README、架构、可靠性和 skill 用法。
+- 同步 CLI 帮助、双语配置文档、架构、可靠性和 skill 用法。按用户要求保持中英文 README 不变。
 - 加入 `power.keepAwake` 布尔配置。三端原生 MCP 在启动时直接读取配置文件，允许环境变量 `1` / `true` 和 `0` / `false` 优先覆盖，设置可在 npm CLI 查看、保存和重置。
 - 合盖保护单独使用 `power.preventLidSleep`、`OPEN_COMPUTER_USE_PREVENT_LID_SLEEP` 或独立命令的 `--prevent-lid-sleep`。macOS 使用非特权子进程、内核合盖接口和共享文件锁管理首个申请、最后退出及崩溃恢复。Linux 申请 logind 的 handle-lid-switch。Windows 的普通线程保活无法覆盖合盖动作，采用 PowrProf 按需复制计划，仅修改副本，设置两种电源下的合盖动作并激活验证。守护进程以句柄协调同用户多个实例，依靠管道断开清理。保留用户切换的计划，核对副本名称与恢复记录后才能清理。若恢复被中断，下次运行 mcp、keep-awake 或 doctor 时重试。
 - 两项默认关闭。合盖保护不提供唤醒或桌面会话保证。macOS 的共享位与第三方工具、其他用户或电源切换存在冲突风险，未引入 Power Protect。
