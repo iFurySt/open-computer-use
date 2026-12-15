@@ -139,7 +139,7 @@ public final class SDKSession: @unchecked Sendable {
                     response = self.error(id, "INVALID_ARGUMENT", "Expected empty parameters")
                 } else if method == "getCapabilities" {
                     let available = self.desktop?.capabilities() ?? [:]
-                    let capabilities = ["accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "virtualDisplay", "lockedUse", "backgroundKeyboard"].map { name in
+                    let capabilities = ["accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "virtualDisplay", "lockedUse", "backgroundKeyboard", "windowSelection"].map { name in
                         ["name": name, "availability": available[name] ?? ["status": "unsupported", "reason": ["code": "UNSUPPORTED_CAPABILITY", "message": "Capability is not connected to SDK protocol"]]] as [String: Any]
                     }
                     response = self.result(id, ["platform": "darwin", "capabilities": capabilities])

@@ -40,6 +40,7 @@ const names = [
   'AppSessionInput',
   'AppSession',
   'AppSessionList',
+  'WindowList',
   'StopAppSessionResult',
   'TaskOptions',
   'TaskOptionsResult',

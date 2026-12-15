@@ -28,6 +28,67 @@ async function answerShellDialog() {
 }
 const fixtureName = process.env.COMPUTER_USE_LINUX_ACTION_FIXTURE
 
+const windowFixtureName = process.env.COMPUTER_USE_LINUX_WINDOW_FIXTURE
+test('Linux SDK selects same-title windows by identity and keeps action readback on the selected window', {
+  skip: process.platform !== 'linux' || !windowFixtureName, timeout: 60000
+}, async t => {
+  const client = await ComputerUse.start({ runtimePath: process.env.COMPUTER_USE_RUNTIME_PATH })
+  t.after(() => client.close().catch(() => {}))
+  let app
+  for (let attempt = 0; attempt < 30 && !app; attempt++) {
+    app = (await client.listApps()).find(candidate => candidate.name === windowFixtureName)
+    if (!app) await delay(100)
+  }
+  assert.ok(app)
+  const { id: appSessionId } = await client.openAppSession({ appId: app.id })
+  const capabilities = (await client.getCapabilities()).capabilities
+  assert.equal(capabilities.find(capability => capability.name === 'windowSelection')?.availability.status, 'available')
+  const windows = await client.listWindows({ appSessionId })
+  assert.equal(windows.length, 2)
+  assert.equal(windows[0].title, windows[1].title)
+  assert.notEqual(windows[0].id, windows[1].id)
+  let sibling
+  let main
+  for (const window of windows) {
+    const snapshot = await client.getAppState({ appSessionId, windowId: window.id })
+    assert.deepEqual(snapshot.window, window)
+    assert.equal(snapshot.tree.status, 'available')
+    assert.equal(snapshot.screenshot.status, 'unavailable')
+    assert.equal(snapshot.screenshot.reason.code, 'TARGET_UNAVAILABLE')
+    if (snapshot.tree.elements.some(element => element.name === 'Rename sibling')) sibling = window
+    if (snapshot.tree.elements.some(element => element.name === 'Count: 0')) main = window
+  }
+  assert.ok(sibling && main)
+  const input = { appSessionId, windowId: sibling.id }
+  const snapshot = await client.getAppState(input)
+  await assert.rejects(
+    client.perform({ appSessionId, snapshotId: snapshot.id, type: 'click', x: 20, y: 20, allowGlobalInput: true }),
+    error => error.code === 'TARGET_UNAVAILABLE' && error.effect === 'none'
+  )
+
+  const beforeRename = await client.getAppState(input)
+  const rename = beforeRename.tree.elements.find(element => element.name === 'Rename sibling')
+  const action = await client.act({ appSessionId, snapshotId: beforeRename.id, type: 'click', elementId: rename.id })
+  assert.equal(action.observation.status, 'available')
+  assert.equal(action.observation.snapshot.window.id, sibling.id)
+  let renamed
+  for (let attempt = 0; attempt < 20; attempt++) {
+    renamed = await client.getAppState(input)
+    if (renamed.window.title === 'Renamed sibling') break
+    await delay(100)
+  }
+  assert.equal(renamed.window.title, 'Renamed sibling')
+  assert.equal(renamed.screenshot.status, 'available', JSON.stringify(renamed.screenshot.reason))
+  const close = renamed.tree.elements.find(element => element.name === 'Close sibling')
+  await client.perform({ appSessionId, snapshotId: renamed.id, type: 'click', elementId: close.id })
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if ((await client.listWindows({ appSessionId })).length === 1) break
+    await delay(100)
+  }
+  assert.deepEqual(await client.listWindows({ appSessionId }), [main])
+  await assert.rejects(client.getAppState(input), error => error.code === 'TARGET_UNAVAILABLE' && error.effect === 'none')
+})
+
 test('Linux SDK engine runs semantic actions and refuses global input', {
   skip: process.platform !== 'linux' || !fixtureName, timeout: 120000
 }, async t => {

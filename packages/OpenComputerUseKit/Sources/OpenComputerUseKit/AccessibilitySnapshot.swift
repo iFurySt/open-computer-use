@@ -2578,6 +2578,21 @@ extension SnapshotBuilder {
         return false
     }
 
+    static func listWindows(for pid: pid_t) -> [[String: String]] {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        let windows = copyArray(app, attribute: kAXWindowsAttribute) ?? []
+        var seen = Set<CGWindowID>()
+        return windows.compactMap { window in
+            AXUIElementSetMessagingTimeout(window, 0.1)
+            guard isUsableWindowElement(window),
+                  let id = SkyLightSPI.shared.windowID(for: window),
+                  WindowCapture.resolve(for: pid, exactWindowID: id, capture: false) != nil,
+                  seen.insert(id).inserted else { return nil }
+            return ["id": String(id), "title": stringValue(of: window, attribute: kAXTitleAttribute) ?? ""]
+        }
+    }
+
     static func windowElement(for windowID: CGWindowID, appElement: AXUIElement) -> AXUIElement? {
         let isWindow = { SkyLightSPI.shared.windowID(for: $0) == windowID }
         let windows = copyArray(appElement, attribute: kAXWindowsAttribute) ?? []

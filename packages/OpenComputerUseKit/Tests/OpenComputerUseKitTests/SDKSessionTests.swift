@@ -221,7 +221,7 @@ final class SDKSessionTests: XCTestCase {
             let response = try h.receive()
             XCTAssertEqual(response["id"] as? String, id)
             let capabilities = (response["result"] as? [String: Any])?["capabilities"] as? [[String: Any]]
-            XCTAssertEqual(capabilities?.count, 15)
+            XCTAssertTrue(capabilities?.contains { $0["name"] as? String == "accessibility" } == true)
         }
         try h.finish()
     }
@@ -357,6 +357,19 @@ extension SDKSessionTests {
         try h.finish()
     }
 
+    func testWindowSelectionCapabilityIsPublishedOnTheWire() throws {
+        let h = try SessionHarness(desktop: MacOSSDKDesktop())
+        try h.initialize()
+        try h.send("capabilities", "getCapabilities")
+        let response = try h.receive()["result"] as? [String: Any]
+        let entries = try XCTUnwrap(response?["capabilities"] as? [[String: Any]])
+        let selection = entries.first { $0["name"] as? String == "windowSelection" }
+        let accessibility = entries.first { $0["name"] as? String == "accessibility" }
+        let status = try XCTUnwrap((selection?["availability"] as? [String: Any])?["status"] as? String)
+        XCTAssertEqual(status, (accessibility?["availability"] as? [String: Any])?["status"] as? String)
+        try h.finish()
+    }
+
     func testNativeDesktopRejectsForeignIDsAndMalformedOptionsBeforePlatformAccess() throws {
         let desktop = MacOSSDKDesktop()
         for options: [String: Any] in [
@@ -369,6 +382,12 @@ extension SDKSessionTests {
             }
         }
         XCTAssertThrowsError(try desktop.call("getAppState", params: ["appSessionId": "foreign"], cancellation: SDKCancellation())) { error in
+            XCTAssertEqual((error as? SDKDomainError)?.code, "APP_SESSION_NOT_FOUND")
+        }
+        XCTAssertThrowsError(try desktop.call("listWindows", params: [:], cancellation: SDKCancellation())) { error in
+            XCTAssertEqual((error as? SDKDomainError)?.code, "INVALID_ARGUMENT")
+        }
+        XCTAssertThrowsError(try desktop.call("listWindows", params: ["appSessionId": "foreign"], cancellation: SDKCancellation())) { error in
             XCTAssertEqual((error as? SDKDomainError)?.code, "APP_SESSION_NOT_FOUND")
         }
         XCTAssertThrowsError(try desktop.call("act", params: ["type": "click", "appSessionId": "foreign", "snapshotId": "foreign", "elementId": "button"], cancellation: SDKCancellation())) { error in

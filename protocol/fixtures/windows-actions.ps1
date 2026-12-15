@@ -12,6 +12,23 @@ public class CherrySDKActions : Form {
             if (message.Msg == 0x101 && KeyReleased != null) KeyReleased();
         }
     }
+    sealed class SiblingWindow : Form {
+        protected override bool ShowWithoutActivation { get { return true; } }
+        public SiblingWindow() {
+            Text = "Cherry SDK Sibling";
+            ShowInTaskbar = false;
+            ClientSize = new Size(280, 150);
+            StartPosition = FormStartPosition.Manual;
+            Location = new Point(520, 80);
+            var label = new Label { Text = "Sibling ready", AutoSize = true, Location = new Point(10, 10) };
+            var button = new Button { Text = "Update sibling", Width = 160, Location = new Point(10, 40) };
+            var close = new Button { Text = "Close sibling", Width = 160, Location = new Point(10, 70) };
+            button.Click += delegate { label.Text = "Sibling updated"; };
+            close.Click += delegate { Close(); };
+            var edit = new TextBox { AccessibleName = "Sibling editor", Width = 160, Location = new Point(10, 100) };
+            Controls.AddRange(new Control[] { label, button, close, edit });
+        }
+    }
     readonly Label events = new Label { AutoSize = true, Location = new Point(10, 110) };
     int clicks, wheels, keys, drags;
     bool down;
@@ -26,7 +43,7 @@ public class CherrySDKActions : Form {
         var focusEditor = new Button { Text = "Focus editor", Location = new Point(280, 110), Width = 100 };
         focusEditor.Click += delegate { ActiveControl = edit; edit.Focus(); };
         Controls.AddRange(new Control[] { toggle, state, edit, events, focusEditor });
-        Shown += delegate { ActiveControl = edit; edit.Focus(); };
+        Shown += delegate { new SiblingWindow().Show(this); ActiveControl = edit; edit.Focus(); };
         UpdateEvents();
     }
     void UpdateEvents() { events.Text = String.Format("Events: clicks={0} wheels={1} keys={2} drags={3}", clicks, wheels, keys, drags); }

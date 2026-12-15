@@ -22,6 +22,8 @@ if ARGS[:1] == ["--application-id"] and len(ARGS) > 1:
     APPLICATION_ID, ARGS = ARGS[1], ARGS[2:]
 SERVICE = [arg for arg in ARGS if arg.startswith("--gapplication")]
 ARGS = [arg for arg in ARGS if not arg.startswith("--gapplication")]
+MULTIWINDOW = "--list-windows" in ARGS
+ARGS = [arg for arg in ARGS if arg != "--list-windows"]
 TITLE = ARGS[0] if ARGS else "Cherry Linux Fixture"
 
 
@@ -35,11 +37,28 @@ def main():
     GLib.set_application_name("Cherry Linux Fixture")
     if APPLICATION_ID is None:
         show(Gtk.Window(title=TITLE)).connect("destroy", Gtk.main_quit)
+        if MULTIWINDOW:
+            show_sibling()
         Gtk.main()
         return 0
     application = Gtk.Application(application_id=APPLICATION_ID)
     application.connect("activate", lambda app: show(Gtk.ApplicationWindow(application=app, title=TITLE)))
     return application.run([sys.argv[0]] + SERVICE)
+
+
+def show_sibling():
+    window = Gtk.Window(title=TITLE)
+    window.set_default_size(230, 135)
+    window.move(430, 40)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    rename = Gtk.Button(label="Rename sibling")
+    rename.connect("clicked", lambda _: window.set_title("Renamed sibling"))
+    box.add(rename)
+    close = Gtk.Button(label="Close sibling")
+    close.connect("clicked", lambda _: window.destroy())
+    box.add(close)
+    window.add(box)
+    window.show_all()
 
 
 def show(window):

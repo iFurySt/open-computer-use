@@ -103,6 +103,10 @@ rpc.onRequest('openAppSession', (input) => {
   return { id: 'control', app: { id: input.appId, name: '测试 🙂' }, status: 'active' }
 })
 rpc.onRequest('listAppSessions', () => [{ id: 'control', app: { id: 'app', name: '测试 🙂' }, status: controlStatus }])
+rpc.onRequest('listWindows', (input) => {
+  if (input.appSessionId !== 'control') return error('APP_SESSION_NOT_FOUND')
+  return [{ id: 'window', title: 'Fixture' }, { id: 'second', title: 'Second' }]
+})
 rpc.onRequest('stopAppSession', () => {
   controlStatus = 'stopped'
   if (mode === 'stop-failure') return error('CLEANUP_FAILED', 'possible')
@@ -158,6 +162,8 @@ rpc.onRequest('getAppState', (input) => {
     })
   }
   const state = snapshot()
+  if (input.windowId === 'second') state.window = { id: 'second', title: 'Second' }
+  else if (input.windowId && input.windowId !== 'window') return error('TARGET_UNAVAILABLE')
   if (input.includeAX === false) state.tree = { status: 'unavailable', reason: { code: 'OBSERVATION_NOT_REQUESTED', message: 'Accessibility tree was not requested' } }
   if (input.screenshot?.format === 'jpeg') state.screenshot.image = { ...state.screenshot.image, mimeType: 'image/jpeg', dataBase64: Buffer.from([255, 216, 255, 217]).toString('base64') }
   if (input.includeScreenshot === false) state.screenshot = { status: 'unavailable', reason: { code: 'CAPTURE_NOT_REQUESTED', message: 'Screenshot was not requested' } }

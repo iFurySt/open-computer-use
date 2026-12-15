@@ -139,6 +139,10 @@ export async function connectClient(
         (value) => value.appSessionId === params.appSessionId
       )
     },
+    listWindows: async (params, options) => {
+      input(params, validators.validateAppSessionInput)
+      return connection.request('listWindows', params, validators.validateWindowList, options)
+    },
     query: async (params, options) => {
       input(params, validators.validateQueryInput)
       const result = await connection.request('query', params, validators.validateQueryResult, options, 'possible',

@@ -66,6 +66,41 @@ final class UpstreamNativeInputTests: XCTestCase {
         XCTAssertTrue(AgentDisplay.isRestored(frame: restored, to: original), "expected \(original), actual \(restored.origin)")
     }
 
+    func testSDKListsBothNativeDocumentWindows() throws {
+        try Self.requireLiveTests()
+        let fixture = try NativeInputFixture(source: "MacOSTextInputFixture.swift", hasCommands: true)
+        defer { fixture.close() }
+        try fixture.configure(["reset": true, "target": "other", "text": "second window only"])
+        let state = try fixture.state()
+        let firstID = String(try XCTUnwrap(state["windowID"] as? UInt32))
+        let secondID = String(try XCTUnwrap(state["otherWindowID"] as? UInt32))
+        let desktop = MacOSSDKDesktop()
+        defer { try? desktop.close() }
+        let app = try fixture.descriptor()
+        let resolved = try XCTUnwrap(try desktop.call("resolveApp", params: ["query": app.sdkID, "launch": false],
+            cancellation: SDKCancellation()) as? [String: Any])
+        let session = try XCTUnwrap(try desktop.call("openAppSession", params: ["appId": try XCTUnwrap(resolved["id"])],
+            cancellation: SDKCancellation()) as? [String: Any])
+        let sessionID = try XCTUnwrap(session["id"] as? String)
+        let listInput = ["appSessionId": sessionID]
+        let windows = try XCTUnwrap(try desktop.call("listWindows", params: listInput, cancellation: SDKCancellation()) as? [[String: String]])
+        XCTAssertEqual(windows.first { $0["id"] == firstID }?["title"], "OCU Text Input Fixture")
+        let second = try XCTUnwrap(windows.first { $0["id"] == secondID })
+        XCTAssertEqual(second["title"], "Other document")
+        let observeInput: [String: Any] = ["appSessionId": sessionID, "windowId": secondID, "includeScreenshot": false]
+        let snapshot = try XCTUnwrap(try desktop.call("getAppState", params: observeInput, cancellation: SDKCancellation()) as? [String: Any])
+        XCTAssertEqual(snapshot["window"] as? [String: String], second)
+        let elements = (snapshot["tree"] as? [String: Any])?["elements"] as? [[String: Any]]
+        XCTAssertTrue(elements?.contains { $0["value"] as? String == "second window only" } == true)
+
+        try fixture.configure(["reset": true])
+        let remaining = try XCTUnwrap(try desktop.call("listWindows", params: listInput, cancellation: SDKCancellation()) as? [[String: String]])
+        XCTAssertFalse(remaining.contains { $0["id"] == secondID })
+        XCTAssertThrowsError(try desktop.call("getAppState", params: observeInput, cancellation: SDKCancellation())) { error in
+            XCTAssertEqual((error as? SDKDomainError)?.code, "TARGET_UNAVAILABLE")
+        }
+    }
+
     func testExplicitBackgroundWindowDoesNotExposeAnotherDocumentsSelection() throws {
         try Self.requireLiveTests()
         let fixture = try NativeInputFixture(source: "MacOSTextInputFixture.swift", hasCommands: true)

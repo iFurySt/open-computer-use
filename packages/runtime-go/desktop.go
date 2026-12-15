@@ -192,6 +192,11 @@ type InputChannelDriver interface {
 	InputChannel(context.Context, Target, Observation) (InputChannel, error)
 }
 
+// WindowDriver lists and observes windows within the current app session.
+type WindowDriver interface {
+	ListWindows(context.Context, Target, string) ([]Window, error)
+}
+
 // Drivers retain platform references inside Native fields, never in the wire identity.
 type DesktopDriver interface {
 	Capabilities(context.Context) map[string]Availability
@@ -366,6 +371,23 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 			return nil, Error("INVALID_ARGUMENT", "Expected an application ID")
 		}
 		return d.openAppSession(input.AppID)
+	case "listWindows":
+		driver, ok := d.driver.(WindowDriver)
+		if !ok {
+			return nil, Error("UNSUPPORTED_CAPABILITY", "Window listing is unavailable on this platform")
+		}
+		var input struct {
+			AppSessionID string `json:"appSessionId"`
+		}
+		if decodeObject(params, &input) != nil || input.AppSessionID == "" {
+			return nil, Error("INVALID_ARGUMENT", "Expected an application session ID")
+		}
+		session, ctx, finish, err := d.beginAppRequest(ctx, input.AppSessionID)
+		if err != nil {
+			return nil, err
+		}
+		defer finish()
+		return driver.ListWindows(ctx, session.target, session.ID)
 	case "getAppState":
 		options := ObserveOptions{Activation: "never", MaxTreeNodes: 1200, MaxTreeDepth: 64}
 		if decodeObject(params, &options) != nil || options.AppSessionID == "" ||
@@ -376,8 +398,11 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 		if options.IncludeAX != nil && !*options.IncludeAX && options.IncludeScreenshot != nil && !*options.IncludeScreenshot {
 			return nil, Error("INVALID_ARGUMENT", "At least one observation channel must be requested")
 		}
-		if options.WindowID != "" || (options.WindowPlacement != "" && options.WindowPlacement != "keep") || options.Screenshot != nil {
-			return nil, Error("UNSUPPORTED_CAPABILITY", "Window selection, placement and screenshot configuration are only supported on macOS")
+		if options.WindowPlacement != "" && options.WindowPlacement != "keep" || options.Screenshot != nil {
+			return nil, Error("UNSUPPORTED_CAPABILITY", "Window placement and screenshot configuration are only supported on macOS")
+		}
+		if _, ok := d.driver.(WindowDriver); options.WindowID != "" && !ok {
+			return nil, Error("UNSUPPORTED_CAPABILITY", "Window selection is unavailable on this platform")
 		}
 		options.MaxTreeNodes = min(options.MaxTreeNodes, 10000)
 		options.MaxTreeDepth = min(options.MaxTreeDepth, 128)
@@ -453,7 +478,11 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 			return map[string]string{"status": "completed", "appSessionId": session.ID}, nil
 		}
 		observation := map[string]any{}
-		updated, err := d.observe(ctx, session, snapshot.options)
+		refresh := snapshot.options
+		if _, ok := d.driver.(WindowDriver); ok {
+			refresh.WindowID = snapshot.Window.ID
+		}
+		updated, err := d.observe(ctx, session, refresh)
 		if err != nil {
 			observation["status"], observation["reason"] = "unavailable", errorReason(err)
 		} else {
@@ -520,7 +549,9 @@ func (d *Desktop) observe(ctx context.Context, session *appSession, options Obse
 	if observation.Tree.Truncated == nil {
 		observation.Tree.Truncated = []string{}
 	}
-	observation.Window.ID = NewID()
+	if _, ok := d.driver.(WindowDriver); !ok {
+		observation.Window.ID = NewID()
+	}
 	channel := AccessibleInputChannel()
 	if driver, ok := d.driver.(InputChannelDriver); ok {
 		if reported, err := driver.InputChannel(ctx, session.target, observation); err == nil && reported.Kind != "" {

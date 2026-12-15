@@ -75,6 +75,56 @@ func expectCode(t *testing.T, err error, code string) {
 	}
 }
 
+type windowFixture struct {
+	desktopFixture
+	firstClosed bool
+}
+
+func (f *windowFixture) ListWindows(context.Context, Target, string) ([]Window, error) {
+	windows := []Window{{ID: "second", Title: "Second"}}
+	if !f.firstClosed {
+		windows = append([]Window{{ID: "first", Title: "First"}}, windows...)
+	}
+	return windows, nil
+}
+
+func (f *windowFixture) Observe(ctx context.Context, target Target, options ObserveOptions) (Observation, error) {
+	windows, _ := f.ListWindows(ctx, target, options.AppSessionID)
+	for _, window := range windows {
+		if options.WindowID == "" || window.ID == options.WindowID {
+			state, err := f.desktopFixture.Observe(ctx, target, options)
+			state.Window = window
+			return state, err
+		}
+	}
+	return Observation{}, Error("TARGET_UNAVAILABLE", "Window closed")
+}
+
+func TestActionRefreshDoesNotSwitchToAnotherWindow(t *testing.T) {
+	fixture := &windowFixture{}
+	d := NewDesktop(fixture)
+	first := observed(t, d)
+	params := map[string]any{"appSessionId": first.AppSessionID}
+	list, err := desktopCall(t, d, "listWindows", params)
+	if err != nil || len(list.([]Window)) != 2 || list.([]Window)[0] != first.Window {
+		t.Fatalf("default observation disagrees with discovered window: %v, %v", list, err)
+	}
+	fixture.afterClick = func() { fixture.firstClosed = true }
+	result, err := desktopCall(t, d, "act", clickParams(first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := result.(map[string]any)["observation"].(map[string]any)
+	if refresh["status"] != "unavailable" || refresh["reason"].(Reason).Code != "TARGET_UNAVAILABLE" {
+		t.Fatalf("action reobserved another window instead of reporting the closure: %v", refresh)
+	}
+	params["windowId"] = "second"
+	second, err := desktopCall(t, d, "getAppState", params)
+	if err != nil || second.(Snapshot).Window.ID != "second" {
+		t.Fatalf("explicit observation did not select the remaining window: %v, %v", second, err)
+	}
+}
+
 func TestDesktopRejectsForeignAndReobservedSnapshots(t *testing.T) {
 	fixture := &desktopFixture{}
 	d := NewDesktop(fixture)

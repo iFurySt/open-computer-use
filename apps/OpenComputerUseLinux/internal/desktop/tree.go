@@ -69,6 +69,11 @@ func (e *Engine) Observe(ctx context.Context, app App, options TreeOptions) (Obs
 	if err != nil {
 		return Observation{}, err
 	}
+	return e.ObserveWindow(ctx, app, window, options)
+}
+
+// ObserveWindow renders a window selected from Windows for this application.
+func (e *Engine) ObserveWindow(ctx context.Context, app App, window Window, options TreeOptions) (Observation, error) {
 	observation := Observation{App: app, Window: window, Nodes: []Node{}}
 	if options.WithoutAX {
 		return observation, nil

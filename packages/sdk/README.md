@@ -31,7 +31,7 @@ Without them, GNOME and KDE keys go through the RemoteDesktop portal (`remoteDes
 permission); the target window must be active and characters the keyboard layout
 lacks are refused, and capture and pointer input are unavailable. Query capabilities and element actions before
 acting. Windows message delivery does not guarantee that every application accepts
-background input; multi-window selection and GPU window capture remain limited.
+background input; GPU window capture remains limited.
 macOS supports explicit permission requests. SDK 0.1.1 includes matching native
 packages; the Windows engine adapter changes require a subsequent SDK/native release.
 
@@ -116,6 +116,13 @@ Protocol v2 requires matching rebuilt SDK/runtime artifacts; restart a running h
 Stopping is irreversible once dispatched, including if the caller cancels the stop request. Repeating a stop is safe; explicitly reopening a stopped target creates a fresh ID. The host must retain the user's stop decision and prevent tools/scripts from automatically reopening the app or recreating the runtime. That Cherry host policy, Tray UI and per-app cursor feedback remain pending.
 
 ## Targeted queries and task protection (unreleased)
+
+On macOS, Windows, and Linux, `listWindows({ appSessionId })` lists eligible
+windows without activating them. Pass a returned ID to
+`getAppState({ appSessionId, windowId })` to observe that window, and use the
+returned snapshot for actions. Check the `windowSelection` capability with
+older runtimes. On Linux, same-title windows can still be observed and operated
+through accessibility, but screenshot and global input require a unique display match.
 
 `query({ appSessionId, text?, role?, exact?, limit?, maxNodes?, windowId? })` is
 available on macOS. Provide text or role; defaults are 20 matches and 500 visited

@@ -239,7 +239,8 @@
             "screenshotFormats",
             "virtualDisplay",
             "lockedUse",
-            "backgroundKeyboard"
+            "backgroundKeyboard",
+            "windowSelection"
           ]
         },
         "availability": {
@@ -614,6 +615,13 @@
       ],
       "additionalProperties": false,
       "title": "WindowInfo"
+    },
+    "WindowList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/WindowInfo"
+      },
+      "title": "WindowList"
     },
     "Point": {
       "type": "object",

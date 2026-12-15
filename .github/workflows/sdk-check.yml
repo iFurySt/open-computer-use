@@ -149,6 +149,12 @@ jobs:
             node --test protocol/desktop.test.mjs; code=$?
             kill $fixture; exit $code'
           $session sh -c '
+            python3 apps/OpenComputerUseLinux/testdata/gtk_fixture.py --list-windows "CI Window Selection" & fixture=$!
+            sleep 2
+            export COMPUTER_USE_RUNTIME_PATH="$PWD/dist/native/open-computer-use" COMPUTER_USE_LINUX_WINDOW_FIXTURE=cherry-linux-fixture
+            node --test protocol/linux-desktop.test.mjs; code=$?
+            kill $fixture; exit $code'
+          $session sh -c '
             python3 apps/OpenComputerUseLinux/testdata/gtk_fixture.py "CI Actions" & fixture=$!
             sleep 2
             export COMPUTER_USE_RUNTIME_PATH="$PWD/dist/native/open-computer-use" COMPUTER_USE_LINUX_ACTION_FIXTURE=cherry-linux-fixture

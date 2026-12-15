@@ -26,6 +26,7 @@ The native server must own a private control connection and its helper resources
 | `openAppSession` | `OpenAppSessionInput` | `AppSession` |
 | `listAppSessions` | empty object | `AppSessionList` |
 | `stopAppSession` | `AppSessionInput` | `StopAppSessionResult` |
+| `listWindows` | `AppSessionInput` | `WindowList` |
 | `getAppState` | `ObserveInput` | `Snapshot` |
 | `act` | `Action` | `ActionResult` |
 | `perform` | `Action` | `PerformResult` |
@@ -71,6 +72,17 @@ active backend call to settle, then drops its snapshots and native references;
 only then does it acknowledge the matching ID and `cleanup: complete`.
 A dispatched stop is irreversible even if its request is cancelled. Repeating a
 stop is safe, and other app contexts remain usable. No target application is quit.
+
+The `windowSelection` capability exposes `listWindows({ appSessionId })` on
+macOS, Windows, and Linux. Pass a listed ID to `getAppState({ appSessionId, windowId })`.
+macOS uses the existing native window IDs from the bound application. Windows and
+Linux scope IDs to the app session, reject unavailable or foreign window IDs with
+`TARGET_UNAVAILABLE` and effect `none`, and refresh the input snapshot's window
+after an action. Without an ID, Windows retains the discovered window while
+eligible and falls back to another candidate. Linux selects the active or showing
+AT-SPI window, with the existing first-window fallback. On Linux, equal titles
+do not affect accessibility selection. Screenshot and global input require a
+unique match to the same window in the display backend.
 
 A one-second cleanup deadline produces `CLEANUP_FAILED` and leaves the context
 stopping if native work has not settled. The runtime disables desktop operations;

@@ -118,11 +118,8 @@ test('public SDK starts two isolated native sessions and closes them independent
   await assert.rejects(first.openAppSession({ appId: 'foreign' }), error => error.code === 'TARGET_UNAVAILABLE')
   await assert.rejects(first.stopAppSession({ appSessionId: 'foreign' }), error => error.code === 'APP_SESSION_NOT_FOUND')
   assert.deepEqual(await first.listAppSessions(), [])
-  assert.deepEqual(capabilities.capabilities.map(item => item.name).sort(), [
-    'accessibility', 'screenshot', 'click', 'performSecondaryAction', 'scroll', 'drag',
-    'typeText', 'pressKey', 'setValue', 'query', 'selectText', 'screenshotFormats',
-    'virtualDisplay', 'lockedUse', 'backgroundKeyboard'
-  ].sort())
+  const capabilityNames = schema.definitions.Capability.properties.name.enum
+  assert.deepEqual(capabilities.capabilities.map(item => item.name).sort(), [...capabilityNames].sort())
   // Linux global input (scroll, drag, pressKey) follows the session type; a declared type wins.
   const linux = process.platform === 'linux'
   const session = process.env.XDG_SESSION_TYPE

@@ -61,6 +61,17 @@ test('AX-only observations preserve elements without treating skipped capture as
   assert.equal(complete.screenshot.status, 'available')
 })
 
+test('listed window IDs can select an observation within the same app session', async (t) => {
+  const { client } = await start(t)
+  const appSessionId = 'control'
+  const windows = await client.listWindows({ appSessionId })
+  assert.equal(windows.length, 2)
+  const selected = windows[1]!
+  assert.deepEqual((await client.getAppState({ appSessionId, windowId: selected.id })).window, selected)
+  await assert.rejects(client.getAppState({ appSessionId, windowId: 'closed' }), hasCode('TARGET_UNAVAILABLE', 'none'))
+  await assert.rejects(client.listWindows({ appSessionId: '' }), hasCode('INVALID_ARGUMENT'))
+})
+
 test('app sessions expose native stop state and stopped calls cannot execute', async (t) => {
   const { client } = await start(t)
   const session = await client.openAppSession({ appId: 'app' })

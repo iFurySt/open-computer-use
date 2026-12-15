@@ -33,7 +33,9 @@ optional installed identity. Windows uses AppsFolder/executables; Linux uses XDG
 desktop entries with D-Bus activation or Exec. Desktop activation policy may foreground launched apps.
 
 Each app control context owns its snapshots and cancellation state. Observation
-and action require its `appSessionId`. App stop/state messages bypass the ordinary
+and action require its `appSessionId`. Windows and Linux implement `WindowDriver` for
+listing and observing specific windows within that session. Action refresh retains
+the window from its input snapshot. App stop/state messages bypass the ordinary
 queue: stopping cancels active work, prevents queued work from starting and waits
 for cleanup. A failed stop disables desktop operations instead of reporting success.
 Windows pairs directed button/key messages with releases in `finally` blocks and

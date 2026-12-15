@@ -5,9 +5,7 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 $script:sdkCode = 'INVALID_ARGUMENT'
 $script:sdkEffect = 'none'
 
-function Get-SDKTarget($process, [long]$windowHandle = 0) {
-    if ($windowHandle -eq 0 -and $null -ne $script:TargetHwnd) { $windowHandle = [long]$script:TargetHwnd }
-    if ($windowHandle -eq 0) { $windowHandle = [long](Resolve-AppWindowHandle $process $null) }
+function Get-SDKTarget($process, [long]$windowHandle) {
     $title = [OCUWin32]::WindowTextOf([IntPtr][long]$windowHandle)
     # ApplicationFrameHost is a shared host with no useful name of its own; the hosted app is the app.
     $name = if ($process.ProcessName -eq 'ApplicationFrameHost' -and -not [string]::IsNullOrWhiteSpace($title)) { $title } else { $process.ProcessName }
@@ -67,6 +65,41 @@ function Get-SDKSecondaryActions($record) {
         if ($name -in @('Invoke', 'Toggle', 'Select', 'Expand', 'Collapse', 'ScrollIntoView')) { @{ id = $name; label = $name } }
     }
 }
+function Get-SDKWindowCandidates($process, $handles) {
+    $handles = @($handles | Where-Object {
+        $bounds = Get-WindowRectFrame $_
+        $null -ne $bounds -and $bounds.width -gt 1 -and $bounds.height -gt 1
+    })
+    $frames = @($handles | Where-Object { [OCUWin32]::ClassNameOf($_) -eq 'ApplicationFrameWindow' })
+    if ($frames.Count -gt 0) { return $frames }
+    if ($handles.Count -eq 0) { return }
+    $main = [IntPtr][long]$process.MainWindowHandle
+    if ($main -in $handles) {
+        return @($main) + @($handles | Where-Object { $_ -ne $main })
+    }
+    return $handles
+}
+
+function Get-SDKAppWindows($target) {
+    $process = Get-Process -Id ([int]$target.pid) -ErrorAction SilentlyContinue
+    if ($null -eq $process -or $process.StartTime.ToUniversalTime().Ticks.ToString() -ne $target.started) {
+        $script:sdkCode = 'TARGET_UNAVAILABLE'
+        throw 'Application process is no longer running'
+    }
+    foreach ($handle in (Get-SDKWindowCandidates $process @(Get-ProcessWindows $process.Id))) {
+        try { $candidate = Get-SDKTarget $process ([long]$handle) } catch { continue }
+        if ([string]$candidate.identity -ceq [string]$target.identity) { $candidate }
+    }
+}
+
+function Get-SDKWindowInfo($target, [string]$appSessionId) {
+    $key = "$appSessionId|$($target.pid)|$($target.started)|$($target.hwnd)"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $id = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '') }
+    finally { $sha.Dispose() }
+    @{ id = $id; title = $target.title }
+}
+
 function Get-SDKRunningTargets {
     $targets = @()
     $seen = @{}
@@ -81,24 +114,13 @@ function Get-SDKRunningTargets {
     foreach ($processId in $byProcess.Keys) {
         $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
         if ($null -eq $process) { continue }
-        $handles = @($byProcess[$processId])
-        $frames = @($handles | Where-Object { [OCUWin32]::ClassNameOf($_) -eq 'ApplicationFrameWindow' })
-        if ($frames.Count -gt 0) {
-            $pool = $frames
-        } elseif ([long]$process.MainWindowHandle -ne 0) {
-            $pool = @([IntPtr][long]$process.MainWindowHandle)
-        } else {
-            continue
-        }
-        foreach ($handle in $pool) {
-            try {
-                $target = Get-SDKTarget $process ([long]$handle)
-                $key = "$($target.pid)|$($target.identity)"
-                if ($seen.ContainsKey($key)) { continue }
-                $seen[$key] = $true
-                $targets += $target
-            } catch {
-            }
+        foreach ($handle in (Get-SDKWindowCandidates $process $byProcess[$processId])) {
+            try { $target = Get-SDKTarget $process ([long]$handle) } catch { continue }
+            $key = "$($target.pid)|$($target.identity)"
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $targets += $target
+            if ([OCUWin32]::ClassNameOf($handle) -ne 'ApplicationFrameWindow') { break }
         }
     }
     # A detached CoreWindow can appear alongside the frame for the same app.
@@ -116,7 +138,24 @@ function Get-SDKRunningTargets {
     return @($targets | Where-Object { -not $duplicateFrames.ContainsKey($_.hwnd) })
 }
 function Observe-SDK($target, $options) {
-    $process = Resolve-SDKTarget $target
+    $candidates = @(Get-SDKAppWindows $target)
+    $selected = $null
+    if ($options.windowId) {
+        foreach ($candidate in $candidates) {
+            if ((Get-SDKWindowInfo $candidate $options.appSessionId).id -ceq $options.windowId) {
+                $selected = $candidate
+                break
+            }
+        }
+    } elseif ($candidates.Count -gt 0) {
+        $selected = $candidates | Where-Object { $_.hwnd -eq $target.hwnd } | Select-Object -First 1
+        if ($null -eq $selected) { $selected = $candidates[0] }
+    }
+    if ($null -eq $selected) {
+        $script:sdkCode = 'TARGET_UNAVAILABLE'
+        throw 'No matching window is available in this application session'
+    }
+    $process = Resolve-SDKTarget $selected
     $hwnd = [long]$script:TargetHwnd
     $root = Get-MainElement $process $hwnd
     $bounds = Get-WindowBounds $process $root $hwnd
@@ -137,7 +176,7 @@ function Observe-SDK($target, $options) {
     } else {
         @{ status = 'available'; elements = $elements; truncated = @($rendered.truncated) }
     }
-    return @{ window = @{ id = 'native'; title = [OCUWin32]::WindowTextOf([IntPtr][long]$script:TargetHwnd) }; tree = $tree; screenshot = $capture; target = (Get-SDKTarget $process $hwnd); bounds = $bounds; references = $references }
+    return @{ window = (Get-SDKWindowInfo $selected $options.appSessionId); tree = $tree; screenshot = $capture; target = $selected; bounds = $bounds; references = $references; windowCount = $candidates.Count }
 }
 function Invoke-SDKAction($operation) {
     $process = Resolve-SDKTarget $operation.target
@@ -223,6 +262,15 @@ try {
         'appIcon' { $result = Get-SDKAppIcon $operation.identity }
         'resolveIdentity' { $result = Resolve-SDKAppIdentity $operation.query -AllowShellItems:([bool]$operation.allowShellItems) }
         'apps' { $result = @(Get-SDKRunningTargets) }
+        'windows' {
+            $result = @(Get-SDKAppWindows $operation.target |
+                ForEach-Object { Get-SDKWindowInfo $_ $operation.appSessionId })
+        }
+        'validatePageTarget' {
+            $null = Resolve-SDKTarget $operation.target
+            $windows = @(Get-SDKAppWindows $operation.target)
+            $result = ($windows.Count -eq 1 -and $windows[0].hwnd -eq $operation.target.hwnd)
+        }
         'observe' { $result = Observe-SDK $operation.target $operation.options }
         'act' { $result = Invoke-SDKAction $operation }
         default { $script:sdkCode = 'INVALID_ARGUMENT'; throw 'Unknown SDK bridge method' }

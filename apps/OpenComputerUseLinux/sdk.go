@@ -146,7 +146,7 @@ func (d *linuxDesktop) Capabilities(ctx context.Context) map[string]sdkruntime.A
 	capture := availability(d.engine.CaptureAvailability(ctx))
 	keyboard := d.keyboardInput(ctx)
 	return map[string]sdkruntime.Availability{
-		"accessibility": available, "screenshot": capture,
+		"accessibility": available, "screenshot": capture, "windowSelection": available,
 		"click": available, "performSecondaryAction": available, "setValue": available, "typeText": available,
 		"scroll": keyboard, "drag": d.pointerInput(ctx), "pressKey": keyboard,
 	}
@@ -185,23 +185,89 @@ func (d *linuxDesktop) Apps(ctx context.Context) ([]sdkruntime.Target, error) {
 	return targets, nil
 }
 
+func (d *linuxDesktop) ListWindows(ctx context.Context, target sdkruntime.Target, appSessionID string) ([]sdkruntime.Window, error) {
+	windows, err := d.engine.Windows(ctx, target.Native.(desktop.App))
+	if err != nil {
+		return nil, sdkError(err)
+	}
+	listed := make([]sdkruntime.Window, 0, len(windows))
+	for _, window := range windows {
+		listed = append(listed, linuxWindowInfo(appSessionID, window))
+	}
+	return listed, nil
+}
+
+func linuxWindowInfo(appSessionID string, window desktop.Window) sdkruntime.Window {
+	return sdkruntime.Window{
+		ID:    sdkruntime.AppID(appSessionID + "\x00" + window.Ref.Bus + "\x00" + string(window.Ref.Path)),
+		Title: window.Title,
+	}
+}
+
+func selectLinuxWindow(app desktop.App, windows []desktop.Window, appSessionID, windowID string) (desktop.Window, error) {
+	if windowID == "" {
+		return desktop.MainWindow(app, windows)
+	}
+	for _, window := range windows {
+		if linuxWindowInfo(appSessionID, window).ID == windowID {
+			return window, nil
+		}
+	}
+	return desktop.Window{}, sdkruntime.Error("TARGET_UNAVAILABLE", "No matching window is available in this application session")
+}
+
+// Display backends can only map an AT-SPI window by PID and title. The
+// accessible reference must still exist and the title must be unambiguous.
+func uniqueLinuxWindowTitle(windows []desktop.Window, selected desktop.Window) bool {
+	count := 0
+	found := false
+	for _, window := range windows {
+		if window.Title == selected.Title {
+			count++
+			found = found || window.Ref == selected.Ref
+		}
+	}
+	return found && count == 1
+}
+
+func (d *linuxDesktop) validateDisplayWindow(ctx context.Context, native desktop.Observation) error {
+	windows, err := d.engine.Windows(ctx, native.App)
+	if err != nil {
+		return sdkError(err)
+	}
+	if !uniqueLinuxWindowTitle(windows, native.Window) {
+		return sdkruntime.Error("TARGET_UNAVAILABLE", "The observed window cannot be matched uniquely to the display")
+	}
+	return nil
+}
+
 func (d *linuxDesktop) Observe(ctx context.Context, target sdkruntime.Target, options sdkruntime.ObserveOptions) (sdkruntime.Observation, error) {
 	app := target.Native.(desktop.App)
+	windows, err := d.engine.Windows(ctx, app)
+	if err != nil {
+		return sdkruntime.Observation{}, sdkError(err)
+	}
+	window, err := selectLinuxWindow(app, windows, options.AppSessionID, options.WindowID)
+	if err != nil {
+		return sdkruntime.Observation{}, sdkError(err)
+	}
 	readLimit := -1
 	if limit, ok := observeTextLimit(options); ok {
 		readLimit = limit
 	}
-	native, err := d.engine.Observe(ctx, app, desktop.TreeOptions{WithoutAX: options.IncludeAX != nil && !*options.IncludeAX, MaxNodes: options.MaxTreeNodes, MaxDepth: options.MaxTreeDepth, TextReadLimit: readLimit})
-	if err == nil {
-		// The page channel is a property of the window, so it is resolved here rather than guessed from input.
-		d.resolveWebInput(target.Key, int(app.PID), native.Window.Title)
-	}
+	native, err := d.engine.ObserveWindow(ctx, app, window, desktop.TreeOptions{WithoutAX: options.IncludeAX != nil && !*options.IncludeAX, MaxNodes: options.MaxTreeNodes, MaxDepth: options.MaxTreeDepth, TextReadLimit: readLimit})
 	if err != nil {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			return sdkruntime.Observation{}, sdkruntime.Error("CANCELLED", "Observation cancelled")
 		}
 		return sdkruntime.Observation{}, sdkError(err)
 	}
+	if len(windows) == 1 {
+		d.resolveWebInput(target.Key, int(app.PID), window.Title)
+	} else {
+		d.forgetCdpEndpoint(target.Key)
+	}
+	displayUnambiguous := uniqueLinuxWindowTitle(windows, window)
 	tree := sdkruntime.Tree{Status: "available", Elements: make([]sdkruntime.Element, 0, len(native.Nodes)), Truncated: []string{}}
 	if native.NodesTruncated {
 		tree.Truncated = append(tree.Truncated, "nodes")
@@ -209,7 +275,7 @@ func (d *linuxDesktop) Observe(ctx context.Context, target sdkruntime.Target, op
 	if native.DepthTruncated {
 		tree.Truncated = append(tree.Truncated, "depth")
 	}
-	pointer := d.pointerInput(ctx).Status == "available"
+	pointer := displayUnambiguous && d.pointerInput(ctx).Status == "available"
 	for index, node := range native.Nodes {
 		element := sdkruntime.Element{ID: strconv.Itoa(index), Role: node.Role, Name: options.LimitText(node.Name, &tree), Native: node}
 		if node.Parent >= 0 {
@@ -237,14 +303,20 @@ func (d *linuxDesktop) Observe(ctx context.Context, target sdkruntime.Target, op
 	if options.IncludeAX != nil && !*options.IncludeAX {
 		tree = sdkruntime.Tree{Status: "unavailable", Reason: &sdkruntime.Reason{Code: "OBSERVATION_NOT_REQUESTED", Message: "Accessibility tree was not requested"}}
 	}
-	observation := sdkruntime.Observation{Window: sdkruntime.Window{Title: native.Window.Title}, Tree: tree, Native: native}
+	observation := sdkruntime.Observation{Window: linuxWindowInfo(options.AppSessionID, window), Tree: tree, Native: native}
 	if options.IncludeScreenshot != nil && !*options.IncludeScreenshot {
 		observation.Screenshot = sdkruntime.Capture{Status: "unavailable", Reason: &sdkruntime.Reason{Code: "CAPTURE_NOT_REQUESTED", Message: "Screenshot was not requested"}}
 		return observation, nil
 	}
-	capture := d.engine.Capture(ctx, app.PID, native.Window.Title)
+	if !displayUnambiguous {
+		observation.Screenshot = sdkruntime.Capture{Status: "unavailable", Reason: &sdkruntime.Reason{Code: "TARGET_UNAVAILABLE", Message: "The observed window cannot be matched uniquely to the display"}}
+		return observation, nil
+	}
+	capture := d.engine.Capture(ctx, app.PID, window.Title)
 	if capture.Reason != nil {
 		observation.Screenshot = sdkruntime.Capture{Status: "unavailable", Reason: &sdkruntime.Reason{Code: capture.Reason.Code, Message: capture.Reason.Message}}
+	} else if err := d.validateDisplayWindow(ctx, native); err != nil {
+		observation.Screenshot = sdkruntime.Capture{Status: "unavailable", Reason: &sdkruntime.Reason{Code: "TARGET_UNAVAILABLE", Message: err.Error()}}
 	} else {
 		observation.Screenshot = sdkruntime.Capture{Status: "available", Image: &sdkruntime.Image{MimeType: "image/png", Width: capture.Width, Height: capture.Height, DataBase64: base64.StdEncoding.EncodeToString(capture.PNG)}}
 	}
@@ -285,15 +357,20 @@ func (d *linuxDesktop) Act(ctx context.Context, sdkTarget sdkruntime.Target, obs
 	// The page channel was resolved while observing, so nothing is inferred from attempted typing.
 	if element == nil && (action.Type == "typeText" || action.Type == "pressKey") {
 		if endpoint := d.cdpEndpoint(sdkTarget.Key); endpoint != nil {
-			err := deliverWebInput(ctx, endpoint, action)
-			switch {
-			case err == nil:
-				return nil
-			case errors.Is(err, webcdp.ErrNotDelivered):
-				return sdkruntime.Error("TARGET_UNAVAILABLE", "The page ignored the text; it may have blocked or replaced the input")
-			default:
-				d.forgetCdpEndpoint(sdkTarget.Key)
+			windows, err := d.engine.Windows(ctx, native.App)
+			if err != nil {
+				return sdkError(err)
 			}
+			if len(windows) == 1 && uniqueLinuxWindowTitle(windows, native.Window) {
+				err := deliverWebInput(ctx, endpoint, action)
+				switch {
+				case err == nil:
+					return nil
+				case errors.Is(err, webcdp.ErrNotDelivered):
+					return sdkruntime.Error("TARGET_UNAVAILABLE", "The page ignored the text; it may have blocked or replaced the input")
+				}
+			}
+			d.forgetCdpEndpoint(sdkTarget.Key)
 		}
 	}
 	var node desktop.Node
@@ -301,13 +378,19 @@ func (d *linuxDesktop) Act(ctx context.Context, sdkTarget sdkruntime.Target, obs
 		node = element.Native.(desktop.Node)
 	}
 	target := desktop.GlobalTarget{PID: native.App.PID, Title: native.Window.Title, Window: native.Window.Ref}
+	requireWindowInput := func(availability sdkruntime.Availability) error {
+		if err := d.requireGlobalInput(action, availability); err != nil {
+			return err
+		}
+		return d.validateDisplayWindow(ctx, native)
+	}
 	switch action.Type {
 	case "click":
 		click, semantic := desktop.ClickAction(node.Actions)
 		if element != nil && semantic && action.Button == "left" && action.Count == 1 {
 			return sdkError(d.engine.DoAction(ctx, native.Window, node, click))
 		}
-		if err := d.requireGlobalInput(action, d.pointerInput(ctx)); err != nil {
+		if err := requireWindowInput(d.pointerInput(ctx)); err != nil {
 			return err
 		}
 		button := map[string]byte{"left": 1, "middle": 2, "right": 3}[action.Button]
@@ -345,24 +428,24 @@ func (d *linuxDesktop) Act(ctx context.Context, sdkTarget sdkruntime.Target, obs
 		if !errors.As(err, &engineError) || engineError.Code != desktop.ErrNoFocusedText {
 			return sdkError(err)
 		}
-		if err := d.requireGlobalInput(action, d.keyboardInput(ctx)); err != nil {
+		if err := requireWindowInput(d.keyboardInput(ctx)); err != nil {
 			var domain *sdkruntime.DomainError
 			errors.As(err, &domain)
 			return sdkruntime.Error(domain.Code, engineError.Message+"; typing without one needs global input: "+domain.Message)
 		}
 		return sdkError(d.engine.TypeKeys(ctx, target, action.Text))
 	case "pressKey":
-		if err := d.requireGlobalInput(action, d.keyboardInput(ctx)); err != nil {
+		if err := requireWindowInput(d.keyboardInput(ctx)); err != nil {
 			return err
 		}
 		return sdkError(d.engine.PressKey(ctx, target, action.Key))
 	case "scroll":
-		if err := d.requireGlobalInput(action, d.keyboardInput(ctx)); err != nil {
+		if err := requireWindowInput(d.keyboardInput(ctx)); err != nil {
 			return err
 		}
 		return sdkError(d.engine.PageScroll(ctx, target, action.Direction, action.Pages))
 	case "drag":
-		if err := d.requireGlobalInput(action, d.pointerInput(ctx)); err != nil {
+		if err := requireWindowInput(d.pointerInput(ctx)); err != nil {
 			return err
 		}
 		from, err := d.windowPoint(ctx, target, *action.From)

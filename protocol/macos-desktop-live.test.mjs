@@ -56,6 +56,30 @@ test('macOS public SDK captures a native window and edits its text through the a
   const initial = await waitForState(state => state.serial === 1)
   const app = await computer.resolveApp({ query: `CherrySDKFixture${process.pid}`, launch: false })
   const session = await computer.openAppSession({ appId: app.id })
+  const capabilities = (await computer.getCapabilities()).capabilities
+  assert.equal(capabilities.find(capability => capability.name === 'windowSelection')?.availability.status, 'available')
+  await writeFile(commandPath, JSON.stringify({ serial: 2, target: 'other', text: 'second window only' }))
+  const other = await waitForState(state => state.serial === 2 && state.otherWindowID > 0)
+  const windows = await computer.listWindows({ appSessionId: session.id })
+  assert.equal(windows.length, 2)
+  const firstWindow = windows.find(window => window.id === String(initial.windowID))
+  const secondWindow = windows.find(window => window.id === String(other.otherWindowID))
+  assert.equal(firstWindow?.title, 'OCU Text Input Fixture')
+  assert.equal(secondWindow?.title, 'Other document')
+  const secondInput = { appSessionId: session.id, windowId: secondWindow.id, includeScreenshot: false }
+  const second = await computer.getAppState(secondInput)
+  assert.deepEqual(second.window, secondWindow)
+  assert.ok(second.tree.elements.some(element => element.value === 'second window only'))
+  const background = await computer.getAppState({ ...secondInput, windowId: firstWindow.id })
+  assert.deepEqual(background.window, firstWindow)
+  assert.ok(background.tree.elements.some(element => element.value === 'hello world'))
+  assert.ok(!background.tree.elements.some(element => element.value === 'second window only'))
+  await writeFile(commandPath, JSON.stringify({ serial: 3, reset: true }))
+  await waitForState(state => state.serial === 3 && state.otherWindowID === 0)
+  assert.deepEqual(await computer.listWindows({ appSessionId: session.id }), [firstWindow])
+  await assert.rejects(computer.getAppState(secondInput), error => error.code === 'TARGET_UNAVAILABLE')
+  t.diagnostic('listWindows/getAppState: selected both native windows and rejected the closed ID')
+
   const target = { appSessionId: session.id, windowId: String(initial.windowID), activation: 'never' }
 
   const ax = await computer.getAppState({ ...target, includeScreenshot: false })

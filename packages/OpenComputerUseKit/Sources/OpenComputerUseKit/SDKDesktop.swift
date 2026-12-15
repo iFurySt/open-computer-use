@@ -77,7 +77,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             granted ? ["status": "available"] : ["status": "unavailable", "reason": ["code": "PERMISSION_REQUIRED", "message": "Permission has not been granted to this app agent"]]
         }
         let trusted = availability(AXIsProcessTrusted())
-        var result = Dictionary(uniqueKeysWithValues: ["accessibility", "click", "performSecondaryAction", "scroll", "typeText", "pressKey", "setValue", "query", "selectText", "backgroundKeyboard"].map { ($0, trusted) })
+        var result = Dictionary(uniqueKeysWithValues: ["accessibility", "click", "performSecondaryAction", "scroll", "typeText", "pressKey", "setValue", "query", "selectText", "backgroundKeyboard", "windowSelection"].map { ($0, trusted) })
         result["screenshot"] = availability(CGPreflightScreenCaptureAccess())
         result["drag"] = availability(AXIsProcessTrusted() && CGPreflightScreenCaptureAccess())
         result["screenshotFormats"] = result["screenshot"]
@@ -162,6 +162,11 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         try resources.withLock {
             let control: AppControl?
             switch method {
+            case "listWindows":
+                guard Set(params.keys) == ["appSessionId"], let id = params["appSessionId"] as? String, !id.isEmpty else {
+                    throw SDKDomainError("INVALID_ARGUMENT", "Expected an application session ID")
+                }
+                control = try beginAppRequest(id, cancellation: cancellation)
             case "query":
                 _ = try SDKQueryOptions(params)
                 control = try beginAppRequest(params["appSessionId"] as! String, cancellation: cancellation)
@@ -268,6 +273,14 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             }
             guard let app = apps[appID], !app.runningApplication.isTerminated else { throw SDKDomainError("TARGET_UNAVAILABLE", "Application ID is not in this runtime") }
             return try openAppSession(appID: appID, app: app)
+        case "listWindows":
+            guard let control else { throw SDKDomainError("APP_SESSION_NOT_FOUND", "Missing application control") }
+            guard !control.app.runningApplication.isTerminated else { throw SDKDomainError("TARGET_UNAVAILABLE", "Application terminated") }
+            guard AXIsProcessTrusted() else { throw SDKDomainError("PERMISSION_REQUIRED", "Accessibility permission is required for this app agent") }
+            try check(cancellation)
+            let windows = SnapshotBuilder.listWindows(for: control.app.pid)
+            try check(cancellation)
+            return windows
         case "query":
             let options = try SDKQueryOptions(params)
             guard let control else { throw SDKDomainError("APP_SESSION_NOT_FOUND", "Missing application control") }

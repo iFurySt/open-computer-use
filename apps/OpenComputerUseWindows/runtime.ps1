@@ -917,6 +917,7 @@ function Get-MainElement($process, [long]$windowHandle = 0) {
     if ($hwnd -ne [IntPtr]::Zero -and [OCUWin32]::IsAlive($hwnd)) {
         return [Windows.Automation.AutomationElement]::FromHandle($hwnd)
     }
+    if ($windowHandle -ne 0) { throw 'The selected window is no longer available' }
     $condition = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $process.Id
     $children = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $condition)
     if ($children.Count -gt 0) {
@@ -1581,18 +1582,23 @@ function Invoke-Scroll($element, [string]$direction, [double]$pages) {
 }
 
 function Find-TextEntryElement($process) {
+    $root = Get-MainElement $process
     try {
         $focused = [Windows.Automation.AutomationElement]::FocusedElement
         if ($null -ne $focused -and $focused.Current.ProcessId -eq $process.Id) {
             $focusedValue = Get-CurrentPatternOrNull $focused ([Windows.Automation.ValuePattern]::Pattern)
             if ($null -ne $focusedValue -and -not $focusedValue.Current.IsReadOnly) {
-                return $focused
+                if (-not $script:TargetHwnd) { return $focused }
+                $ancestor = $focused
+                while ($null -ne $ancestor) {
+                    if ($ancestor.Equals($root)) { return $focused }
+                    $ancestor = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($ancestor)
+                }
             }
         }
     } catch {
     }
 
-    $root = Get-MainElement $process
     foreach ($element in (Get-AllElements $root)) {
         $valuePattern = Get-CurrentPatternOrNull $element ([Windows.Automation.ValuePattern]::Pattern)
         if ($null -eq $valuePattern -or $valuePattern.Current.IsReadOnly) {

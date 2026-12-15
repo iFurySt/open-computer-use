@@ -18,6 +18,38 @@ test('Windows SDK engine handles Chinese targets and all seven actions', {
   assert.ok(app, 'start the Windows actions fixture in the same interactive session')
   assert.equal((await client.listApps()).find(item => item.name === fixtureName).id, app.id)
   const session = await client.openAppSession({ appId: app.id })
+  const capabilities = (await client.getCapabilities()).capabilities
+  assert.equal(capabilities.find(capability => capability.name === 'windowSelection')?.availability.status, 'available')
+  const windows = await client.listWindows({ appSessionId: session.id })
+  const sibling = windows.find(window => window.title === 'Cherry SDK Sibling')
+  const main = windows.find(window => window.title === 'Cherry SDK Actions')
+  assert.ok(sibling && main)
+  assert.notEqual(sibling.id, main.id)
+  const input = { appSessionId: session.id, windowId: sibling.id, includeScreenshot: false }
+  const selected = await client.getAppState(input)
+  assert.deepEqual(selected.window, sibling)
+  const typed = await client.act({
+    appSessionId: session.id, snapshotId: selected.id, type: 'typeText', text: 'Sibling text'
+  })
+  assert.equal(typed.observation.status, 'available')
+  const typedSnapshot = typed.observation.snapshot
+  assert.deepEqual(typedSnapshot.window, sibling)
+  assert.ok(typedSnapshot.tree.elements.some(element => element.name === 'Sibling editor' && element.value === 'Sibling text'))
+  const update = typedSnapshot.tree.elements.find(element => element.name === 'Update sibling')
+  assert.ok(update)
+  const changed = await client.act({
+    appSessionId: session.id, snapshotId: typedSnapshot.id, type: 'click', elementId: update.id
+  })
+  assert.equal(changed.observation.status, 'available')
+  const updated = changed.observation.snapshot
+  assert.deepEqual(updated.window, sibling)
+  assert.ok(updated.tree.elements.some(element => element.name === 'Sibling updated'))
+  const close = updated.tree.elements.find(element => element.name === 'Close sibling')
+  assert.ok(close)
+  await client.perform({ appSessionId: session.id, snapshotId: updated.id, type: 'click', elementId: close.id })
+  await assert.rejects(client.getAppState(input), error => error.code === 'TARGET_UNAVAILABLE' && error.effect === 'none')
+  assert.deepEqual(await client.listWindows({ appSessionId: session.id }), [main])
+  assert.equal((await client.listApps()).find(item => item.name === fixtureName).id, app.id)
   let snapshot
   async function state(predicate) {
     for (let attempt = 0; attempt < 10; attempt++) {
