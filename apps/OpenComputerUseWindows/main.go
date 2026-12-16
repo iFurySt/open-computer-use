@@ -22,7 +22,7 @@ import (
 	sdkruntime "github.com/CherryHQ/cherry-computer-use/packages/runtime-go"
 )
 
-var version = "0.2.0"
+var version = "0.3.0"
 
 var clickMethodValues = []string{"auto", "accessibility", "app_post", "sky_click", "global"}
 
