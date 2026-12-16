@@ -43,6 +43,21 @@ final class SetValueReadBackTests: XCTestCase {
             XCTAssertEqual(time, 0.6, accuracy: 0.00001)
         }
     }
+    func testPartialEvidenceRequiresAChangedStableLiteralFragment() {
+        for (original, first, last, partial): (String?, String?, String?, Bool) in [
+            ("old", "跨Sp", "跨Sp", true), ("old", "🙂", "🙂", true),
+            ("🙂", "🙂", "🙂", false), (nil, "🙂", "🙂", false),
+            ("old", "跨", "跨Sp", false), ("old", "Space", "Space", false),
+            ("old", "", "", false), ("old", nil, nil, false)
+        ] {
+            var time = 0.0
+            XCTAssertThrowsError(try verifySetValueReadBack(requested: "跨Space🙂", elementIndex: "1", original: original,
+                read: { (time < 0.6 ? first : last) as CFString? }, validate: {}, now: { time }, sleep: { _ in time = 0.6 })) {
+                XCTAssertEqual($0 is PartialValueWrite, partial)
+            }
+        }
+    }
+
     func testSessionRevocationAfterReadCannotReturnSuccess() {
         var read = false
         XCTAssertThrowsError(try verifySetValueReadBack(requested: "new", elementIndex: "1", read: { read = true; return "new" as CFString }, validate: {

@@ -24,6 +24,16 @@ export function checkOptions(options: CallOptions): number {
   return timeout
 }
 
+export function callBudget(options: CallOptions) {
+  const deadline = performance.now() + checkOptions(options)
+  return () => {
+    const timeoutMs = Math.ceil(deadline - performance.now())
+    if (options.signal?.aborted) throw new ComputerUseError('CANCELLED', 'Request cancelled')
+    if (timeoutMs <= 0) throw new ComputerUseError('TIMEOUT', 'Request deadline exceeded')
+    return { timeoutMs, ...(options.signal ? { signal: options.signal } : {}) }
+  }
+}
+
 async function bounded<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
@@ -204,18 +214,19 @@ export class RuntimeConnection {
         cause instanceof JSONRPCErrorException &&
         validateErrorData(cause.data)
       ) {
+        const cleanupFailed = cause.data.code === 'CLEANUP_FAILED'
         const error = new ComputerUseError(
-          cancellation ?? cause.data.code,
+          cleanupFailed ? cause.data.code : cancellation ?? cause.data.code,
           cause.message,
           {
             effect: cause.data.effect,
-            ...(cause.data.code === 'CLEANUP_FAILED'
+            ...(cleanupFailed
               ? { cleanup: 'unconfirmed' as const }
               : {}),
             cause
           }
         )
-        if (cause.data.code === 'CLEANUP_FAILED') this.fail(error)
+        if (cleanupFailed) this.fail(error)
         throw error
       }
       const error = new ComputerUseError(

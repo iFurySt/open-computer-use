@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { checkWindowAction } from './fixtures/window-checks.mjs'
 import { ComputerUse } from '../packages/sdk/dist/index.js'
 
 // Start apps/OpenComputerUseLinux/testdata/gtk_fixture.py in the desktop session first.
@@ -42,8 +43,9 @@ test('Linux SDK selects same-title windows by identity and keeps action readback
   assert.ok(app)
   const { id: appSessionId } = await client.openAppSession({ appId: app.id })
   const capabilities = (await client.getCapabilities()).capabilities
-  assert.equal(capabilities.find(capability => capability.name === 'windowSelection')?.availability.status, 'available')
-  const windows = await client.listWindows({ appSessionId })
+  assert.equal(capabilities.find(capability => capability.name === 'getWindowInventory')?.availability.status, 'available')
+  const { windows, complete } = await client.getWindowInventory({ appSessionId })
+  assert.equal(complete, true)
   assert.equal(windows.length, 2)
   assert.equal(windows[0].title, windows[1].title)
   assert.notEqual(windows[0].id, windows[1].id)
@@ -66,11 +68,7 @@ test('Linux SDK selects same-title windows by identity and keeps action readback
     error => error.code === 'TARGET_UNAVAILABLE' && error.effect === 'none'
   )
 
-  const beforeRename = await client.getAppState(input)
-  const rename = beforeRename.tree.elements.find(element => element.name === 'Rename sibling')
-  const action = await client.act({ appSessionId, snapshotId: beforeRename.id, type: 'click', elementId: rename.id })
-  assert.equal(action.observation.status, 'available')
-  assert.equal(action.observation.snapshot.window.id, sibling.id)
+  await checkWindowAction(client, input, 'Rename sibling')
   let renamed
   for (let attempt = 0; attempt < 20; attempt++) {
     renamed = await client.getAppState(input)
@@ -82,10 +80,10 @@ test('Linux SDK selects same-title windows by identity and keeps action readback
   const close = renamed.tree.elements.find(element => element.name === 'Close sibling')
   await client.perform({ appSessionId, snapshotId: renamed.id, type: 'click', elementId: close.id })
   for (let attempt = 0; attempt < 20; attempt++) {
-    if ((await client.listWindows({ appSessionId })).length === 1) break
+    if ((await client.getWindowInventory({ appSessionId })).windows.length === 1) break
     await delay(100)
   }
-  assert.deepEqual(await client.listWindows({ appSessionId }), [main])
+  assert.deepEqual((await client.getWindowInventory({ appSessionId })).windows, [main])
   await assert.rejects(client.getAppState(input), error => error.code === 'TARGET_UNAVAILABLE' && error.effect === 'none')
 })
 

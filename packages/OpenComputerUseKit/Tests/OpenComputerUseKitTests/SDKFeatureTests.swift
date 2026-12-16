@@ -3,6 +3,25 @@ import XCTest
 @testable import OpenComputerUseKit
 
 final class SDKFeatureTests: XCTestCase {
+    func testWindowNumberReuseCannotRebindAnExistingSession() throws {
+        // Distinct AX identities stand in for two generations of one WindowServer number.
+        let first = AXUIElementCreateApplication(getpid())
+        let same = AXUIElementCreateApplication(getpid())
+        let replacement = AXUIElementCreateSystemWide()
+        var bindings = SDKWindowBindings()
+        try bindings.bind(42, to: first)
+        try bindings.bind(42, to: same)
+        try bindings.bind(43, to: replacement)
+        for element in [replacement, replacement, first] {
+            XCTAssertThrowsError(try bindings.bind(42, to: element)) { error in
+                XCTAssertEqual((error as? SDKDomainError)?.code, "TARGET_UNAVAILABLE")
+                XCTAssertEqual((error as? SDKDomainError)?.effect, "none")
+            }
+        }
+        var fresh = SDKWindowBindings()
+        try fresh.bind(42, to: replacement)
+    }
+
     func testObservationOptionsRejectEmptyChannelsAndMalformedCaptureBeforeExecution() throws {
         for params: [String: Any] in [
             ["appSessionId": "a", "includeAX": false, "includeScreenshot": false],
@@ -78,6 +97,25 @@ final class SDKFeatureTests: XCTestCase {
         }
     }
 
+    func testGlobalPointerRequiresTheActionAndProcessToOptIn() throws {
+        let enabled = ["OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS": "1"]
+        for params: [String: Any] in [
+            ["type": "click", "elementId": "0"],
+            ["type": "scroll", "direction": "down", "pages": 1],
+            ["type": "drag", "from": ["x": 0, "y": 0], "to": ["x": 1, "y": 1]]
+        ] {
+            var input = params.merging(["appSessionId": "one", "snapshotId": "s"]) { old, _ in old }
+            XCTAssertEqual(try SDKAction(input).pointerPath(environment: enabled), .appPost)
+            input["allowGlobalInput"] = false
+            XCTAssertEqual(try SDKAction(input).pointerPath(environment: enabled), .appPost)
+            input["allowGlobalInput"] = true
+            XCTAssertEqual(try SDKAction(input).pointerPath(environment: [:]), .appPost)
+            XCTAssertEqual(try SDKAction(input).pointerPath(environment: enabled), .global)
+            input["allowGlobalInput"] = 1
+            XCTAssertThrowsError(try SDKAction(input))
+        }
+    }
+
     func testGUIRequestsRequireTaskProtectionButInventoryDoesNotAcquireIt() throws {
         let protection = TestTaskProtection()
         let desktop = MacOSSDKDesktop(protection: protection)
@@ -87,11 +125,12 @@ final class SDKFeatureTests: XCTestCase {
         let app = RunningAppDescriptor(name: "Fixture", bundleIdentifier: nil, pid: getpid(), runningApplication: .current)
         let session = try desktop.openAppSession(appID: "one", app: app)
         let id = try XCTUnwrap(session["id"] as? String)
-        for method in ["resolveApp", "getAppState", "query", "act", "perform"] {
+        for method in ["resolveApp", "getAppState", "query", "queryControls", "act", "perform", "actWithDelivery", "performWithDelivery"] {
             let params: [String: Any]
             switch method {
             case "resolveApp": params = ["query": "TextEdit"]
             case "getAppState": params = ["appSessionId": id]
+            case "queryControls": params = ["appSessionId": id, "windowId": "1", "selector": ["role": "AXButton"]]
             case "query": params = ["appSessionId": id, "text": "input"]
             default: params = ["appSessionId": id, "snapshotId": "s", "type": "typeText", "text": "test"]
             }
@@ -99,7 +138,7 @@ final class SDKFeatureTests: XCTestCase {
                 XCTAssertEqual(($0 as? SDKDomainError)?.code, "PERMISSION_REQUIRED")
             }
         }
-        XCTAssertEqual(protection.entries, 5)
+        XCTAssertEqual(protection.entries, 8)
     }
 
     func testApplicationStopCancelsLeasePreparationBeforeAnyGUIAction() throws {
@@ -122,6 +161,39 @@ final class SDKFeatureTests: XCTestCase {
         XCTAssertEqual(try finishStop().value["cleanup"] as? String, "complete")
         wait(for: [finished], timeout: 2)
         try desktop.close()
+    }
+
+    func testFailedFocusReleaseCannotBeAcknowledgedByConcurrentStopOrClose() throws {
+        for cancelled in [false, true] {
+            let desktop = MacOSSDKDesktop()
+            let app = RunningAppDescriptor(name: "Fixture", bundleIdentifier: nil, pid: getpid(), runningApplication: .current)
+            let session = try desktop.openAppSession(appID: "one", app: app)
+            let id = try XCTUnwrap(session["id"] as? String)
+            let token = SDKCancellation()
+            let control = try desktop.beginAppRequest(id, cancellation: token)
+            let stop = try desktop.prepareAppStop(["appSessionId": id])
+            var releases = 0
+            XCTAssertThrowsError(try desktop.dispatchInput(control, cancellation: token) {
+                try SkyKeyboardDispatcher.withFocusCleanup {
+                    if cancelled { try SDKInputGuard.current?.check() }
+                } release: {
+                    releases += 1
+                    throw ComputerUseError.message("release failed")
+                }
+                return .skyKey
+            }) {
+                XCTAssertEqual(($0 as? SDKDomainError)?.code, "CLEANUP_FAILED")
+                XCTAssertEqual(($0 as? SDKDomainError)?.effect, "possible")
+            }
+            XCTAssertEqual(releases, 1)
+            desktop.endAppRequest(control)
+            XCTAssertThrowsError(try stop()) { XCTAssertEqual(($0 as? SDKDomainError)?.code, "CLEANUP_FAILED") }
+            XCTAssertEqual(desktop.listAppSessions().first?["status"] as? String, "stopping")
+            XCTAssertThrowsError(try desktop.call("listApps", params: [:], cancellation: SDKCancellation())) {
+                XCTAssertEqual(($0 as? SDKDomainError)?.code, "CLOSED")
+            }
+            XCTAssertThrowsError(try desktop.close()) { XCTAssertEqual(($0 as? SDKDomainError)?.code, "CLEANUP_FAILED") }
+        }
     }
 
     func testStoppingAnAppKeepsTaskProtectionAndOtherAppsUntilTaskClose() throws {
@@ -188,5 +260,56 @@ private final class TestTaskProtection: SDKTaskProtection, @unchecked Sendable {
     func close() throws {
         closes += 1
         if closeFails { throw SDKDomainError("CLEANUP_FAILED", "Guards have not confirmed release", effect: "possible") }
+    }
+}
+
+extension SDKFeatureTests {
+    func testPointerNoticeRequiresAnObservedWindowAndExcludesTheCurrentAgent() throws {
+        let activity = SDKPointerActivity(pid: 90)
+        let external = Int64(getpid()) + 1
+        activity.record(source: external, target: 90, window: 10, at: 1)
+        let revision = try activity.observe(10, since: 0)
+        _ = try activity.observe(11, since: 0)
+        activity.record(source: Int64(getpid()), target: 90, window: 10, at: 2)
+        activity.record(source: external, target: 91, window: 10, at: 3)
+        activity.record(source: external, target: 90, window: 0, at: 4)
+        activity.record(source: external, target: 90, window: 12, at: 5)
+        XCTAssertNil(try activity.notice(10))
+        XCTAssertNil(try activity.notice(12))
+        XCTAssertEqual(try activity.observe(10, since: activity.checkpoint), revision)
+        let start = activity.checkpoint
+        activity.record(source: external, target: 90, window: 10, at: 6)
+        XCTAssertEqual(try activity.notice(10)?["source"] as? String, "externalInput")
+        activity.record(source: 0, target: 90, window: 10, at: 8)
+        XCTAssertNil(try activity.notice(11))
+        try activity.validate(11)
+        XCTAssertThrowsError(try activity.validate(10)) { XCTAssertEqual(($0 as? SDKDomainError)?.code, "STALE_SNAPSHOT") }
+        XCTAssertThrowsError(try activity.observe(10, since: start))
+        let notice = try XCTUnwrap(activity.notice(10))
+        XCTAssertEqual(Set(notice.keys), ["source", "fromMs", "toMs"])
+        XCTAssertEqual(notice["source"] as? String, "unknown")
+        XCTAssertEqual(notice["fromMs"] as? Int64, 6)
+        XCTAssertEqual(notice["toMs"] as? Int64, 8)
+        XCTAssertNotEqual(try activity.observe(10, since: activity.checkpoint), revision)
+        XCTAssertNil(try activity.notice(10))
+        try activity.validate(10)
+    }
+
+    func testPointerActivityCancelsOnlyMatchingInputAndTapLossInvalidatesObservedState() throws {
+        let activity = SDKPointerActivity(pid: 90)
+        let first = SDKCancellation(), second = SDKCancellation()
+        _ = try activity.observe(10, since: 0)
+        _ = try activity.observe(11, since: 0)
+        try activity.validate(10, input: first)
+        try activity.validate(11, input: second)
+        activity.record(source: Int64(getpid()) + 1, target: 90, window: 10, at: 42)
+        XCTAssertTrue(first.isCancelled)
+        XCTAssertFalse(second.isCancelled)
+        activity.endInput(10)
+        activity.disable()
+        XCTAssertTrue(second.isCancelled)
+        XCTAssertThrowsError(try activity.notice(10))
+        XCTAssertThrowsError(try activity.observe(11, since: activity.checkpoint))
+        XCTAssertThrowsError(try activity.validate(11)) { XCTAssertEqual(($0 as? SDKDomainError)?.code, "INPUT_ACTIVITY_UNKNOWN") }
     }
 }

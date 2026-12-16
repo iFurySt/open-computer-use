@@ -25,6 +25,17 @@ using System.Text;
 using System.Windows.Automation;
 
 public static class OCUWin32 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO { public uint size, tick; }
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+    public static long InputAge() {
+        LASTINPUTINFO info = new LASTINPUTINFO { size = 8 };
+        if (!GetLastInputInfo(ref info)) return -1;
+        uint age = unchecked((uint)Environment.TickCount - info.tick);
+        return age > int.MaxValue ? -1 : (long)age;
+    }
+
     // UIA's default-provider stack walk cannot inspect PowerShell dynamic frames.
     // Keep a managed frame present, including on ARM64 tail-call paths.
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1702,6 +1713,7 @@ function Invoke-TypeText($process, [string]$text, [bool]$AllowFocusFallback = $t
             }
             $current = ""
             try { $current = [string]$valuePattern.Current.Value } catch {}
+            $script:SDKDelivery = 'accessibility'
             $valuePattern.SetValue($current + $text)
             return $true
         }
@@ -1728,6 +1740,7 @@ function Invoke-Operation($process, $operation, $element) {
                     $script:sdkEffect = 'none'
                     throw "click_method 'accessibility' does not support mouse_button '$($operation.mouse_button)'"
                 }
+                $script:SDKDelivery = 'accessibility'
                 if (-not (Invoke-PreferredClick $element)) {
                     $script:sdkCode = 'UNSUPPORTED_CAPABILITY'
                     $script:sdkEffect = 'none'
@@ -1759,7 +1772,7 @@ function Invoke-Operation($process, $operation, $element) {
                     $hostedContent = (Get-InputWindowHandle $hwnd) -ne $hwnd
                     $handled = ($operation.click_count -eq 1 -or $hostedContent) -and (Invoke-PreferredClick $element)
                 }
-                if (-not $handled) {
+                if ($handled) { $script:SDKDelivery = 'accessibility' } else {
                     if ($null -ne $operation.element -and $null -ne $operation.element.frame) {
                         $point = Get-ScreenPoint $operation.element.frame $windowBounds
                     } else {
@@ -1782,6 +1795,7 @@ function Invoke-Operation($process, $operation, $element) {
                 $script:sdkEffect = 'none'
                 throw "unknown element_index '$($operation.element.index)'"
             }
+            $script:SDKDelivery = 'accessibility'
             Invoke-SecondaryAction $element $operation.action
         }
         "scroll" {
@@ -1795,7 +1809,7 @@ function Invoke-Operation($process, $operation, $element) {
                     }
                 }
             }
-            if (-not $handled) {
+            if ($handled) { $script:SDKDelivery = 'accessibility' } else {
                 if ((Get-InputWindowHandle $hwnd) -ne $hwnd) {
                     $script:sdkCode = 'UNSUPPORTED_CAPABILITY'
                     $script:sdkEffect = 'none'
@@ -1823,6 +1837,7 @@ function Invoke-Operation($process, $operation, $element) {
             if ($null -eq $valuePattern) {
                 throw "Cannot set a value for an element that is not settable"
             }
+            $script:SDKDelivery = 'accessibility'
             Invoke-VerifiedSetValue $valuePattern ([string]$operation.value)
         }
         default {

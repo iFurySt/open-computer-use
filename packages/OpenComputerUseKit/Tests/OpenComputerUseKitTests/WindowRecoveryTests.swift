@@ -25,6 +25,15 @@ private final class RecoveryBackend: WindowRecoveryBackend {
 }
 
 final class WindowRecoveryTests: XCTestCase {
+    func testClosingWindowWaitsForRetirementButNeverAssumesMissingIdentityMeansClosed() throws {
+        var reads = 0
+        let live = try recoveryWindowIsLive(42, ownsWindow: { reads == 0 }, retainedID: { reads += 1; return nil })
+        XCTAssertFalse(live)
+        XCTAssertEqual(reads, 1)
+        XCTAssertFalse(try recoveryWindowIsLive(42, ownsWindow: { true }, retainedID: { 43 }))
+        XCTAssertThrowsError(try recoveryWindowIsLive(42, ownsWindow: { true }, retainedID: { nil }, timeout: 0))
+    }
+
     func testAbruptOwnerLossRestoresPositionsAndPriorOcclusionIndependently() throws {
         let backend = RecoveryBackend()
         let recovery = WindowRecoveryLedger(backend: backend)

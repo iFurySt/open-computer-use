@@ -10,7 +10,15 @@ coordinate clicks. Linux implements `ActionDriver` with its shared AT-SPI/X11 en
 its global-input actions require `allowGlobalInput`, and Wayland keys also its
 `remoteDesktop` permission. Drivers that implement `PermissionDriver` answer
 `getPermissionStatus` and `requestPermissions`; others report no permissions. Drivers keep
-native references outside wire data. Permission requests remain unsupported.
+native references outside wire data.
+
+`WindowDriver` provides session-scoped enumeration and explicit targeting.
+[Control queries](control_query.go) filter one frame before transmission.
+Only one complete, unique result can be acted on. Compact observations retain
+stable tree slots while rotating snapshot references. `DeliveryDriver` reports
+the completed channel. [Input gaps](input_gap.go) park one disruptive request
+while continuing to service reads and cancellation. The guard needs a Windows
+input session or an X11 idle counter. Wayland rejects it.
 
 `webcdp` (subpackage) delivers text and key input to Chromium and Electron pages over the Chrome
 DevTools Protocol. It is platform neutral by design: the platform driver supplies the process ID and
@@ -33,9 +41,7 @@ optional installed identity. Windows uses AppsFolder/executables; Linux uses XDG
 desktop entries with D-Bus activation or Exec. Desktop activation policy may foreground launched apps.
 
 Each app control context owns its snapshots and cancellation state. Observation
-and action require its `appSessionId`. Windows and Linux implement `WindowDriver` for
-listing and observing specific windows within that session. Action refresh retains
-the window from its input snapshot. App stop/state messages bypass the ordinary
+and action require its `appSessionId`. App stop/state messages bypass the ordinary
 queue: stopping cancels active work, prevents queued work from starting and waits
 for cleanup. A failed stop disables desktop operations instead of reporting success.
 Windows pairs directed button/key messages with releases in `finally` blocks and

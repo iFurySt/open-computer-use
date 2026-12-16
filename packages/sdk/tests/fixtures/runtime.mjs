@@ -70,10 +70,24 @@ rpc.onRequest('initialize', (input) => {
     ownership: 'private'
   }
 })
-rpc.onRequest('getCapabilities', () => ({
-  platform: process.platform,
-  capabilities: [{ name: 'click', availability: { status: 'available' } }]
-}))
+rpc.onRequest('getCapabilities', (input) => {
+  if (mode === 'legacy-capabilities' && Object.keys(input).length) return error('INVALID_ARGUMENT')
+  if (mode === 'windows-only' && input.extensions?.includes('queryControls')) return error('INVALID_ARGUMENT')
+  if (mode === 'controls-only' && input.extensions?.includes('actionDelivery')) return error('INVALID_ARGUMENT')
+  if (mode === 'delivery-only' && input.extensions?.includes('compactAX')) return error('INVALID_ARGUMENT')
+  if (mode === 'gap-only' && input.extensions?.includes('pointerActivity')) return error('INVALID_ARGUMENT')
+  if (mode === 'no-input-gap' && input.extensions?.includes('inputGap')) return error('INVALID_ARGUMENT')
+  if (mode === 'gap-only' || mode === 'no-input-gap' || mode.startsWith('compact-') || mode === 'windows-only' || mode === 'controls-only' || mode.startsWith('delivery') || mode.startsWith('page-')) {
+    return {
+      platform: 'darwin',
+      capabilities: (input.extensions ?? []).map(name => ({ name, availability: { status: 'available' } }))
+    }
+  }
+  return {
+    platform: process.platform,
+    capabilities: [{ name: 'click', availability: { status: 'available' } }]
+  }
+})
 rpc.onRequest('getPermissionStatus', () => ({ permissions: [] }))
 rpc.onRequest('requestPermissions', (input, token) => {
   const status = {
@@ -123,6 +137,18 @@ rpc.onRequest('query', (input) => {
   state.screenshot = { status: 'unavailable', reason: { code: 'CAPTURE_NOT_REQUESTED', message: 'Screenshot was not requested' } }
   return { snapshot: state, truncated: false, stopReason: 'complete', visitedNodes: 2 }
 })
+rpc.onRequest('getAXState', (input) => {
+  if (!mode.startsWith('compact-') || input.includeScreenshot !== false || input.activation !== 'never' ||
+    input.windowId !== 'window' || input.appSessionId !== 'control') return error('INVALID_ARGUMENT')
+  generation++
+  const state = snapshot()
+  if (mode !== 'compact-image') state.screenshot = { status: 'unavailable', reason: { code: 'CAPTURE_NOT_REQUESTED', message: 'Skipped capture' } }
+  state.tree.focusedElementId = mode === 'compact-missing' ? 'other' : 'button'
+  if (mode === 'compact-foreign') state.window.id = 'other'
+  if (mode === 'compact-duplicate') state.tree.elements.push(state.tree.elements[0])
+  if (mode === 'compact-text') state.tree.text = 'Unexpected outline'
+  return state
+})
 rpc.onRequest('getAppState', (input) => {
   if (controlStatus !== 'active') return error('APP_SESSION_STOPPED')
   if (input.activation !== 'never') return error('INVALID_ARGUMENT')
@@ -163,13 +189,29 @@ rpc.onRequest('getAppState', (input) => {
   }
   const state = snapshot()
   if (input.windowId === 'second') state.window = { id: 'second', title: 'Second' }
-  else if (input.windowId && input.windowId !== 'window') return error('TARGET_UNAVAILABLE')
+  else if (input.windowId === 'closed') return error('TARGET_UNAVAILABLE')
   if (input.includeAX === false) state.tree = { status: 'unavailable', reason: { code: 'OBSERVATION_NOT_REQUESTED', message: 'Accessibility tree was not requested' } }
   if (input.screenshot?.format === 'jpeg') state.screenshot.image = { ...state.screenshot.image, mimeType: 'image/jpeg', dataBase64: Buffer.from([255, 216, 255, 217]).toString('base64') }
   if (input.includeScreenshot === false) state.screenshot = { status: 'unavailable', reason: { code: 'CAPTURE_NOT_REQUESTED', message: 'Screenshot was not requested' } }
   return state
 })
 rpc.onRequest('resolveApp', (input) => input.query === 'Counter' ? { id: 'app', name: 'Counter' } : error('TARGET_UNAVAILABLE'))
+for (const method of ['actWithDelivery', 'performWithDelivery']) {
+  rpc.onRequest(method, action => {
+    if (mode === 'delivery-denied') return error('UNSUPPORTED_CAPABILITY')
+    if (!mode.startsWith('delivery') || action.allowGlobalInput !== false) return error('INVALID_ARGUMENT')
+    if (action.snapshotId !== id()) return error('STALE_SNAPSHOT')
+    clicks++
+    generation++
+    const appSessionId = mode === 'delivery-foreign' ? 'foreign' : action.appSessionId
+    if (method === 'performWithDelivery')
+      return { appSessionId, delivery: 'appPost', result: { status: 'completed', appSessionId } }
+    return {
+      appSessionId, delivery: mode === 'delivery-invalid' ? 'unknown-route' : 'accessibility',
+      result: { status: 'completed', observation: { status: 'unavailable', reason: { code: 'CAPTURE_FAILED', message: 'Lost capture' } } }
+    }
+  })
+}
 rpc.onRequest('perform', (action) => {
   if (controlStatus !== 'active') return error('APP_SESSION_STOPPED')
   if (action.snapshotId !== id()) return error('STALE_SNAPSHOT')
@@ -185,6 +227,7 @@ rpc.onRequest('act', async (action, token) => {
   process.send?.('action-started')
   if (
     mode === 'cancel' ||
+    mode === 'cancel-cleanup-failure' ||
     mode === 'ignore-cancel' ||
     mode === 'late-completion'
   ) {
@@ -192,6 +235,7 @@ rpc.onRequest('act', async (action, token) => {
       token.onCancellationRequested(() => {
         process.send?.('cancel-received')
         if (mode === 'ignore-cancel') return
+        if (mode === 'cancel-cleanup-failure') return resolve(error('CLEANUP_FAILED', 'possible'))
         if (mode === 'late-completion') {
           clicks++
           generation++
@@ -241,3 +285,17 @@ rpc.listen()
 rpc.onRequest('getAppIcon', (input) => input.identity === 'missing'
   ? { status: 'unavailable' }
   : { status: 'available', icon: { mimeType: 'image/png', dataBase64: input.identity === 'oversized' ? 'YQ=='.repeat(20000) : 'aWNvbg==' } })
+
+rpc.onRequest('getWindowInventory', () => ({
+  appSessionId: 'control', complete: true,
+  windows: [{ id: 'window', title: 'Fixture' }, { id: 'other', title: 'Fixture' }]
+}))
+
+rpc.onRequest('queryControls', (input) => {
+  if (mode === 'windows-only') return error('PERMISSION_REQUIRED')
+  return {
+    appSessionId: 'control', windowId: mode === 'page-foreign' ? 'foreign' : input.windowId,
+    snapshotId: 'original', inspected: 2, matchCount: mode === 'page-count' ? 2 : 1,
+    matches: snapshot().tree.elements, incomplete: []
+  }
+})

@@ -4,7 +4,7 @@ import type { ComputerUseError } from './errors.js'
 export interface StartOptions {
   /** Complete .app bundle on macOS; executable on Windows/Linux. */
   runtimePath?: string
-  /** Opt in to macOS task resources; neither option installs system components. */
+  /** Opt in to macOS task resources, input gaps or window pointer activity. No system components are installed. */
   taskOptions?: Wire.TaskOptions
 }
 
@@ -24,7 +24,15 @@ export type Snapshot = Omit<Wire.Snapshot, 'screenshot'> & {
 }
 export type QueryResult = Omit<Wire.QueryResult, 'snapshot'> & { snapshot: Snapshot }
 
+export interface ActionOptions extends CallOptions {
+  /** Request native delivery evidence when supported. Missing evidence never triggers an action retry. */
+  includeDelivery?: boolean
+}
+
+export type PerformResult = Wire.PerformResult & { delivery?: Wire.InputDelivery }
+
 export interface ActionResult {
+  delivery?: Wire.InputDelivery
   status: 'completed'
   observation:
     | { status: 'available'; snapshot: Snapshot }
@@ -60,15 +68,19 @@ export interface ComputerUseClient {
   ): Promise<Wire.StopAppSessionResult>
   /** List the eligible windows of an app session without activating them. */
   listWindows(input: Wire.AppSessionInput, options?: CallOptions): Promise<Wire.WindowInfo[]>
+  /** Enumerate AX windows without selecting one or invalidating the current snapshot. */
+  getWindowInventory(input: Wire.AppSessionInput, options?: CallOptions): Promise<Wire.WindowInventory>
+  /** Return one page of controls from a bounded, window-specific AX observation. */
+  queryControls(input: Wire.ControlQueryInput, options?: CallOptions): Promise<Wire.ControlPage>
   /** Find controls without taking a screenshot or rendering the full tree. */
   query(input: Wire.QueryInput, options?: CallOptions): Promise<QueryResult>
   getAppState(
     input: Wire.ObserveInput,
-    options?: CallOptions
+    options?: CallOptions & { compactAX?: boolean }
   ): Promise<Snapshot>
-  act(input: Wire.Action, options?: CallOptions): Promise<ActionResult>
+  act(input: Wire.Action, options?: ActionOptions): Promise<ActionResult>
   /** Execute without capturing a new observation. Only keyboard actions can reuse the last target snapshot. */
-  perform(input: Wire.Action, options?: CallOptions): Promise<Wire.PerformResult>
+  perform(input: Wire.Action, options?: ActionOptions): Promise<PerformResult>
   /** Subscribing after closure immediately receives the final event. */
   onClosed(listener: (event: ClosedEvent) => void): () => void
   close(): Promise<void>

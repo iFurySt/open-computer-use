@@ -11,6 +11,22 @@ public struct SDKDomainError: Error, Sendable {
     }
 }
 
+// Synchronous engine calls share the request guard. Releases must bypass it.
+struct SDKInputGuard: Sendable {
+    @TaskLocal static var current: SDKInputGuard?
+    let cancellation: SDKCancellation
+    var trusted: @Sendable () -> Bool = { AXIsProcessTrusted() }
+
+    func check() throws {
+        guard !cancellation.isCancelled else {
+            throw SDKDomainError("CANCELLED", "Input interrupted during dispatch", effect: "possible")
+        }
+        guard trusted() else {
+            throw SDKDomainError("PERMISSION_REQUIRED", "Accessibility permission was lost during dispatch", effect: "possible")
+        }
+    }
+}
+
 public protocol SDKDesktopBackend: Sendable {
     var cleanupTimeout: TimeInterval { get }
     func capabilities() -> [String: [String: Any]]
@@ -35,12 +51,34 @@ public protocol SDKTaskProtection: Sendable {
     func close() throws
 }
 
-public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
+// A numeric WindowServer ID may be reused. Never evict a binding while a caller can still hold that ID.
+struct SDKWindowBindings {
+    private enum Binding { case live(AXUIElement), retired }
+    private var bindings: [CGWindowID: Binding] = [:]
+
+    mutating func bind(_ id: CGWindowID, to window: AXUIElement) throws {
+        if let previous = bindings[id] {
+            guard case let .live(original) = previous, CFEqual(original, window) else {
+                bindings[id] = .retired
+                throw SDKDomainError("TARGET_UNAVAILABLE", "Window identity changed. Open a new app session and select the window again.")
+            }
+        } else {
+            guard bindings.count < 1024 else {
+                throw SDKDomainError("TARGET_UNAVAILABLE", "Window binding limit reached. Open a new app session.")
+            }
+            bindings[id] = .live(window)
+        }
+    }
+}
+
+public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @unchecked Sendable {
     fileprivate struct Snapshot {
         let state: AppSnapshot
         let options: [String: Any]
         let titles: [Int: String]
         let focusedWindow: AXUIElement?
+        var keyboardFocus: AXUIElement?
+        var pages: SDKControlPages?
     }
     private let engine = ComputerUseService()
     private var apps: [String: RunningAppDescriptor] = [:]
@@ -54,7 +92,17 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         /// Resolved while observing; nil means this window has no page channel.
         fileprivate var webCDP: WebCDPInput.Endpoint?
         fileprivate var windows: Set<CGWindowID> = []
+        fileprivate var bindings = SDKWindowBindings()
+        fileprivate var pointer: SDKPointerTap?
+
+        func isCurrent(_ window: AXUIElement, id: CGWindowID) -> Bool {
+            guard let current = SnapshotBuilder.windowElement(for: id, appElement: AXUIElementCreateApplication(app.pid)) else { return false }
+            do { try bindings.bind(id, to: current) } catch { return false }
+            return CFEqual(current, window)
+        }
+
         var cancellation: SDKCancellation?
+        fileprivate var inputCleanupFailure: SDKDomainError?
         let running = DispatchGroup()
         init(appID: String, app: RunningAppDescriptor) { self.appID = appID; self.app = app }
         var info: [String: Any] { ["id": id, "app": app.sdkInfo(id: appID), "status": status] }
@@ -65,7 +113,9 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
 
     private let protection: (any SDKTaskProtection)?
     private let resources = NSRecursiveLock()
+    private var pointerEnabled = false
     private var virtualDisplayEnabled = false
+    private(set) var inputGap: SDKInputGap?
     private var configured = false
 
     public init(protection: (any SDKTaskProtection)? = nil) { self.protection = protection }
@@ -77,7 +127,10 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             granted ? ["status": "available"] : ["status": "unavailable", "reason": ["code": "PERMISSION_REQUIRED", "message": "Permission has not been granted to this app agent"]]
         }
         let trusted = availability(AXIsProcessTrusted())
-        var result = Dictionary(uniqueKeysWithValues: ["accessibility", "click", "performSecondaryAction", "scroll", "typeText", "pressKey", "setValue", "query", "selectText", "backgroundKeyboard", "windowSelection"].map { ($0, trusted) })
+        var result = Dictionary(uniqueKeysWithValues: ["accessibility", "click", "performSecondaryAction", "scroll", "typeText", "pressKey", "setValue", "query", "selectText", "backgroundKeyboard", "windowSelection", "getWindowInventory", "queryControls", "actionDelivery", "compactAX"].map { ($0, trusted) })
+        result["pointerActivity"] = SDKPointerTap.permitted ? ["status": "available"] :
+            ["status": "unavailable", "reason": ["code": "PERMISSION_REQUIRED", "message": "Pointer observation requires input monitoring and accessibility"]]
+        result["inputGap"] = ["status": "available"]
         result["screenshot"] = availability(CGPreflightScreenCaptureAccess())
         result["drag"] = availability(AXIsProcessTrusted() && CGPreflightScreenCaptureAccess())
         result["screenshotFormats"] = result["screenshot"]
@@ -113,6 +166,10 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             controls[control.id] = control
             return control.info
         }
+    }
+
+    func inputTargetStatus(_ id: String) -> String? {
+        controlLock.withLock { controls[id]?.status }
     }
 
     func beginAppRequest(_ id: String, cancellation: SDKCancellation) throws -> AppControl {
@@ -152,26 +209,44 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             return self.controlLock.withLock {
                 control.snapshots.removeAll()
                 control.keyboardTarget = nil
+                control.bindings = SDKWindowBindings()
                 control.status = "stopped"
                 return SDKMessage(["appSessionId": id, "status": "stopped", "cleanup": "complete"])
             }
         }
     }
 
-    public func call(_ method: String, params: [String: Any], cancellation: SDKCancellation) throws -> Any {
-        try resources.withLock {
+    public func call(_ requestedMethod: String, params: [String: Any], cancellation: SDKCancellation) throws -> Any {
+        let method: String
+        switch requestedMethod {
+        case "actWithDelivery": method = "act"
+        case "performWithDelivery": method = "perform"
+        default: method = requestedMethod
+        }
+        return try resources.withLock {
             let control: AppControl?
             switch method {
-            case "listWindows":
+            case "listWindows", "getWindowInventory":
                 guard Set(params.keys) == ["appSessionId"], let id = params["appSessionId"] as? String, !id.isEmpty else {
                     throw SDKDomainError("INVALID_ARGUMENT", "Expected an application session ID")
                 }
                 control = try beginAppRequest(id, cancellation: cancellation)
+            case "queryControls":
+                let query = try SDKControlQuery(params)
+                control = try beginAppRequest(query.appSessionID, cancellation: cancellation)
             case "query":
                 _ = try SDKQueryOptions(params)
                 control = try beginAppRequest(params["appSessionId"] as! String, cancellation: cancellation)
-            case "getAppState":
-                _ = try SDKObservationOptions(params)
+            case "getAppState", "getAXState":
+                let options = try SDKObservationOptions(params)
+                if method == "getAXState" {
+                    guard options.windowID != nil, options.placement == "keep", params["activation"] as? String != "allow",
+                          !options.observation.includeScreenshot, options.observation.includeAX,
+                          try sdkPositiveInteger(params["maxTreeNodes"], fallback: 1) <= 5000,
+                          try sdkPositiveInteger(params["maxTreeDepth"], fallback: 1) <= 256 else {
+                        throw SDKDomainError("INVALID_ARGUMENT", "Expected a bounded read-only AX window observation")
+                    }
+                }
                 control = try beginAppRequest(params["appSessionId"] as! String, cancellation: cancellation)
             case "act", "perform":
                 let action = try SDKAction(params)
@@ -181,15 +256,16 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             // Register cancellation before lease/display acquisition, so a user
             // stopping this application can interrupt preparation too.
             defer { if let control { endAppRequest(control) } }
-            if ["resolveApp", "getAppState", "query", "act", "perform"].contains(method), let protection {
-                return try protection.perform(cancellation: cancellation) { try dispatch(method, params: params, cancellation: cancellation, control: control) }
+            if ["resolveApp", "listWindows", "getWindowInventory", "getAppState", "getAXState", "query", "queryControls", "act", "perform"].contains(method), let protection {
+                return try protection.perform(cancellation: cancellation) { try dispatch(method, params: params, cancellation: cancellation, control: control, includeDelivery: method != requestedMethod) }
             }
-            return try dispatch(method, params: params, cancellation: cancellation, control: control)
+            return try dispatch(method, params: params, cancellation: cancellation, control: control, includeDelivery: method != requestedMethod)
         }
     }
 
     private func releaseResources(_ control: AppControl) throws {
-        var failure: Error?
+        control.pointer = nil
+        var failure: Error? = control.inputCleanupFailure
         do { try AgentDisplay.shared.restoreAll(pid: control.app.pid) } catch { failure = error }
         do {
             try WindowOcclusionKeepAlive.shared.release(windowIDs: control.windows)
@@ -199,19 +275,33 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         if let failure { throw failure }
     }
 
-    private func dispatch(_ method: String, params: [String: Any], cancellation: SDKCancellation, control: AppControl?) throws -> Any {
+    private func dispatch(_ method: String, params: [String: Any], cancellation: SDKCancellation, control: AppControl?, includeDelivery: Bool) throws -> Any {
         guard !controlLock.withLock({ uncertain }) else { throw SDKDomainError("CLOSED", "An earlier action has an uncertain outcome; start a new session") }
         try check(cancellation)
+        if pointerEnabled, let control {
+            if control.pointer == nil, ["getAppState", "getAXState", "query", "queryControls"].contains(method) {
+                guard !control.app.runningApplication.isTerminated else { throw SDKDomainError("TARGET_UNAVAILABLE", "Application terminated") }
+                control.pointer = try SDKPointerTap(pid: control.app.pid)
+            }
+            try control.pointer?.check()
+        }
+        if SDKInputGap.protects(method, params) { try inputGap?.requireQuiet() }
         switch method {
         case "configureTask":
-            guard !configured, controls.isEmpty, Set(params.keys).isSubset(of: ["lockedUse", "virtualDisplay"]) else {
+            guard !configured, controls.isEmpty, Set(params.keys).isSubset(of: ["lockedUse", "virtualDisplay", "inputGap", "pointerActivity"]) else {
                 throw SDKDomainError("INVALID_ARGUMENT", "Task options must be configured once before opening app sessions")
             }
+            let pointer = try sdkBoolean(params["pointerActivity"], fallback: false)
+            if params["pointerActivity"] != nil && !pointer { throw SDKDomainError("INVALID_ARGUMENT", "Expected pointerActivity to be true") }
+            if pointer && !SDKPointerTap.permitted { throw SDKDomainError("PERMISSION_REQUIRED", "Pointer observation requires input monitoring and accessibility") }
+            let gap = try params["inputGap"].map { try SDKInputGap($0) }
             let lockedUse = try sdkBoolean(params["lockedUse"], fallback: false)
             let virtualDisplay = try sdkBoolean(params["virtualDisplay"], fallback: false)
             if lockedUse && protection == nil { throw SDKDomainError("UNSUPPORTED_CAPABILITY", "Locked Use requires the signed app runtime") }
             if virtualDisplay && !AgentDisplay.shared.isSupported { throw SDKDomainError("UNSUPPORTED_CAPABILITY", "Virtual displays are unavailable") }
             try protection?.configure(enabled: lockedUse)
+            pointerEnabled = pointer
+            inputGap = gap
             virtualDisplayEnabled = virtualDisplay
             configured = true
             return ["status": "configured"]
@@ -233,6 +323,8 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
                 for control in controls.values where apps[control.appID] == nil {
                     control.snapshots.removeAll()
                     control.keyboardTarget = nil
+                    control.pointer = nil
+                    control.bindings = SDKWindowBindings()
                     control.status = "stopped"
                 }
             }
@@ -263,7 +355,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
                 if let expectedIdentity, app.bundleIdentifier != expectedIdentity { throw SDKDomainError("TARGET_UNAVAILABLE", "Application identity changed") }
                 return app.sdkInfo(id: query)
             }
-            let app = try resolveSDKApp(query, launch: params["launch"] as? Bool ?? true, expectedIdentity: expectedIdentity, cancellation: cancellation)
+            let app = try resolveSDKApp(query, launch: params["launch"] as? Bool ?? true, expectedIdentity: expectedIdentity, cancellation: cancellation, inputGap: inputGap)
             let id = app.sdkID
             apps[id] = app
             return app.sdkInfo(id: id)
@@ -273,22 +365,33 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             }
             guard let app = apps[appID], !app.runningApplication.isTerminated else { throw SDKDomainError("TARGET_UNAVAILABLE", "Application ID is not in this runtime") }
             return try openAppSession(appID: appID, app: app)
-        case "listWindows":
+        case "listWindows", "getWindowInventory":
             guard let control else { throw SDKDomainError("APP_SESSION_NOT_FOUND", "Missing application control") }
-            guard !control.app.runningApplication.isTerminated else { throw SDKDomainError("TARGET_UNAVAILABLE", "Application terminated") }
-            guard AXIsProcessTrusted() else { throw SDKDomainError("PERMISSION_REQUIRED", "Accessibility permission is required for this app agent") }
-            try check(cancellation)
-            let windows = SnapshotBuilder.listWindows(for: control.app.pid)
-            try check(cancellation)
-            return windows
+            let inventory = try getWindowInventory(control, cancellation: cancellation)
+            if method == "listWindows" { return inventory["windows"] ?? [] }
+            return inventory
+        case "queryControls":
+            guard let control else { throw SDKDomainError("APP_SESSION_NOT_FOUND", "Missing application control") }
+            let query = try SDKControlQuery(params)
+            if let cursor = query.cursor {
+                try requireUsableComputerUseSession()
+                guard AXIsProcessTrusted() else { throw SDKDomainError("PERMISSION_REQUIRED", "Accessibility permission is required") }
+                guard let id = cursor["snapshotId"], let snapshot = control.snapshots[id], let pages = snapshot.pages,
+                      !control.app.runningApplication.isTerminated, let window = snapshot.state.windowElement,
+                      let nativeID = snapshot.state.targetWindowID, String(nativeID) == query.windowID,
+                      control.isCurrent(window, id: nativeID) else { throw SDKDomainError("STALE_SNAPSHOT", "Control query is no longer current") }
+                try check(cancellation)
+                try control.pointer?.activity.validate(nativeID)
+                return try pages.page(query, snapshotID: id)
+            }
+            return try observe(query.observation, control: control, cancellation: cancellation, query: query)
         case "query":
             let options = try SDKQueryOptions(params)
             guard let control else { throw SDKDomainError("APP_SESSION_NOT_FOUND", "Missing application control") }
             return try query(options, control: control, cancellation: cancellation)
-        case "getAppState":
-            _ = try SDKObservationOptions(params)
+        case "getAppState", "getAXState":
             guard let control else { throw SDKDomainError("APP_SESSION_NOT_FOUND", "Missing application control") }
-            return try observe(params, control: control, cancellation: cancellation)
+            return try observe(params, control: control, cancellation: cancellation, compactAX: method == "getAXState")
         case "act", "perform":
             let action = try SDKAction(params)
             guard let control else { throw SDKDomainError("APP_SESSION_NOT_FOUND", "Missing application control") }
@@ -298,44 +401,79 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             }
             control.snapshots.removeAll()
             control.keyboardTarget = nil
-            try validateTarget(action, in: snapshot)
+            try validateTarget(action, in: snapshot, control: control)
+            let windowID = snapshot.state.targetWindowID
+            if let windowID {
+                try control.pointer?.check()
+                try control.pointer?.activity.validate(windowID, input: cancellation)
+            }
+            defer { if let windowID { control.pointer?.activity.endInput(windowID) } }
+            try inputGap?.requireQuiet()
             try check(cancellation)
-            do {
-                try perform(action, on: snapshot.state, control: control)
-            } catch let error as SDKDomainError {
-                if error.effect != "none" { controlLock.withLock { uncertain = true } }
-                throw error
-            } catch {
-                let failure = SDKDomainError(error)
-                if failure.effect != "none" { controlLock.withLock { uncertain = true } }
-                throw failure
+            let delivery = try dispatchInput(control, cancellation: cancellation) {
+                try perform(action, on: snapshot, control: control, includeDelivery: includeDelivery)
+            }
+            func receipt(_ result: [String: Any]) -> [String: Any] {
+                guard includeDelivery else { return result }
+                return ["appSessionId": control.id, "delivery": delivery.rawValue, "result": result]
             }
             if method == "perform" {
-                control.keyboardTarget = (action.snapshotID, snapshot)
-                return ["status": "completed", "appSessionId": control.id]
+                var retained = snapshot
+                switch action.kind {
+                case let .selectText(id, _, _, _, _), let .setValue(id, _):
+                    // Selection can succeed in an unfocused field. Never redirect the following text.
+                    retained.keyboardFocus = Int(id).flatMap { snapshot.state.elements[$0]?.element }
+                case .click where snapshot.state.mode != .fixture:
+                    if let window = snapshot.state.windowElement,
+                       let focus = ComputerUseService.focusedElement(pid: snapshot.state.app.pid),
+                       SnapshotBuilder.belongsToWindow(focus, window: window) {
+                        retained.keyboardFocus = focus
+                    }
+                default: break
+                }
+                control.keyboardTarget = (action.snapshotID, retained)
+                return receipt(["status": "completed", "appSessionId": control.id])
             }
             do {
                 let updated = try observe(snapshot.options, control: control, cancellation: cancellation)
-                return ["status": "completed", "observation": ["status": "available", "snapshot": updated]] as [String: Any]
+                return receipt(["status": "completed", "observation": ["status": "available", "snapshot": updated]])
             } catch {
                 let reason = error as? SDKDomainError ?? SDKDomainError("TARGET_UNAVAILABLE", "Post-action observation failed")
-                return ["status": "completed", "observation": ["status": "unavailable", "reason": ["code": reason.code, "message": reason.message]]] as [String: Any]
+                return receipt(["status": "completed", "observation": ["status": "unavailable", "reason": ["code": reason.code, "message": reason.message]]])
             }
         default:
             throw SDKDomainError("UNSUPPORTED_CAPABILITY", "Method is not connected to this desktop backend")
         }
     }
 
-    private func perform(_ action: SDKAction, on state: AppSnapshot, control: AppControl) throws {
+    func dispatchInput(_ control: AppControl, cancellation: SDKCancellation, body: () throws -> InputDelivery) throws -> InputDelivery {
+        do {
+            return try SDKInputGuard.$current.withValue(SDKInputGuard(cancellation: cancellation), operation: body)
+        } catch {
+            let failure = error as? SDKDomainError ?? SDKDomainError(error)
+            if failure.effect != "none" {
+                // A stop retires this control after releases. Failed cleanup still blocks the whole runtime.
+                if failure.code == "CLEANUP_FAILED" { control.inputCleanupFailure = failure }
+                controlLock.withLock {
+                    if failure.code != "CANCELLED" || control.status != "stopping" { uncertain = true }
+                }
+            }
+            throw failure
+        }
+    }
+
+    private func perform(_ action: SDKAction, on snapshot: Snapshot, control: AppControl, includeDelivery: Bool) throws -> InputDelivery {
+        let state = snapshot.state
         switch action.kind {
         case let .click(elementID, point, button, count):
-            try engine.performClick(on: state, elementIndex: elementID, x: point.map { Double($0.x) }, y: point.map { Double($0.y) }, clickCount: count, mouseButton: button)
+            return try engine.performClick(on: state, elementIndex: elementID, x: point.map { Double($0.x) }, y: point.map { Double($0.y) }, clickCount: count, mouseButton: button, pointerPath: action.pointerPath())
         case let .secondaryAction(elementID, actionID):
             try engine.performSecondaryAction(on: state, elementIndex: elementID, action: actionID)
+            return state.mode == .fixture ? .fixture : .accessibility
         case let .scroll(elementID, direction, pages):
-            try engine.performScroll(on: state, direction: direction, elementIndex: elementID ?? "0", pages: pages)
+            return try engine.performScroll(on: state, direction: direction, elementIndex: elementID ?? "0", pages: pages, pointerPath: action.pointerPath())
         case let .drag(from, to):
-            try engine.performDrag(on: state, fromX: from.x, fromY: from.y, toX: to.x, toY: to.y)
+            return try engine.performDrag(on: state, fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, pointerPath: action.pointerPath())?.delivery ?? .fixture
         case let .typeText(text, keyMethod):
             // Chromium and Electron pages only accept real page input. The channel was resolved while
             // observing, so this never sends input to find out whether it works.
@@ -343,7 +481,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
                 try requireUsableComputerUseSession()
                 switch WebCDPInput.insertText(text, endpoint: endpoint) {
                 case .delivered:
-                    return
+                    return .page
                 case .notDelivered:
                     throw SDKDomainError("TARGET_UNAVAILABLE", "The page ignored the text; it may have blocked or replaced the input", effect: "possible")
                 case .unavailable:
@@ -351,17 +489,18 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
                 }
             }
             if state.mode == .fixture || keyMethod == .skyKey {
-                try engine.performTypeText(on: state, text: text, keyMethod: keyMethod)
+                try engine.performTypeText(on: state, text: text, keyMethod: keyMethod, expectedFocus: snapshot.keyboardFocus)
             } else {
                 try requireKeyboardWindow(state)
-                try InputSimulation.typeText(text, pid: state.app.pid)
+                try InputSimulation.typeText(text, pid: state.app.pid, expectedFocus: snapshot.keyboardFocus)
             }
+            return state.mode == .fixture ? .fixture : (keyMethod == .skyKey ? .skyKey : .appPost)
         case let .pressKey(key, keyMethod):
             if keyMethod == .auto, state.mode != .fixture, let endpoint = control.webCDP {
                 try requireUsableComputerUseSession()
                 switch WebCDPInput.pressKey(key, endpoint: endpoint) {
                 case .delivered:
-                    return
+                    return .page
                 case .notDelivered:
                     throw SDKDomainError("TARGET_UNAVAILABLE", "The page ignored the key", effect: "possible")
                 case .unavailable:
@@ -370,10 +509,17 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             }
             if state.mode != .fixture && keyMethod == .auto { try requireKeyboardWindow(state) }
             try engine.performPressKey(on: state, key: key, keyMethod: keyMethod)
+            return state.mode == .fixture ? .fixture : (keyMethod == .skyKey ? .skyKey : .appPost)
         case let .setValue(elementID, value):
-            try engine.performSetValue(on: state, elementIndex: elementID, value: value)
+            do {
+                try engine.performSetValue(on: state, elementIndex: elementID, value: value, detectPartial: includeDelivery)
+            } catch is PartialValueWrite {
+                throw SDKDomainError("PARTIAL_INPUT", "A changed field contained only part of the requested text. Do not repeat the write.", effect: "possible")
+            }
+            return state.mode == .fixture ? .fixture : .accessibility
         case let .selectText(elementID, text, prefix, suffix, selection):
             try engine.performSelectText(on: state, elementIndex: elementID, text: text, prefix: prefix, suffix: suffix, selection: selection)
+            return state.mode == .fixture ? .fixture : .accessibility
         }
     }
 
@@ -390,11 +536,26 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         return unsafeBitCast(value, to: AXUIElement.self)
     }
 
-    private func validateTarget(_ action: SDKAction, in snapshot: Snapshot) throws {
+    private func validateTarget(_ action: SDKAction, in snapshot: Snapshot, control: AppControl) throws {
         let stale = SDKDomainError("STALE_SNAPSHOT", "Application, window or element changed since observation")
         guard !snapshot.state.app.runningApplication.isTerminated else { throw stale }
+        if snapshot.state.mode != .fixture {
+            guard AXIsProcessTrusted() else { throw SDKDomainError("PERMISSION_REQUIRED", "Accessibility permission is required") }
+            do { try requireUsableComputerUseSession() }
+            catch { throw SDKDomainError("PERMISSION_REQUIRED", "Desktop access is no longer available") }
+        }
+        if let id = snapshot.state.targetWindowID, let window = snapshot.state.windowElement {
+            guard control.isCurrent(window, id: id) else { throw stale }
+        }
+        if let pages = snapshot.pages {
+            guard let id = pages.uniqueID, action.elementID == id else { throw stale }
+        }
         if let elementID = action.elementID {
             guard let index = Int(elementID), let record = snapshot.state.elements[index] else { throw stale }
+            if let element = record.element, let window = snapshot.state.windowElement, let id = snapshot.state.targetWindowID {
+                guard SkyLightSPI.shared.windowID(for: window) == id,
+                      SnapshotBuilder.belongsToWindow(element, window: window) else { throw stale }
+            }
             if let element = record.element, let identity = record.identity {
                 guard (try? ElementIdentity.read(element)) == identity else { throw stale }
             }
@@ -406,6 +567,10 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
                   (info[kCGWindowOwnerPID as String] as? Int32) == snapshot.state.app.pid else { throw stale }
             guard let previous = snapshot.focusedWindow, let current = focusedWindow(snapshot.state.app.pid), CFEqual(previous, current) else { throw stale }
+            if let expected = snapshot.keyboardFocus {
+                guard let actual = ComputerUseService.focusedElement(pid: snapshot.state.app.pid),
+                      CFEqual(expected, actual) else { throw stale }
+            }
         }
         if action.usesCoordinates {
             guard snapshot.options["includeScreenshot"] as? Bool != false else { throw stale }
@@ -417,11 +582,50 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         }
     }
 
-    private func observe(_ options: [String: Any], control: AppControl, cancellation: SDKCancellation) throws -> [String: Any] {
+    private func getWindowInventory(_ control: AppControl, cancellation: SDKCancellation) throws -> [String: Any] {
+        try check(cancellation)
+        try requireUsableComputerUseSession()
+        let unavailable = SDKDomainError("TARGET_UNAVAILABLE", "Cannot enumerate the application's current windows")
+        guard !control.app.runningApplication.isTerminated else { throw unavailable }
+        guard AXIsProcessTrusted() else { throw SDKDomainError("PERMISSION_REQUIRED", "Accessibility permission is required") }
+        let app = AXUIElementCreateApplication(control.app.pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        let attribute = kAXWindowsAttribute as CFString
+        var total = 0
+        guard AXUIElementGetAttributeValueCount(app, attribute, &total) == .success else { throw unavailable }
+        let limit = min(total, 100)
+        var values: CFArray?
+        if limit > 0 {
+            guard AXUIElementCopyAttributeValues(app, attribute, 0, limit, &values) == .success else { throw unavailable }
+        }
+        var windows: [[String: Any]] = []
+        var seen = Set<CGWindowID>()
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        for window in (values as? [AXUIElement]) ?? [] {
+            try check(cancellation)
+            if ProcessInfo.processInfo.systemUptime >= deadline { break }
+            AXUIElementSetMessagingTimeout(window, 0.1)
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(window, &pid) == .success, pid == control.app.pid,
+                  let id = SnapshotBuilder.eligibleWindowID(for: window, pid: pid),
+                  seen.insert(id).inserted else { continue }
+            do { try control.bindings.bind(id, to: window) } catch { continue }
+            var info: [String: Any] = ["id": String(id), "title": String(text(window, kAXTitleAttribute).prefix(512))]
+            info["pointerActivity"] = try control.pointer?.activity.notice(id)
+            windows.append(info)
+        }
+        var current = 0
+        let complete = windows.count == total && AXUIElementGetAttributeValueCount(app, attribute, &current) == .success && current == total
+        try check(cancellation)
+        guard !control.app.runningApplication.isTerminated else { throw unavailable }
+        return ["appSessionId": control.id, "windows": windows, "complete": complete]
+    }
+
+    private func observe(_ options: [String: Any], control: AppControl, cancellation: SDKCancellation, query: SDKControlQuery? = nil, compactAX: Bool = false) throws -> [String: Any] {
         let parkedBefore = Set(AgentDisplay.shared.parkedWindowIDs(pid: control.app.pid))
         let pinnedBefore = WindowOcclusionKeepAlive.shared.pinnedWindowIDs
         do {
-            return try observeWindow(options, control: control, cancellation: cancellation)
+            return try observeWindow(options, control: control, cancellation: cancellation, query: query, compactAX: compactAX)
         } catch {
             let failure = error
             var cleanupFailure: Error?
@@ -435,7 +639,8 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         }
     }
 
-    private func observeWindow(_ options: [String: Any], control: AppControl, cancellation: SDKCancellation) throws -> [String: Any] {
+    private func observeWindow(_ options: [String: Any], control: AppControl, cancellation: SDKCancellation, query: SDKControlQuery? = nil, compactAX: Bool = false) throws -> [String: Any] {
+        let start = control.pointer?.activity.checkpoint ?? 0
         let appID = control.appID
         control.snapshots.removeAll()
         control.keyboardTarget = nil
@@ -450,6 +655,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
             let context = try SnapshotBuilder.resolveTargetWindow(for: app, windowID: request.windowID)
             var window = context.windowElement
             guard var id = context.windowID else { throw SDKDomainError("TARGET_UNAVAILABLE", "Window ID unavailable") }
+            try control.bindings.bind(id, to: window)
             if text(window, kAXRoleAttribute) == kAXSheetRole as String {
                 var parent: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(window, kAXParentAttribute as CFString, &parent) == .success,
@@ -457,7 +663,9 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
                 window = unsafeBitCast(parent, to: AXUIElement.self)
                 guard text(window, kAXRoleAttribute) == kAXWindowRole as String, let parentID = SkyLightSPI.shared.windowID(for: window) else { throw SDKDomainError("TARGET_UNAVAILABLE", "Sheet parent window unavailable") }
                 id = parentID
+                try control.bindings.bind(id, to: window)
             }
+            try inputGap?.requireQuiet()
             control.windows.insert(id)
             do { try AgentDisplay.shared.park(windowID: id, pid: app.pid, window: window, enabled: true, cancellation: cancellation) }
             catch let failure as SDKDomainError { throw failure }
@@ -470,19 +678,44 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         }
         let state: AppSnapshot
         do {
-            state = try SnapshotBuilder.build(for: app, textLimit: textLimit, treeLimits: limits, recoveryPolicy: options["activation"] as? String == "allow" ? .allowActivation : .readOnly, observation: request.observation, imageConfig: request.image, windowID: request.windowID)
+            state = try SnapshotBuilder.build(for: app, textLimit: textLimit, treeLimits: limits, recoveryPolicy: options["activation"] as? String == "allow" ? .allowActivation : .readOnly, observation: request.observation, imageConfig: request.image, windowID: request.windowID,
+                validateWindow: { try control.bindings.bind($0, to: $1) })
         } catch {
-            let failure = SDKDomainError(error)
+            let failure = error as? SDKDomainError ?? SDKDomainError(error)
             throw SDKDomainError(failure.code, failure.message, effect: request.placement == "keep" ? failure.effect : "possible")
         }
         if let id = state.targetWindowID { control.windows.insert(id) }
         if cancellation.isCancelled {
             throw SDKDomainError("CANCELLED", "Observation cancelled", effect: request.placement == "keep" ? "none" : "possible")
         }
-        return publishSnapshot(state, options: options, control: control)
+        if let query {
+            guard state.targetWindowID.map(String.init) == query.windowID else {
+                throw SDKDomainError("TARGET_UNAVAILABLE", "Control observation changed window")
+            }
+            let coverage = state.webContentUnavailable ? state.treeTruncation.union(["unavailable"]) : state.treeTruncation
+            let pages = try SDKControlPages(query: query, records: state.elements, truncation: coverage, cancellation: cancellation)
+            let id = UUID().uuidString
+            var titles: [Int: String] = [:]
+            if let index = pages.uniqueID.flatMap(Int.init), let record = state.elements[index],
+               let element = record.element, !record.isSyntheticText {
+                titles[index] = text(element, kAXTitleAttribute)
+            }
+            try check(cancellation)
+            let page = try pages.page(query, snapshotID: id)
+            if let windowID = state.targetWindowID { _ = try control.pointer?.activity.observe(windowID, since: start) }
+            control.webCDP = nil
+            control.snapshots[id] = Snapshot(state: state, options: options, titles: titles, focusedWindow: nil, pages: pages)
+            return page
+        }
+        do {
+            return try publishSnapshot(state, options: options, control: control, since: start, compactAX: compactAX)
+        } catch let failure as SDKDomainError where request.placement != "keep" || options["activation"] as? String == "allow" {
+            throw SDKDomainError(failure.code, failure.message, effect: "possible")
+        }
     }
 
     private func query(_ request: SDKQueryOptions, control: AppControl, cancellation: SDKCancellation) throws -> [String: Any] {
+        let start = control.pointer?.activity.checkpoint ?? 0
         control.snapshots.removeAll()
         control.keyboardTarget = nil
         control.webCDP = nil
@@ -515,7 +748,10 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         } else {
             try requireUsableComputerUseSession()
             let context = try SnapshotBuilder.resolveTargetWindow(for: control.app, windowID: request.windowID)
-            if let id = context.windowID { control.windows.insert(id) }
+            if let id = context.windowID {
+                try control.bindings.bind(id, to: context.windowElement)
+                control.windows.insert(id)
+            }
             result = try SnapshotBuilder.targetedSearch(request.criteria, in: context)
             guard result.records.allSatisfy({ $0.identity != nil }) else { throw SDKDomainError("TARGET_UNAVAILABLE", "Query could not verify a matched control's identity") }
             state = AppSnapshot(app: control.app, windowTitle: text(context.windowElement, kAXTitleAttribute), windowBounds: context.windowBounds,
@@ -528,11 +764,11 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         try check(cancellation)
         var options: [String: Any] = ["appSessionId": control.id, "includeAX": true, "includeScreenshot": false, "activation": "never"]
         if let id = request.windowID { options["windowId"] = String(id) }
-        return ["snapshot": publishSnapshot(state, options: options, control: control), "truncated": result.truncated,
+        return ["snapshot": try publishSnapshot(state, options: options, control: control, since: start), "truncated": result.truncated,
                 "stopReason": result.stopReason ?? "complete", "visitedNodes": result.visitedNodes]
     }
 
-    private func publishSnapshot(_ state: AppSnapshot, options: [String: Any], control: AppControl) -> [String: Any] {
+    private func publishSnapshot(_ state: AppSnapshot, options: [String: Any], control: AppControl, since start: UInt64, compactAX: Bool = false) throws -> [String: Any] {
         let app = state.app
         let appID = control.appID
         if let windowID = state.targetWindowID { control.windows.insert(windowID) }
@@ -552,16 +788,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         let elements = state.elements.keys.sorted().map { index -> [String: Any] in
             let record = state.elements[index]!
             if let element = record.element, !record.isSyntheticText { titles[index] = text(element, kAXTitleAttribute) }
-            var element: [String: Any] = [
-                "id": String(index), "role": record.role ?? (record.isSyntheticText ? "text" : "AXUnknown"), "name": record.name ?? "",
-                "actions": record.sdkActions, "secondaryActions": record.prettyActions.map { ["id": $0, "label": $0] },
-            ]
-            if let parent = record.parentIndex { element["parentId"] = String(parent) }
-            if let value = record.value { element["value"] = value }
-            if let frame = record.localFrame {
-                element["bounds"] = ["x": frame.minX * scale.width, "y": frame.minY * scale.height, "width": frame.width * scale.width, "height": frame.height * scale.height]
-            }
-            return element
+            return record.sdkElement(scale: scale)
         }
         let screenshot: [String: Any]
         if options["includeScreenshot"] as? Bool == false {
@@ -576,20 +803,41 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, @unchecked Sendable {
         }
         var nextOptions = options
         nextOptions["windowPlacement"] = "keep"
-        control.snapshots[snapshotID] = Snapshot(state: state, options: nextOptions, titles: titles, focusedWindow: focusedWindow(app.pid))
+        let snapshot = Snapshot(state: state, options: nextOptions, titles: titles, focusedWindow: focusedWindow(app.pid),
+                                keyboardFocus: state.focusedElement)
         let inputChannel: [String: Any]
         if let endpoint = control.webCDP {
             inputChannel = ["kind": "page", "page": endpoint.title]
         } else {
             inputChannel = ["kind": "accessibility"]
         }
-        return ["id": snapshotID, "appSessionId": control.id, "app": app.sdkInfo(id: appID),
-                "window": ["id": state.targetWindowID.map(String.init) ?? snapshotID, "title": state.windowTitle ?? ""],
-                "inputChannel": inputChannel,
-                "tree": state.observation.includeAX
-                    ? ["status": "available", "elements": elements, "text": state.renderedText(style: .fullState), "truncated": state.treeTruncation.sorted()]
-                    : ["status": "unavailable", "reason": ["code": "OBSERVATION_NOT_REQUESTED", "message": "Accessibility tree was not requested"]],
-                "screenshot": screenshot]
+        var tree: [String: Any] = ["status": "available", "elements": elements, "truncated": state.treeTruncation.sorted()]
+        if !state.observation.includeAX {
+            tree = ["status": "unavailable", "reason": ["code": "OBSERVATION_NOT_REQUESTED", "message": "Accessibility tree was not requested"]]
+        } else if !compactAX {
+            tree["text"] = state.renderedText(style: .fullState)
+        } else if state.webContentUnavailable {
+            tree = ["status": "unavailable", "reason": ["code": "TARGET_UNAVAILABLE", "message": "The application is hiding its web content"]]
+        } else if let focus = state.focusedElement {
+            let matches = state.elements.values.filter { record in
+                !record.isSyntheticText && record.element.map { CFEqual($0, focus) } == true
+            }
+            if matches.count == 1, let record = matches.first { tree["focusedElementId"] = String(record.index) }
+        }
+        var result: [String: Any] = [
+            "id": snapshotID, "appSessionId": control.id, "app": app.sdkInfo(id: appID),
+            "window": ["id": state.targetWindowID.map(String.init) ?? snapshotID, "title": state.windowTitle ?? ""],
+            "inputChannel": inputChannel, "tree": tree, "screenshot": screenshot
+        ]
+        if let pointer = control.pointer {
+            guard let windowID = state.targetWindowID else {
+                throw SDKDomainError("TARGET_UNAVAILABLE", "Pointer observation requires a native window")
+            }
+            try pointer.check()
+            result["pointerRevision"] = try pointer.activity.observe(windowID, since: start)
+        }
+        control.snapshots[snapshotID] = snapshot
+        return result
     }
 
     private func check(_ cancellation: SDKCancellation) throws {
@@ -625,6 +873,21 @@ extension SDKDomainError {
 }
 
 extension ElementRecord {
+    var sdkRole: String { role ?? (isSyntheticText ? "text" : "AXUnknown") }
+
+    func sdkElement(scale: CGSize) -> [String: Any] {
+        var result: [String: Any] = [
+            "id": String(index), "role": sdkRole, "name": name ?? "",
+            "actions": sdkActions, "secondaryActions": prettyActions.map { ["id": $0, "label": $0] },
+        ]
+        if let parentIndex { result["parentId"] = String(parentIndex) }
+        if let value { result["value"] = value }
+        if let frame = localFrame {
+            result["bounds"] = ["x": frame.minX * scale.width, "y": frame.minY * scale.height, "width": frame.width * scale.width, "height": frame.height * scale.height]
+        }
+        return result
+    }
+
     func reindexed(_ index: Int) -> ElementRecord {
         ElementRecord(index: index, identifier: identifier, element: element, localFrame: localFrame, role: role,
                       title: title, value: value, rawActions: rawActions, prettyActions: prettyActions,
@@ -647,7 +910,7 @@ extension ElementRecord {
     }
 }
 
-private struct SDKAction {
+struct SDKAction {
     enum Kind {
         case click(elementID: String?, point: CGPoint?, button: String, count: Int)
         case secondaryAction(elementID: String, actionID: String)
@@ -661,6 +924,11 @@ private struct SDKAction {
     let appSessionID: String
     let snapshotID: String
     let kind: Kind
+    private let allowGlobalInput: Bool
+
+    func pointerPath(environment: [String: String] = ProcessInfo.processInfo.environment) -> DragDeliveryPath {
+        allowGlobalInput ? dragDeliveryPath(environment: environment) : .appPost
+    }
 
     var isKeyboard: Bool {
         switch kind { case .typeText, .pressKey: return true; default: return false }
@@ -743,6 +1011,7 @@ private struct SDKAction {
         }
         guard Set(params.keys).isSubset(of: common.union(allowed)) else { throw invalid }
         if let allow = params["allowGlobalInput"], !(allow is NSNumber && CFGetTypeID(allow as CFTypeRef) == CFBooleanGetTypeID()) { throw invalid }
+        allowGlobalInput = params["allowGlobalInput"] as? Bool ?? false
         appSessionID = try string("appSessionId")
         snapshotID = try string("snapshotId")
     }

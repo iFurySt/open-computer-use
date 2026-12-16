@@ -187,6 +187,7 @@ func requireUsableComputerUseSession(_ session: LockedUseSession = .current()) t
     switch session.state {
     case .unlocked:
         try LockedUseActionScope.validate()
+        try SDKInputGuard.current?.check()
         return
     case .locked:
         throw ComputerUseError.stateUnavailable("The Mac is locked and this GUI request has no active Locked Use lease. Enable and validate Locked Use in the signed app, or unlock normally; run `ocu locked-use status --json` for diagnostics.")

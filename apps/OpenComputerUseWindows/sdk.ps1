@@ -93,11 +93,13 @@ function Get-SDKAppWindows($target) {
 }
 
 function Get-SDKWindowInfo($target, [string]$appSessionId) {
-    $key = "$appSessionId|$($target.pid)|$($target.started)|$($target.hwnd)"
+    $peerKey = "$($target.pid)|$($target.started)|$($target.hwnd)"
     $sha = [Security.Cryptography.SHA256]::Create()
-    try { $id = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '') }
-    finally { $sha.Dispose() }
-    @{ id = $id; title = $target.title }
+    try {
+        $id = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$appSessionId|$peerKey"))).Replace('-', '')
+        $peer = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($peerKey))).Replace('-', '')
+    } finally { $sha.Dispose() }
+    @{ id = $id; title = $target.title; coordinationId = $peer }
 }
 
 function Get-SDKRunningTargets {
@@ -244,9 +246,15 @@ function Invoke-SDKAction($operation) {
         if ($null -ne $cancel -and $cancel.WaitOne(0)) { $script:sdkCode = 'CANCELLED'; throw 'Action cancelled before dispatch' }
         if ($null -ne $cancel) { $script:OperationCancelled = { $cancel.WaitOne(0) }.GetNewClosure() }
         $script:sdkCode = 'TARGET_UNAVAILABLE'
+        if ($operation.quietMs -gt 0) {
+            $age = [OCUWin32]::InputAge()
+            if ($age -lt 0) { $script:sdkCode = 'INPUT_ACTIVITY_UNKNOWN'; throw 'Desktop input age is unavailable' }
+            if ($age -lt $operation.quietMs) { $script:sdkCode = 'USER_ACTIVE'; throw 'Recent desktop input prevented dispatch' }
+        }
         $script:sdkEffect = 'possible'
+        $script:SDKDelivery = 'appPost'
         Invoke-Operation $process $engine $element
-        return $true
+        return $script:SDKDelivery
     } finally { $script:OperationCancelled = $null; if ($null -ne $cancel) { $cancel.Dispose() } }
 }
 try {

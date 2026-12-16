@@ -50,6 +50,9 @@ func (d *linuxDesktop) LaunchApp(ctx context.Context, identity sdk.AppIdentity) 
 	if ctx.Err() != nil {
 		return sdk.Error("CANCELLED", "Application launch cancelled before dispatch")
 	}
+	if err := sdk.CheckInputGap(ctx); err != nil {
+		return err
+	}
 	if name, ok := entry.BusName(); ok && entry.DBusActivatable {
 		if err := activate(ctx, name); !errors.Is(err, errNoService) {
 			return err

@@ -86,10 +86,15 @@ try {
     const entry = path.join(consumer, `smoke.${extension}`);
     await writeFile(entry, `${header}\n;(async () => {
       for (let attempt = 0; attempt < (process.platform === 'darwin' ? 10 : 1); attempt++) {
-        const client = await ComputerUse.start()
+        const guarded = process.platform === 'darwin' && attempt === 0
+        const client = await ComputerUse.start(guarded ? { taskOptions: { inputGap: { quietMs: 100, maxWaitMs: 0 } } } : {})
         try {
           const capabilities = await client.getCapabilities()
           if (capabilities.platform !== process.platform) throw new Error('Wrong runtime platform')
+          if (guarded) {
+            const pointer = capabilities.capabilities.find(entry => entry.name === 'pointerActivity')
+            if (!pointer || pointer.availability.status === 'unsupported') throw new Error('Missing macOS pointer activity')
+          }
           if ((await client.listAppSessions()).length !== 0) throw new Error('Unexpected app ownership')
           await client.getPermissionStatus()
         } finally { await client.close() }

@@ -7,11 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type DomainError struct {
@@ -49,9 +49,16 @@ type Target struct {
 	Native              any
 }
 
+type WindowList struct {
+	AppSessionID string   `json:"appSessionId"`
+	Windows      []Window `json:"windows"`
+	Complete     bool     `json:"complete"`
+}
+
 type Window struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
+	CoordinationID string `json:"coordinationId,omitempty"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
 }
 
 type Rect struct {
@@ -147,6 +154,7 @@ type CaptureOptions struct {
 }
 
 type ObserveOptions struct {
+	compact           bool
 	IncludeAX         *bool           `json:"includeAX,omitempty"`
 	Screenshot        *CaptureOptions `json:"screenshot,omitempty"`
 	WindowID          string          `json:"windowId,omitempty"`
@@ -209,9 +217,13 @@ type DesktopDriver interface {
 type desktopSnapshot struct {
 	Snapshot
 	options ObserveOptions
+	pages   *controlPages
 }
 
 type Desktop struct {
+	sharedWindowIDs bool
+	configured      bool
+	gap             *inputGap
 	LifecycleBackend
 	driver    DesktopDriver
 	apps      map[string]Target
@@ -247,7 +259,19 @@ func (d *Desktop) Permissions(ctx context.Context) ([]Permission, error) {
 }
 
 func (d *Desktop) Capabilities(ctx context.Context) map[string]Availability {
-	return d.driver.Capabilities(ctx)
+	available := d.driver.Capabilities(ctx)
+	if available == nil {
+		available = map[string]Availability{}
+	}
+	if _, ok := d.driver.(WindowDriver); ok {
+		for _, name := range []string{"windowSelection", "getWindowInventory", "compactAX", "queryControls"} {
+			available[name] = available["accessibility"]
+		}
+	}
+	if _, ok := d.driver.(DeliveryDriver); ok {
+		available["actionDelivery"] = Availability{Status: "available"}
+	}
+	return available
 }
 
 func (d *Desktop) Close(ctx context.Context) error {
@@ -265,19 +289,51 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 	if err := ctx.Err(); err != nil {
 		return nil, Error("CANCELLED", "Request cancelled before execution")
 	}
+	if d.gap.protects(method, params) {
+		if err := d.gap.requireQuiet(ctx); err != nil {
+			return nil, err
+		}
+		ctx = context.WithValue(ctx, gapKey{}, d.gap)
+	}
 	switch method {
 	case "configureTask":
-		var options struct {
-			LockedUse      bool `json:"lockedUse"`
-			VirtualDisplay bool `json:"virtualDisplay"`
+		if d.configured || len(d.sessions) != 0 {
+			return nil, Error("INVALID_ARGUMENT", "Configure once before opening application sessions")
 		}
-		if decodeObject(params, &options) != nil {
+		var pending *inputGap
+		var options struct {
+			LockedUse       bool            `json:"lockedUse"`
+			VirtualDisplay  bool            `json:"virtualDisplay"`
+			InputGap        json.RawMessage `json:"inputGap"`
+			PointerActivity *bool           `json:"pointerActivity"`
+		}
+		if decodeObject(params, &options) != nil || (options.PointerActivity != nil && !*options.PointerActivity) {
 			return nil, Error("INVALID_ARGUMENT", "Invalid task options")
+		}
+		if options.InputGap != nil {
+			var gap struct {
+				QuietMs   int  `json:"quietMs"`
+				MaxWaitMs *int `json:"maxWaitMs"`
+			}
+			if decodeObject(options.InputGap, &gap) != nil || gap.QuietMs < 1 || gap.QuietMs > 5000 ||
+				gap.MaxWaitMs == nil || *gap.MaxWaitMs < 0 || *gap.MaxWaitMs > 10000 {
+				return nil, Error("INVALID_ARGUMENT", "Invalid input gap")
+			}
+			if support := d.inputGapSupport(ctx); support.Status != "available" {
+				return nil, Error(support.Reason.Code, support.Reason.Message)
+			}
+			pending = &inputGap{d.driver.(InputAgeDriver), time.Duration(gap.QuietMs) * time.Millisecond, time.Duration(*gap.MaxWaitMs) * time.Millisecond}
+		}
+		if options.PointerActivity != nil {
+			return nil, Error("UNSUPPORTED_CAPABILITY", "Pointer activity is only supported on macOS")
 		}
 		if options.LockedUse || options.VirtualDisplay {
 			return nil, Error("UNSUPPORTED_CAPABILITY", "Locked Use and virtual displays are only supported on macOS")
 		}
+		d.gap, d.configured = pending, true
 		return map[string]any{"status": "configured"}, nil
+	case "queryControls":
+		return d.queryControls(ctx, params)
 	case "query":
 		return nil, Error("UNSUPPORTED_CAPABILITY", "Direct control lookup is only supported on macOS")
 	case "getAppIcon":
@@ -371,7 +427,7 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 			return nil, Error("INVALID_ARGUMENT", "Expected an application ID")
 		}
 		return d.openAppSession(input.AppID)
-	case "listWindows":
+	case "listWindows", "getWindowInventory":
 		driver, ok := d.driver.(WindowDriver)
 		if !ok {
 			return nil, Error("UNSUPPORTED_CAPABILITY", "Window listing is unavailable on this platform")
@@ -387,13 +443,46 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 			return nil, err
 		}
 		defer finish()
-		return driver.ListWindows(ctx, session.target, session.ID)
-	case "getAppState":
+		windows, err := driver.ListWindows(ctx, session.target, session.ID)
+		if err != nil {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, Error("CANCELLED", "Window listing cancelled")
+		}
+		if windows == nil {
+			windows = []Window{}
+		}
+		seen := map[string]bool{}
+		for _, window := range windows {
+			if window.ID == "" || seen[window.ID] {
+				return nil, Error("TARGET_UNAVAILABLE", "Window identity is missing or ambiguous")
+			}
+			seen[window.ID] = true
+		}
+		if method == "listWindows" {
+			if !d.sharedWindowIDs {
+				for i := range windows {
+					windows[i].CoordinationID = ""
+				}
+			}
+			return windows, nil
+		}
+		return WindowList{session.ID, windows[:min(len(windows), 100)], len(windows) <= 100}, nil
+	case "getAppState", "getAXState":
 		options := ObserveOptions{Activation: "never", MaxTreeNodes: 1200, MaxTreeDepth: 64}
 		if decodeObject(params, &options) != nil || options.AppSessionID == "" ||
 			(options.Activation != "never" && options.Activation != "allow") ||
 			options.MaxTreeNodes < 1 || options.MaxTreeDepth < 1 || !validTextLimit(options.TextLimit) {
 			return nil, Error("INVALID_ARGUMENT", "Invalid observation parameters")
+		}
+		if method == "getAXState" {
+			if options.WindowID == "" || options.Activation != "never" || options.IncludeScreenshot == nil || *options.IncludeScreenshot ||
+				options.IncludeAX != nil && !*options.IncludeAX || options.Screenshot != nil || options.WindowPlacement != "" && options.WindowPlacement != "keep" ||
+				options.MaxTreeNodes > 5000 || options.MaxTreeDepth > 256 {
+				return nil, Error("INVALID_ARGUMENT", "Expected a bounded read-only window observation")
+			}
+			options.compact = true
 		}
 		if options.IncludeAX != nil && !*options.IncludeAX && options.IncludeScreenshot != nil && !*options.IncludeScreenshot {
 			return nil, Error("INVALID_ARGUMENT", "At least one observation channel must be requested")
@@ -411,8 +500,18 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 			return nil, err
 		}
 		defer finish()
-		return d.observe(ctx, session, options)
-	case "act", "perform":
+		snapshot, err := d.observe(ctx, session, options)
+		if !d.sharedWindowIDs && method == "getAppState" {
+			snapshot.Window.CoordinationID = ""
+		}
+		return snapshot, err
+	case "act", "perform", "actWithDelivery", "performWithDelivery":
+		includeDelivery := strings.HasSuffix(method, "WithDelivery")
+		method = strings.TrimSuffix(method, "WithDelivery")
+		reporter, supported := d.driver.(DeliveryDriver)
+		if includeDelivery && !supported {
+			return nil, Error("UNSUPPORTED_CAPABILITY", "Delivery reports are unavailable")
+		}
 		action, err := decodeAction(params)
 		if err != nil {
 			return nil, err
@@ -436,6 +535,9 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 		if !exists {
 			return nil, Error("STALE_SNAPSHOT", "Snapshot is expired or belongs to another session")
 		}
+		if snapshot.pages != nil && (snapshot.pages.uniqueID == "" || action.ElementID != snapshot.pages.uniqueID) {
+			return nil, Error("STALE_SNAPSHOT", "A complete, unique control query is required")
+		}
 		if snapshot.options.IncludeScreenshot != nil && !*snapshot.options.IncludeScreenshot && (action.X != nil || action.Type == "drag") {
 			return nil, Error("STALE_SNAPSHOT", "Observe with a screenshot before coordinate input")
 		}
@@ -455,9 +557,18 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 		if action.Type == "performSecondaryAction" && !slices.ContainsFunc(element.SecondaryActions, func(a SecondaryAction) bool { return a.ID == action.ActionID }) {
 			return nil, Error("UNSUPPORTED_CAPABILITY", "Element does not expose this secondary action")
 		}
+		if err := d.gap.requireQuiet(ctx); err != nil {
+			return nil, err
+		}
 		clear(session.snapshots)
 		session.keyboardTarget = nil
-		if fullActions {
+		var delivery string
+		if includeDelivery {
+			delivery, err = reporter.ActWithDelivery(ctx, session.target, snapshot.Observation, element, action)
+			if err == nil && !slices.Contains([]string{"accessibility", "page", "appPost", "global"}, delivery) {
+				err = &DomainError{"PROTOCOL_ERROR", "Driver did not confirm a delivery channel", "possible"}
+			}
+		} else if fullActions {
 			err = engine.Act(ctx, session.target, snapshot.Observation, element, action)
 		} else {
 			err = d.driver.Click(ctx, session.target, snapshot.Observation, *element)
@@ -473,9 +584,16 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 			}
 			return nil, err
 		}
+		receipt := func(result any) any {
+			if !includeDelivery {
+				return result
+			}
+			return map[string]any{"appSessionId": session.ID, "delivery": delivery, "result": result}
+		}
 		if method == "perform" {
+			snapshot.pages = nil
 			session.keyboardTarget = &snapshot
-			return map[string]string{"status": "completed", "appSessionId": session.ID}, nil
+			return receipt(map[string]string{"status": "completed", "appSessionId": session.ID}), nil
 		}
 		observation := map[string]any{}
 		refresh := snapshot.options
@@ -486,9 +604,12 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 		if err != nil {
 			observation["status"], observation["reason"] = "unavailable", errorReason(err)
 		} else {
+			if !d.sharedWindowIDs && !includeDelivery {
+				updated.Window.CoordinationID = ""
+			}
 			observation["status"], observation["snapshot"] = "available", updated
 		}
-		return map[string]any{"status": "completed", "observation": observation}, nil
+		return receipt(map[string]any{"status": "completed", "observation": observation}), nil
 	default:
 		return nil, Error("UNSUPPORTED_CAPABILITY", "Method is not connected to this desktop backend")
 	}
@@ -529,12 +650,20 @@ func (d *Desktop) observe(ctx context.Context, session *appSession, options Obse
 	if ctx.Err() != nil {
 		return Snapshot{}, Error("CANCELLED", "Observation cancelled")
 	}
+	if _, ok := d.driver.(WindowDriver); ok && (observation.Window.ID == "" || options.WindowID != "" && observation.Window.ID != options.WindowID) {
+		return Snapshot{}, Error("TARGET_UNAVAILABLE", "Observation no longer belongs to the requested window")
+	}
 	id := NewID()
+	// Compact frames compare stable tree slots. The enclosing snapshot still gates every action.
+	prefix := id + ":"
+	if options.compact {
+		prefix = ""
+	}
 	for i := range observation.Tree.Elements {
 		element := &observation.Tree.Elements[i]
-		element.ID = fmt.Sprintf("%s:%s", id, element.ID)
+		element.ID = prefix + element.ID
 		if element.ParentID != "" {
-			element.ParentID = fmt.Sprintf("%s:%s", id, element.ParentID)
+			element.ParentID = prefix + element.ParentID
 		}
 		if element.Actions == nil {
 			element.Actions = []string{}
@@ -559,6 +688,6 @@ func (d *Desktop) observe(ctx context.Context, session *appSession, options Obse
 		}
 	}
 	snapshot := Snapshot{ID: id, AppSessionID: session.ID, App: session.App, Observation: observation, InputChannel: channel}
-	session.snapshots[id] = desktopSnapshot{snapshot, options}
+	session.snapshots[id] = desktopSnapshot{Snapshot: snapshot, options: options}
 	return snapshot, nil
 }

@@ -261,8 +261,10 @@ func actionReadBackEnabled(environment: [String: String]) -> Bool {
     return !["0", "false", "no", "off"].contains(rawValue)
 }
 
-/// How a `drag` is delivered. `drag` has no method argument; the path is decided
-/// by the same process-level gate that authorizes `click_method=global`.
+enum InputDelivery: String {
+    case accessibility, appPost, global, skyClick, skyKey, page, fixture
+}
+
 enum DragDeliveryPath: String, CaseIterable {
     /// `CGEvent.postToPid`: never moves the system pointer, but the events do not
     /// pass through the window server, so window-server drag sessions (window
@@ -271,6 +273,8 @@ enum DragDeliveryPath: String, CaseIterable {
     /// `.cghidEventTap`: drives window-server drag sessions and may move the
     /// real pointer or change foreground focus.
     case global
+
+    var delivery: InputDelivery { self == .global ? .global : .appPost }
 }
 
 func dragDeliveryPath(environment: [String: String]) -> DragDeliveryPath {
@@ -744,6 +748,7 @@ public final class ComputerUseService {
         return try actionResult(for: query, recoveryPolicy: clickActionSnapshotRecoveryPolicy(for: clickMethod))
     }
 
+    @discardableResult
     func performClick(
         on snapshot: AppSnapshot,
         elementIndex: String?,
@@ -751,8 +756,9 @@ public final class ComputerUseService {
         y: Double?,
         clickCount: Int,
         mouseButton: String,
-        clickMethod: ClickMethod = .auto
-    ) throws {
+        clickMethod: ClickMethod = .auto,
+        pointerPath: DragDeliveryPath = dragDeliveryPath(environment: ProcessInfo.processInfo.environment)
+    ) throws -> InputDelivery {
         try validateClickArguments(clickMethod: clickMethod, elementIndex: elementIndex, mouseButton: mouseButton, clickCount: clickCount)
 
         let button = MouseButtonKind(rawValue: mouseButton.lowercased()) ?? .left
@@ -786,9 +792,10 @@ public final class ComputerUseService {
 
             Thread.sleep(forTimeInterval: 0.15)
             pulseVisualCursor(at: cursorTarget, clickCount: clickCount, mouseButton: button)
-            return
+            return .fixture
         }
 
+        var delivery = InputDelivery.accessibility
         if let elementIndex {
             let record = try lookupElement(snapshot: snapshot, index: elementIndex)
             guard let windowPoint = clickPoint(for: record, snapshot: snapshot) else {
@@ -815,7 +822,8 @@ public final class ComputerUseService {
                         includeNearbyHitTesting: true,
                         allowActivationFallback: true
                     )) {
-                        try performNonAXClickFallback(
+                        delivery = try performNonAXClickFallback(
+                            path: pointerPath,
                             at: targetPoint,
                             button: button,
                             clickCount: clickCount,
@@ -837,7 +845,7 @@ public final class ComputerUseService {
                         )
                     }
                 case .appPost, .skyClick, .global:
-                    try performExplicitMouseClick(
+                    delivery = try performExplicitMouseClick(
                         method: clickMethod,
                         at: targetPoint,
                         windowPoint: windowPoint,
@@ -887,7 +895,8 @@ public final class ComputerUseService {
                     }
 
                     if !handled {
-                        try performNonAXClickFallback(
+                        delivery = try performNonAXClickFallback(
+                            path: pointerPath,
                             at: targetPoint,
                             button: button,
                             clickCount: clickCount,
@@ -898,7 +907,7 @@ public final class ComputerUseService {
                 case .accessibility:
                     throw ComputerUseError.message("click_method 'accessibility' requires element_index")
                 case .appPost, .skyClick, .global:
-                    try performExplicitMouseClick(
+                    delivery = try performExplicitMouseClick(
                         method: clickMethod,
                         at: targetPoint,
                         windowPoint: point,
@@ -917,6 +926,7 @@ public final class ComputerUseService {
         } else {
             throw ComputerUseError.invalidArguments("click requires either element_index or x/y")
         }
+        return delivery
     }
 
     private func validateClickArguments(clickMethod: ClickMethod, elementIndex: String?, mouseButton: String, clickCount: Int) throws {
@@ -982,7 +992,9 @@ public final class ComputerUseService {
         return normalized
     }
 
-    func performScroll(on snapshot: AppSnapshot, direction: String, elementIndex: String, pages: Double) throws {
+    @discardableResult
+    func performScroll(on snapshot: AppSnapshot, direction: String, elementIndex: String, pages: Double,
+                       pointerPath: DragDeliveryPath = dragDeliveryPath(environment: ProcessInfo.processInfo.environment)) throws -> InputDelivery {
         let normalized = try validatedScrollDirection(direction, pages: pages)
 
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
@@ -993,7 +1005,7 @@ public final class ComputerUseService {
             }
             try FixtureBridge.post(FixtureCommand(kind: "scroll", identifier: identifier, direction: normalized, pages: pages))
             Thread.sleep(forTimeInterval: 0.15)
-            return
+            return .fixture
         }
 
         let scrollDirection = RevealScroll.Direction(rawValue: normalized)!
@@ -1008,14 +1020,15 @@ public final class ComputerUseService {
                 guard AXUIElementPerformAction(element, rawAction as CFString) == .success else { break }
                 Thread.sleep(forTimeInterval: 0.05)
             }
-            if context?.hasMoved() == true { return }
+            if context?.hasMoved() == true { return .accessibility }
         }
         try requireUsableComputerUseSession()
-        if context?.reveal(pages: pages) == true { return }
+        if context?.reveal(pages: pages) == true { return .accessibility }
         guard let point = try globalPoint(for: record, snapshot: snapshot) else {
             throw ComputerUseError.stateUnavailable("element \(elementIndex) has no scrollable frame")
         }
         try performScrollEvent(
+            path: pointerPath,
             at: point,
             direction: normalized,
             pages: pages,
@@ -1025,6 +1038,7 @@ public final class ComputerUseService {
         guard context?.hasMoved() == true else {
             throw ComputerUseError.stateUnavailable("No scroll movement could be verified. The element may be at its boundary or may not support background scrolling. Observe again before retrying.")
         }
+        return pointerPath.delivery
     }
 
     public func drag(app query: String, fromX: Double, fromY: Double, toX: Double, toY: Double) throws -> ToolCallResult {
@@ -1034,7 +1048,8 @@ public final class ComputerUseService {
     }
 
     @discardableResult
-    func performDrag(on snapshot: AppSnapshot, fromX: Double, fromY: Double, toX: Double, toY: Double) throws -> DragDeliveryPath? {
+    func performDrag(on snapshot: AppSnapshot, fromX: Double, fromY: Double, toX: Double, toY: Double,
+                     pointerPath: DragDeliveryPath = dragDeliveryPath(environment: ProcessInfo.processInfo.environment)) throws -> DragDeliveryPath? {
         guard snapshot.observation.includeScreenshot else {
             throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.screenshotOmittedNote + "; request a screenshot before screenshot-coordinate actions")
         }
@@ -1047,6 +1062,7 @@ public final class ComputerUseService {
         let start = try screenshotToGlobalPoint(snapshot: snapshot, x: fromX, y: fromY)
         let end = try screenshotToGlobalPoint(snapshot: snapshot, x: toX, y: toY)
         let path = try performDragEvent(
+            path: pointerPath,
             from: start,
             to: end,
             targetDescription: "from=(\(Int(fromX)), \(Int(fromY))) to=(\(Int(toX)), \(Int(toY)))",
@@ -1060,7 +1076,8 @@ public final class ComputerUseService {
         return try actionResult(for: query)
     }
 
-    func performTypeText(on snapshot: AppSnapshot, text: String, keyMethod: KeyMethod = .auto) throws {
+    func performTypeText(on snapshot: AppSnapshot, text: String, keyMethod: KeyMethod = .auto,
+                         expectedFocus: AXUIElement? = nil) throws {
         if snapshot.mode == .fixture {
             try requireAutoKeyMethodForFixture(keyMethod)
             try FixtureBridge.post(FixtureCommand(kind: "type_text", identifier: "fixture-input", value: text))
@@ -1071,7 +1088,7 @@ public final class ComputerUseService {
         if text.isEmpty { return }
         if keyMethod == .skyKey {
             let target = try skyKeyTarget(for: snapshot)
-            try InputSimulation.typeTextWithSkyLight(text, windowID: target.windowID, pid: target.pid)
+            try InputSimulation.typeTextWithSkyLight(text, windowID: target.windowID, pid: target.pid, expectedFocus: expectedFocus)
             return
         }
 
@@ -1088,10 +1105,10 @@ public final class ComputerUseService {
         }
 
         try requireCurrentTextFocus(focused, pid: snapshot.app.pid)
-        try InputSimulation.typeText(text, pid: snapshot.app.pid)
+        try InputSimulation.typeText(text, pid: snapshot.app.pid, expectedFocus: expectedFocus)
     }
 
-    private static func focusedElement(pid: pid_t) -> AXUIElement? {
+    static func focusedElement(pid: pid_t) -> AXUIElement? {
         var focused: CFTypeRef?
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.2)
@@ -1144,7 +1161,7 @@ public final class ComputerUseService {
         return try actionResult(for: query)
     }
 
-    func performSetValue(on snapshot: AppSnapshot, elementIndex: String, value: String) throws {
+    func performSetValue(on snapshot: AppSnapshot, elementIndex: String, value: String, detectPartial: Bool = false) throws {
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
 
         if snapshot.mode == .fixture {
@@ -1177,7 +1194,14 @@ public final class ComputerUseService {
         let cursorTarget = visualCursorTarget(for: record, snapshot: snapshot)
         moveVisualCursor(to: cursorTarget)
 
+        func readValue() -> CFTypeRef? {
+            var actual: CFTypeRef?
+            return AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &actual) == .success ? actual : nil
+        }
         do {
+            try requireUsableComputerUseSession()
+            let original = detectPartial && !isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute))
+                ? readValue() as? String : nil
             try requireUsableComputerUseSession()
             let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
             guard result == .success else {
@@ -1185,14 +1209,10 @@ public final class ComputerUseService {
             }
 
             try requireUsableComputerUseSession()
-            // A password field's value is never read back: AppKit answers "" whatever it holds, so the check failed a
-            // write that had worked and invited sending it again.
+            // AppKit returns an empty string for a password field regardless of the write.
             if !isSecureTextField(subrole: stringValue(of: element, attribute: kAXSubroleAttribute)) {
-                try verifySetValueReadBack(requested: value, elementIndex: elementIndex, read: {
-                    // Direct AX reads: never verify against a cached snapshot value.
-                    var actual: CFTypeRef?
-                    return AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &actual) == .success ? actual : nil
-                }, validate: { try requireUsableComputerUseSession() })
+                try verifySetValueReadBack(requested: value, elementIndex: elementIndex, original: original,
+                    read: readValue, validate: { try requireUsableComputerUseSession() })
             }
         } catch {
             settleVisualCursor(at: cursorTarget)
@@ -2424,6 +2444,7 @@ public final class ComputerUseService {
     }
 
     private func performScrollEvent(
+        path: DragDeliveryPath,
         at point: CGPoint,
         direction: String,
         pages: Double,
@@ -2432,13 +2453,13 @@ public final class ComputerUseService {
     ) throws {
         let eventPoint = inputEventPoint(fromScreenStatePoint: point)
 
-        if globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) {
+        if path == .global {
             debugInputFallback(
                 tool: "scroll",
                 targetDescription: targetDescription,
                 snapshot: snapshot
             )
-            InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
+            try InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
             try InputSimulation.scrollGlobally(at: eventPoint, direction: direction, pages: pages)
             return
         }
@@ -2447,6 +2468,7 @@ public final class ComputerUseService {
     }
 
     private func performDragEvent(
+        path: DragDeliveryPath,
         from start: CGPoint,
         to end: CGPoint,
         targetDescription: String,
@@ -2454,7 +2476,6 @@ public final class ComputerUseService {
     ) throws -> DragDeliveryPath {
         let eventStart = inputEventPoint(fromScreenStatePoint: start)
         let eventEnd = inputEventPoint(fromScreenStatePoint: end)
-        let path = dragDeliveryPath(environment: ProcessInfo.processInfo.environment)
 
         switch path {
         case .global:
@@ -2463,7 +2484,7 @@ public final class ComputerUseService {
                 targetDescription: targetDescription,
                 snapshot: snapshot
             )
-            InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
+            try InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
             try InputSimulation.dragGlobally(from: eventStart, to: eventEnd)
         case .appPost:
             try InputSimulation.dragTargeted(from: eventStart, to: eventEnd, pid: snapshot.app.pid)
@@ -2473,40 +2494,28 @@ public final class ComputerUseService {
     }
 
     private func performNonAXClickFallback(
+        path: DragDeliveryPath,
         at point: CGPoint,
         button: MouseButtonKind,
         clickCount: Int,
         targetDescription: String,
         snapshot: AppSnapshot
-    ) throws {
+    ) throws -> InputDelivery {
         let eventPoint = inputEventPoint(fromScreenStatePoint: point)
 
-        if globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) {
+        if path == .global {
             debugInputFallback(
                 tool: "click",
                 targetDescription: targetDescription,
                 snapshot: snapshot
             )
-            InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
+            try InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
             try InputSimulation.clickGlobally(at: eventPoint, button: button, clickCount: clickCount)
-            return
+            return .global
         }
 
-        do {
-            try InputSimulation.clickTargeted(
-                at: eventPoint,
-                button: button,
-                clickCount: clickCount,
-                pid: snapshot.app.pid
-            )
-            return
-        } catch {
-            guard globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) else {
-                throw ComputerUseError.message(
-                    "click could not be handled through accessibility, and global pointer fallback is disabled. Set OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 to allow physical-pointer fallback for this process."
-                )
-            }
-        }
+        try InputSimulation.clickTargeted(at: eventPoint, button: button, clickCount: clickCount, pid: snapshot.app.pid)
+        return .appPost
     }
 
     private func performExplicitMouseClick(
@@ -2517,7 +2526,7 @@ public final class ComputerUseService {
         clickCount: Int,
         targetDescription: String,
         snapshot: AppSnapshot
-    ) throws {
+    ) throws -> InputDelivery {
         let eventPoint = inputEventPoint(fromScreenStatePoint: point)
 
         switch method {
@@ -2529,6 +2538,7 @@ public final class ComputerUseService {
                 clickCount: clickCount,
                 pid: snapshot.app.pid
             )
+            return .appPost
         case .skyClick:
             guard let windowBounds = snapshot.windowBounds, let windowID = snapshot.targetWindowID else {
                 throw ComputerUseError.stateUnavailable(
@@ -2544,6 +2554,7 @@ public final class ComputerUseService {
                 clickCount: clickCount,
                 pid: snapshot.app.pid
             )
+            return .skyClick
         case .global:
             guard globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) else {
                 throw ComputerUseError.message(
@@ -2551,8 +2562,9 @@ public final class ComputerUseService {
                 )
             }
             debugClickDecision("requested=global executed=global_hid target=\(targetDescription)")
-            InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
+            try InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
             try InputSimulation.clickGlobally(at: eventPoint, button: button, clickCount: clickCount)
+            return .global
         case .auto, .accessibility:
             throw ComputerUseError.message(
                 "click_method '\(method.rawValue)' is not a direct mouse event method"

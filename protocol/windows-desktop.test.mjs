@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { checkWindowAction } from './fixtures/window-checks.mjs'
 import { ComputerUse } from '../packages/sdk/dist/index.js'
 
 const fixtureName = process.env.COMPUTER_USE_WINDOWS_ACTION_FIXTURE
@@ -19,8 +20,9 @@ test('Windows SDK engine handles Chinese targets and all seven actions', {
   assert.equal((await client.listApps()).find(item => item.name === fixtureName).id, app.id)
   const session = await client.openAppSession({ appId: app.id })
   const capabilities = (await client.getCapabilities()).capabilities
-  assert.equal(capabilities.find(capability => capability.name === 'windowSelection')?.availability.status, 'available')
-  const windows = await client.listWindows({ appSessionId: session.id })
+  assert.equal(capabilities.find(capability => capability.name === 'getWindowInventory')?.availability.status, 'available')
+  const { windows, complete } = await client.getWindowInventory({ appSessionId: session.id })
+  assert.equal(complete, true)
   const sibling = windows.find(window => window.title === 'Cherry SDK Sibling')
   const main = windows.find(window => window.title === 'Cherry SDK Actions')
   assert.ok(sibling && main)
@@ -35,12 +37,7 @@ test('Windows SDK engine handles Chinese targets and all seven actions', {
   const typedSnapshot = typed.observation.snapshot
   assert.deepEqual(typedSnapshot.window, sibling)
   assert.ok(typedSnapshot.tree.elements.some(element => element.name === 'Sibling editor' && element.value === 'Sibling text'))
-  const update = typedSnapshot.tree.elements.find(element => element.name === 'Update sibling')
-  assert.ok(update)
-  const changed = await client.act({
-    appSessionId: session.id, snapshotId: typedSnapshot.id, type: 'click', elementId: update.id
-  })
-  assert.equal(changed.observation.status, 'available')
+  const changed = await checkWindowAction(client, { appSessionId: session.id, windowId: sibling.id }, 'Update sibling')
   const updated = changed.observation.snapshot
   assert.deepEqual(updated.window, sibling)
   assert.ok(updated.tree.elements.some(element => element.name === 'Sibling updated'))
@@ -48,7 +45,7 @@ test('Windows SDK engine handles Chinese targets and all seven actions', {
   assert.ok(close)
   await client.perform({ appSessionId: session.id, snapshotId: updated.id, type: 'click', elementId: close.id })
   await assert.rejects(client.getAppState(input), error => error.code === 'TARGET_UNAVAILABLE' && error.effect === 'none')
-  assert.deepEqual(await client.listWindows({ appSessionId: session.id }), [main])
+  assert.deepEqual((await client.getWindowInventory({ appSessionId: session.id })).windows, [main])
   assert.equal((await client.listApps()).find(item => item.name === fixtureName).id, app.id)
   let snapshot
   async function state(predicate) {

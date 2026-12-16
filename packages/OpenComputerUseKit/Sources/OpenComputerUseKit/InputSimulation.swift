@@ -45,12 +45,14 @@ enum MouseButtonKind: String {
 enum InputSimulation {
     static let maxKeyboardUnicodeChunkLength = 64
 
-    static func prepareAppForGlobalPointerInput(_ app: RunningAppDescriptor) {
-        if raiseAppWindowViaAccessibility(pid: app.pid) {
+    static func prepareAppForGlobalPointerInput(_ app: RunningAppDescriptor) throws {
+        try SDKInputGuard.current?.check()
+        if try raiseAppWindowViaAccessibility(pid: app.pid) {
             Thread.sleep(forTimeInterval: 0.12)
             return
         }
 
+        try requireUsableComputerUseSession()
         _ = app.runningApplication.activate(options: [.activateAllWindows])
         Thread.sleep(forTimeInterval: 0.25)
     }
@@ -103,10 +105,10 @@ enum InputSimulation {
         )
     }
 
-    static func typeTextWithSkyLight(_ text: String, windowID: CGWindowID, pid: pid_t) throws {
+    static func typeTextWithSkyLight(_ text: String, windowID: CGWindowID, pid: pid_t, expectedFocus: AXUIElement? = nil) throws {
         try SkyKeyboardDispatcher.typeText(
             target: SkyKeyboardTarget(windowID: windowID, pid: pid),
-            text: text
+            text: text, expectedFocus: expectedFocus
         )
     }
 
@@ -202,9 +204,16 @@ enum InputSimulation {
         }
     }
 
-    static func typeText(_ text: String, pid: pid_t) throws {
+    static func typeText(_ text: String, pid: pid_t, expectedFocus: AXUIElement? = nil) throws {
         for chunk in keyboardUnicodeChunks(for: text, maxUTF16Units: 1) {
             try requireUsableComputerUseSession()
+            if let expectedFocus {
+                let actual = ComputerUseService.focusedElement(pid: pid)
+                try SDKInputGuard.current?.check()
+                guard let actual, CFEqual(expectedFocus, actual) else {
+                    throw SDKDomainError("STALE_SNAPSHOT", "Text focus changed during input", effect: "possible")
+                }
+            }
             if chunk == [10] || chunk == [13] || chunk == [13, 10] {
                 try pressKey("Return", pid: pid)
                 continue
@@ -255,43 +264,41 @@ enum InputSimulation {
     }
 
     static func pressKey(_ specification: String, pid: pid_t) throws {
-        try requireUsableComputerUseSession()
-        let parsed = try KeyPressParser.parse(specification)
-        var activeFlags: CGEventFlags = []
-
-        for modifier in parsed.modifiers {
-            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: modifier.keyCode, keyDown: true) else {
-                throw ComputerUseError.message("Failed to create modifier key down event.")
-            }
-
-            activeFlags.insert(modifier.flag)
-            event.flags = activeFlags
-            event.postToPid(pid)
-        }
-
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: parsed.keyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: parsed.keyCode, keyDown: false) else {
-            throw ComputerUseError.message("Failed to create key event.")
-        }
-
-        keyDown.flags = activeFlags
-        keyUp.flags = activeFlags
-        keyDown.postToPid(pid)
-        keyUp.postToPid(pid)
-
-        for modifier in parsed.modifiers.reversed() {
-            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: modifier.keyCode, keyDown: false) else {
-                throw ComputerUseError.message("Failed to create modifier key up event.")
-            }
-
-            event.flags = activeFlags
-            event.postToPid(pid)
-            activeFlags.remove(modifier.flag)
-        }
-
+        try postKey(KeyPressParser.parse(specification)) { $0.postToPid(pid) }
         if InputTiming.pressKeySettle > 0 {
             Thread.sleep(forTimeInterval: InputTiming.pressKeySettle)
         }
+    }
+
+    static func postKey(_ parsed: ParsedKeyPress, validate: () throws -> Void = { try requireUsableComputerUseSession() },
+                        post: (CGEvent) -> Void) throws {
+        var activeFlags: CGEventFlags = []
+        var releases: [CGEvent] = []
+        defer {
+            for release in releases.reversed() {
+                release.timestamp = DispatchTime.now().uptimeNanoseconds
+                post(release)
+            }
+        }
+
+        func press(_ code: CGKeyCode, adding flag: CGEventFlags = []) throws {
+            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+                throw ComputerUseError.message("Failed to create key event pair.")
+            }
+            // Modifier events are flagsChanged. Release restores the flags before this press.
+            up.flags = activeFlags
+            activeFlags.formUnion(flag)
+            down.flags = activeFlags
+            try validate()
+            post(down)
+            releases.append(up)
+        }
+
+        for modifier in parsed.modifiers {
+            try press(modifier.keyCode, adding: modifier.flag)
+        }
+        try press(parsed.keyCode)
     }
 
     private static func postMouseEvent(type: CGEventType, source: CGEventSource?, point: CGPoint, button: CGMouseButton, clickState: Int, delta: CGSize? = nil, eventNumber: Int64? = nil) throws {
@@ -359,21 +366,21 @@ enum InputSimulation {
         Thread.sleep(forTimeInterval: 0.03)
     }
 
-    private static func raiseAppWindowViaAccessibility(pid: pid_t) -> Bool {
+    private static func raiseAppWindowViaAccessibility(pid: pid_t) throws -> Bool {
         let appElement = AXUIElementCreateApplication(pid)
         guard let window = preferredWindow(for: appElement) else {
             return false
         }
 
-        if performAction(named: kAXRaiseAction as String, on: window) {
+        if try performAction(named: kAXRaiseAction as String, on: window) {
             return true
         }
 
-        if setBoolAttribute(named: kAXMainAttribute as String, on: window) {
+        if try setBoolAttribute(named: kAXMainAttribute as String, on: window) {
             return true
         }
 
-        if setBoolAttribute(named: kAXFocusedAttribute as String, on: window) {
+        if try setBoolAttribute(named: kAXFocusedAttribute as String, on: window) {
             return true
         }
 
@@ -385,19 +392,21 @@ enum InputSimulation {
             ?? copyArray(appElement, attribute: kAXWindowsAttribute)?.first
     }
 
-    private static func performAction(named action: String, on element: AXUIElement) -> Bool {
+    private static func performAction(named action: String, on element: AXUIElement) throws -> Bool {
         guard availableActions(for: element).contains(where: { $0.caseInsensitiveCompare(action) == .orderedSame }) else {
             return false
         }
 
+        try requireUsableComputerUseSession()
         return AXUIElementPerformAction(element, action as CFString) == .success
     }
 
-    private static func setBoolAttribute(named attribute: String, on element: AXUIElement) -> Bool {
+    private static func setBoolAttribute(named attribute: String, on element: AXUIElement) throws -> Bool {
         guard isSettable(element: element, attribute: attribute) else {
             return false
         }
 
+        try requireUsableComputerUseSession()
         return AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue) == .success
     }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -39,6 +40,16 @@ func TestSelectLinuxWindowByReference(t *testing.T) {
 		var domain *sdk.DomainError
 		if !errors.As(err, &domain) || domain.Code != "TARGET_UNAVAILABLE" || domain.Effect != "none" {
 			t.Fatalf("foreign or expired window ID was not refused: %v", err)
+		}
+	}
+}
+
+func TestInputGapDoesNotTrustXWayland(t *testing.T) {
+	for session, code := range map[string]string{"wayland": "UNSUPPORTED_CAPABILITY", "x11": "INPUT_ACTIVITY_UNKNOWN"} {
+		d := &linuxDesktop{engine: desktop.New(desktop.Config{Env: map[string]string{"XDG_SESSION_TYPE": session, "WAYLAND_DISPLAY": "wayland-0"}})}
+		var domain *sdk.DomainError
+		if err := d.CheckInputSource(context.Background()); !errors.As(err, &domain) || domain.Code != code {
+			t.Fatalf("%s: %v", session, err)
 		}
 	}
 }

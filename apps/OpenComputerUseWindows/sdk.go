@@ -46,7 +46,7 @@ func (d *windowsDesktop) Capabilities(context.Context) map[string]sdk.Availabili
 		availability = sdk.Unavailable("DEPENDENCY_MISSING", "Windows PowerShell is required for UI Automation")
 	}
 	capabilities := map[string]sdk.Availability{}
-	for _, name := range []string{"accessibility", "screenshot", "click", "scroll", "drag", "typeText", "pressKey", "setValue", "performSecondaryAction", "windowSelection"} {
+	for _, name := range []string{"accessibility", "screenshot", "click", "scroll", "drag", "typeText", "pressKey", "setValue", "performSecondaryAction"} {
 		capabilities[name] = availability
 	}
 	return capabilities
@@ -114,6 +114,9 @@ func (d *windowsDesktop) LaunchApp(ctx context.Context, identity sdk.AppIdentity
 	if ctx.Err() != nil {
 		return sdk.Error("CANCELLED", "Application launch cancelled before dispatch")
 	}
+	if err := sdk.CheckInputGap(ctx); err != nil {
+		return err
+	}
 	return launchWindowsApp(current)
 }
 func (d *windowsDesktop) Observe(ctx context.Context, target sdk.Target, options sdk.ObserveOptions) (sdk.Observation, error) {
@@ -141,9 +144,14 @@ func (d *windowsDesktop) Observe(ctx context.Context, target sdk.Target, options
 func (d *windowsDesktop) Click(ctx context.Context, target sdk.Target, observation sdk.Observation, element sdk.Element) error {
 	return d.Act(ctx, target, observation, &element, sdk.Action{Type: "click", Button: "left", Count: 1})
 }
-func (d *windowsDesktop) Act(ctx context.Context, _ sdk.Target, observation sdk.Observation, element *sdk.Element, action sdk.Action) error {
+func (d *windowsDesktop) Act(ctx context.Context, sdkTarget sdk.Target, observation sdk.Observation, element *sdk.Element, action sdk.Action) error {
+	_, err := d.ActWithDelivery(ctx, sdkTarget, observation, element, action)
+	return err
+}
+
+func (d *windowsDesktop) ActWithDelivery(ctx context.Context, sdkTarget sdk.Target, observation sdk.Observation, element *sdk.Element, action sdk.Action) (string, error) {
 	if ctx.Err() != nil {
-		return sdk.Error("CANCELLED", "Action cancelled before dispatch")
+		return "", sdk.Error("CANCELLED", "Action cancelled before dispatch")
 	}
 	native := observation.Native.(windowsObservation)
 	// Web content in Chromium and Electron takes input through the page, not through window messages.
@@ -151,31 +159,37 @@ func (d *windowsDesktop) Act(ctx context.Context, _ sdk.Target, observation sdk.
 	if native.Endpoint != nil && element == nil && (action.Type == "typeText" || action.Type == "pressKey") {
 		var unique bool
 		if err := d.run(ctx, map[string]any{"method": "validatePageTarget", "target": native.Target}, &unique); err != nil {
-			return err
+			return "", err
 		}
 		if unique {
+			if err := sdk.CheckInputGap(ctx); err != nil {
+				return "", err
+			}
 			err := deliverWebInput(ctx, native.Endpoint, action)
 			switch {
 			case err == nil:
-				return nil
+				return "page", nil
 			case errors.Is(err, webcdp.ErrNotDelivered):
-				return &sdk.DomainError{Code: "TARGET_UNAVAILABLE", Message: "The page ignored the text; it may have blocked or replaced the input", Effect: "possible"}
+				return "", &sdk.DomainError{Code: "TARGET_UNAVAILABLE", Message: "The page ignored the text; it may have blocked or replaced the input", Effect: "possible"}
+			default:
+				return "", &sdk.DomainError{Code: "TARGET_UNAVAILABLE", Message: "Page input outcome unknown", Effect: "possible"}
 			}
 		}
+		return "", sdk.Error("TARGET_UNAVAILABLE", "Page target is no longer unique")
 	}
 	var reference any
 	if element != nil {
 		reference = element.Native
 	}
-	var applied bool
-	err := d.run(ctx, map[string]any{"method": "act", "target": native.Target, "bounds": native.Bounds, "element": reference, "action": action}, &applied)
+	var delivery string
+	err := d.run(ctx, map[string]any{"method": "act", "quietMs": sdk.QuietMilliseconds(ctx), "target": native.Target, "bounds": native.Bounds, "element": reference, "action": action}, &delivery)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if !applied {
-		return &sdk.DomainError{Code: "TARGET_UNAVAILABLE", Message: "Application did not confirm the action", Effect: "possible"}
+	if delivery != "accessibility" && delivery != "appPost" {
+		return "", &sdk.DomainError{Code: "TARGET_UNAVAILABLE", Message: "Application did not confirm the action", Effect: "possible"}
 	}
-	return nil
+	return delivery, nil
 }
 func (d *windowsDesktop) Close(ctx context.Context) error {
 	if d.bridge != nil {

@@ -27,6 +27,13 @@
   - `Cherry Computer Use.app` 的系统权限
   - 本地使用场景
   共同提供。
+- SDK 的 `ifRevision` 只比较同一观察器最近一次完整视图与新读到的 AX 状态。未报告的内容或焦点无法据此确认。macOS 在真实应用动作前复查桌面和辅助功能访问，键盘派发时拒绝已知焦点控件被替换或丢失的目标。版本不能跨客户端使用，也不能代替宿主的逐步鉴权。
+- macOS、Windows 和 Linux X11 的[输入避让](../packages/sdk/README.md#waiting-for-a-gap-in-desktop-input)只在显式启用时查询桌面最近活动距今的时长，不监听或存储键鼠内容，不向调用方返回活动时间。系统信号可能含合成事件，不能用于识别用户、推断目标窗口或代替授权。macOS 控制台状态或输入采样不可信时拒绝派发。Wayland 拒绝输入避让。
+- [窗口指针活动](../packages/sdk/README.md#observing-pointer-activity-in-a-macos-app)需要宿主显式启用、辅助功能和输入监控权限。只监听目标进程的鼠标按下和滚动，忽略没有可靠窗口标识的事件。不采集键盘、移动轨迹、点击坐标或按键内容。仅保留已观察窗口的合并时间段和失效状态。外部输入可能来自自动化，来源标记不能作为身份凭证。不得回退到全局监听。
+- SDK 桌面协调器只关联同一宿主显式接入的私有客户端。Windows 和 Linux 的 `coordinationId` 可跨客户端关联同一窗口，不能用作授权或派发目标。活动读取需复核宿主授权和当前窗口归属。仅可信宿主可报告已归因的外部输入，不能将报告接口暴露给模型。通知只含来源、窗口 ID 和时间范围，不收集按键内容。无通知时用户是否空闲仍然未知。
+
+- macOS SDK 在派发过程中检查取消和辅助功能权限。即使拒绝继续输入，已按住的键和指针仍须沿原路径释放。进程定向输入按段复核已知的焦点控件，未取得焦点证据时不能保证字段身份。事件投递无法确认目标已接收，焦点变化也不能证明是用户操作。
+- macOS SDK 点击、滚动和拖拽使用全局指针需同时满足进程环境开关与单次动作的 `allowGlobalInput: true`。动作参数省略或为假时，进程环境不能单独启用全局指针。宿主仍负责检查用户授权。新增的派发通道字段不包含坐标、输入值或窗口标题。原有观察仍可能含有敏感信息。
 - `click_method=global` 是显式的系统级指针路径，可能移动真实鼠标、改变前台焦点或命中坐标处的其他窗口。调用参数本身不视为足够授权；macOS 和支持该模式的 Linux runtime 还要求进程环境中设置 `OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1`。未设置时必须在任何可见 cursor 移动或真实输入事件之前拒绝请求。
 - `click_method=app_post`、`sky_click` 与 `accessibility` 不允许静默切换到 `global`。这保证调用方选择的非侵入边界在失败时仍然成立。
 - `click_method=sky_click` 是显式 macOS 私有 SPI 能力，不进入 `auto`。它不移动系统指针、不改变 WindowServer frontmost app，也不 raise 或切换目标窗口；内部只让目标应用短暂进入 synthetic-active 状态，绝不向真实前台应用发送 defocus record，renderer settle 后也只撤销目标的合成状态。点击后的 action-result snapshot 禁止 activate / `AXRaise` 恢复。它仍会向指定 PID/window 注入真实输入语义，因此必须使用当前 snapshot 已验证归属、同 PID 的窗口，并在窗口身份不匹配、target-focus record 失败或私有符号缺失时 fail closed。仅支持左键单击/双击；遮挡和跨 Space 窗口另由可见性维护支持。

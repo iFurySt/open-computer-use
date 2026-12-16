@@ -9,6 +9,9 @@ import { setImmediate, setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { test, type TestContext } from 'node:test'
 import { ComputerUse, connectClient } from '../src/computer-use.js'
+import { createDesktopCoordinator } from '../src/desktop-coordinator.js'
+import { createAXObserver } from '../src/ax-observer.js'
+import { createLocator } from '../src/locator.js'
 import { RuntimeConnection } from '../src/connection.js'
 import { ComputerUseError } from '../src/errors.js'
 import type { Action, ErrorCode } from '../src/generated/protocol.js'
@@ -310,6 +313,24 @@ for (const reason of ['abort', 'timeout', 'close'] as const) {
   })
 }
 
+for (const reason of ['abort', 'timeout'] as const) {
+  test(`a native cleanup failure takes precedence over ${reason}`, async (t) => {
+    const { client, child } = await start(t, 'cancel-cleanup-failure')
+    const snapshot = await client.getAppState({ appSessionId: 'control' })
+    const controller = new AbortController()
+    const begun = once(child, 'message')
+    const action = client.act(
+      { type: 'click', appSessionId: 'control', snapshotId: snapshot.id, elementId: 'button' },
+      { signal: controller.signal, timeoutMs: reason === 'timeout' ? 250 : 5000 }
+    )
+    await begun
+    if (reason === 'abort') controller.abort()
+    await assert.rejects(action, { code: 'CLEANUP_FAILED', effect: 'possible', cleanup: 'unconfirmed' })
+    await assert.rejects(client.listApps(), hasCode('CLOSED'))
+    await assert.rejects(client.close(), hasCode('CLEANUP_FAILED'))
+  })
+}
+
 test('a pre-aborted action never reaches the runtime', async (t) => {
   const { client } = await start(t)
   const snapshot = await client.getAppState({ appSessionId: 'control' })
@@ -587,3 +608,451 @@ test('unsupported task resources fail startup and release the private process', 
   await assert.rejects(connectClient(connection, sessionId, {}, { lockedUse: true }), hasCode('UNSUPPORTED_CAPABILITY'))
   assert.equal(child.exitCode, 0)
 })
+
+test('window enumeration distinguishes duplicate titles and rejects a foreign owner', async (t) => {
+  const { client } = await start(t)
+  const list = await client.getWindowInventory({ appSessionId: 'control' })
+  assert.equal(list.complete, true)
+  assert.deepEqual(list.windows, [{ id: 'window', title: 'Fixture' }, { id: 'other', title: 'Fixture' }])
+  await assert.rejects(client.getWindowInventory({ appSessionId: 'other' }), hasCode('PROTOCOL_ERROR'))
+})
+
+for (const method of ['query', 'getAppState'] as const) {
+  test(method + ' rejects a snapshot redirected to a different window of the same app', async (t) => {
+    const { client } = await start(t)
+    const target = { appSessionId: 'control', windowId: 'other' }
+    await assert.rejects(method === 'query' ? client.query({ ...target, role: 'button' }) : client.getAppState(target),
+      hasCode('PROTOCOL_ERROR'))
+    await assert.rejects(client.listApps(), hasCode('CLOSED'))
+  })
+}
+
+test('capability discovery works with a v2 runtime that only accepts empty parameters', async (t) => {
+  const { client } = await start(t, 'legacy-capabilities')
+  const result = await client.getCapabilities()
+  assert.deepEqual(result.capabilities.map(item => item.name), ['click'])
+})
+
+test('a windows-only runtime retains its negotiated capabilities and uses the local selector', async (t) => {
+  const { client } = await start(t, 'windows-only')
+  const capabilities = await client.getCapabilities()
+  assert.deepEqual(capabilities.capabilities.map(item => item.name), ['getWindowInventory'])
+  const button = createLocator(client, { appSessionId: 'control', windowId: 'window' }, { name: '按钮' })
+  assert.equal((await button.verify({ exists: true })).status, 'satisfied')
+  await assert.rejects(button.find({ cursor: { snapshotId: 'old', token: 'token' } }), hasCode('UNSUPPORTED_CAPABILITY'))
+})
+
+for (const mode of ['page-foreign', 'page-count', 'page-snapshot']) {
+  test(mode + ' cannot supply evidence of a unique target', async (t) => {
+    const { client } = await start(t, mode)
+    const button = createLocator(client, { appSessionId: 'control', windowId: 'window' }, { name: '按钮' })
+    if (mode === 'page-snapshot') {
+      await assert.rejects(button.find({ cursor: { snapshotId: 'changed', token: 'token' } }), hasCode('PROTOCOL_ERROR'))
+    } else {
+      await assert.rejects(button.act({ type: 'click' }), hasCode('PROTOCOL_ERROR'))
+    }
+    if (mode === 'page-count') assert.equal((await client.listApps())[0]?.name, 'clicks:0')
+    else await assert.rejects(client.listApps(), hasCode('CLOSED'))
+  })
+}
+
+test('delivery requests retain completed actions when capture fails and never repeat input', async t => {
+  const { client } = await start(t, 'delivery')
+  const state = await client.getAppState({ appSessionId: 'control' })
+  const click = { type: 'click', appSessionId: 'control', snapshotId: state.id, elementId: 'button' } as const
+  const receipt = await client.act(click, { includeDelivery: true })
+  assert.equal(receipt.delivery, 'accessibility')
+  assert.equal(receipt.observation.status, 'unavailable')
+  const next = await client.getAppState({ appSessionId: 'control' })
+  const result = await client.perform({ ...click, snapshotId: next.id }, { includeDelivery: true })
+  assert.equal(result.delivery, 'appPost')
+  assert.equal((await client.listApps())[0]?.name, 'clicks:2')
+})
+
+test('legacy runtimes execute once without fabricating delivery information', async t => {
+  for (const mode of ['legacy-capabilities', 'controls-only']) {
+    const { client } = await start(t, mode)
+    const state = await client.getAppState({ appSessionId: 'control' })
+    const receipt = await client.act({ type: 'click', appSessionId: 'control', snapshotId: state.id, elementId: 'button' }, { includeDelivery: true })
+    assert.equal(receipt.delivery, undefined)
+    assert.equal((await client.listApps())[0]?.name, 'clicks:1')
+    if (mode === 'controls-only') assert.ok((await client.getCapabilities()).capabilities.some(c => c.name === 'queryControls'))
+  }
+})
+
+test('malformed and foreign delivery receipts fail without a second action', async t => {
+  for (const mode of ['delivery-invalid', 'delivery-foreign', 'delivery-denied']) {
+    const { client } = await start(t, mode)
+    const state = await client.getAppState({ appSessionId: 'control' })
+    const request = client.act({ type: 'click', appSessionId: 'control', snapshotId: state.id, elementId: 'button' }, { includeDelivery: true })
+    await assert.rejects(request, mode === 'delivery-denied' ? hasCode('UNSUPPORTED_CAPABILITY','none') : hasCode('PROTOCOL_ERROR','possible'))
+    if (mode !== 'delivery-foreign') assert.equal((await client.listApps())[0]?.name, mode === 'delivery-denied' ? 'clicks:0' : 'clicks:1')
+  }
+})
+
+test('starting a regular write before a fresh observation preserves dispatch order', async t => {
+  for (const method of ['perform', 'act'] as const) {
+    const { client } = await start(t)
+    const input = { appSessionId: 'control' }
+    const state = await client.getAppState(input)
+    const write = client[method]({ type: 'click', ...input, snapshotId: state.id, elementId: 'button' })
+    const [receipt] = await Promise.all([write, client.getAppState(input)])
+    assert.equal(receipt.status, 'completed')
+    assert.equal(receipt.delivery, undefined)
+    assert.equal((await client.listApps())[0]?.name, 'clicks:1')
+  }
+})
+
+test('compact AX negotiates down to the last compatible runtime and preserves unknown focus', async t => {
+  const target = { appSessionId: 'control', windowId: 'window' }
+  for (const mode of ['compact-ok', 'delivery-only', 'legacy-capabilities']) {
+    const { client } = await start(t, mode)
+    const view = await createAXObserver(client, target).read()
+    assert.equal(view.kind, 'full')
+    assert.equal(view.focusedElementId, mode === 'compact-ok' ? 'button' : null)
+    assert.deepEqual(view.incomplete, [])
+    if (mode === 'delivery-only') {
+      assert.ok((await client.getCapabilities()).capabilities.some(c => c.name === 'actionDelivery'))
+    }
+  }
+})
+
+test('compact AX rejects unbounded requests, dangling focus and unexpected content without closing a valid session', async t => {
+  const input = { appSessionId: 'control', windowId: 'window', includeScreenshot: false }
+  for (const mode of ['compact-image', 'compact-text', 'compact-missing', 'compact-duplicate']) {
+    const { client } = await start(t, mode)
+    await assert.rejects(client.getAppState({ ...input, activation: 'allow' }, { compactAX: true }), hasCode('INVALID_ARGUMENT'))
+    await assert.rejects(createAXObserver(client, { ...input, maxTreeNodes: 5001 }).read(), hasCode('INVALID_ARGUMENT'))
+    await assert.rejects(createAXObserver(client, input).read(), hasCode('PROTOCOL_ERROR'))
+    assert.equal((await client.getAppState(input)).tree.status, 'available')
+  }
+})
+
+test('a compact AX observation redirected to another window closes the session', async t => {
+  const { client } = await start(t, 'compact-foreign')
+  await assert.rejects(createAXObserver(client, { appSessionId: 'control', windowId: 'window' }).read(), hasCode('PROTOCOL_ERROR'))
+  await assert.rejects(client.listApps(), hasCode('CLOSED'))
+})
+
+const watched = { appSessionId: 'control', windowId: 'window' }
+const clickFrom = (snapshotId: string): Action => ({
+  type: 'click', appSessionId: watched.appSessionId, snapshotId, elementId: 'button'
+})
+
+test('coordination requires native window identity and a fresh observation by each member', async t => {
+  const group = createDesktopCoordinator()
+  const legacy = await start(t, 'legacy-capabilities')
+  await assert.rejects(group.attach(legacy.client), hasCode('UNSUPPORTED_CAPABILITY'))
+  const { client } = await start(t, 'compact-ok')
+  const previous = await client.getAppState(watched)
+  const member = await group.attach(client)
+  await assert.rejects(group.attach(client), hasCode('INVALID_ARGUMENT'))
+  await assert.rejects(createDesktopCoordinator().attach(member), hasCode('INVALID_ARGUMENT'))
+  await assert.rejects(member.perform(clickFrom(previous.id)), hasCode('STALE_SNAPSHOT', 'none'))
+  await assert.rejects(member.getWindowActivity(watched), hasCode('TARGET_UNAVAILABLE'))
+  assert.throws(() => group.reportExternalInput(member, watched), hasCode('TARGET_UNAVAILABLE'))
+  await member.getAppState(watched)
+  assert.throws(() => createDesktopCoordinator().reportExternalInput(member, watched), hasCode('TARGET_UNAVAILABLE'))
+  await member.stopAppSession({ appSessionId: 'control' })
+  await assert.rejects(member.getWindowActivity(watched), hasCode('APP_SESSION_STOPPED'))
+  assert.throws(() => group.reportExternalInput(member, watched), hasCode('TARGET_UNAVAILABLE'))
+})
+
+test('activity is window scoped, non-destructive and rechecks access before returning metadata', async t => {
+  const group = createDesktopCoordinator()
+  const first = await start(t, 'compact-ok')
+  const second = await start(t, 'compact-ok')
+  const a = await group.attach(first.client)
+  const b = await group.attach(second.client)
+  const other = { ...watched, windowId: 'other' }
+  const page = await a.queryControls({ ...other, selector: { name: 'button' } })
+  const original = await b.getAppState(watched)
+  const before = await a.getAppState(watched)
+  await b.perform(clickFrom(original.id))
+  const notice = await a.getWindowActivity(watched)
+  assert.ok(notice.status === 'observed' && notice.source === 'otherController')
+  assert.ok(notice.fromMs <= notice.toMs)
+  assert.deepEqual(Object.keys(notice).sort(), ['fromMs', 'source', 'status', 'toMs', 'windowId'])
+  assert.deepEqual(await a.getWindowActivity(other), { status: 'unknown', windowId: page.windowId })
+  assert.equal((await b.getWindowActivity(watched)).status, 'unknown')
+  const list = first.client.getWindowInventory
+  first.client.getWindowInventory = async () => { throw new ComputerUseError('PERMISSION_REQUIRED', 'revoked') }
+  await assert.rejects(a.getWindowActivity(watched), hasCode('PERMISSION_REQUIRED'))
+  first.client.getWindowInventory = async () => ({ appSessionId: 'control', windows: [], complete: false })
+  await assert.rejects(a.getWindowActivity(watched), hasCode('TARGET_UNAVAILABLE'))
+  first.client.getWindowInventory = list
+  await assert.rejects(a.getWindowActivity(watched, { signal: AbortSignal.abort() }), hasCode('CANCELLED'))
+  assert.deepEqual(await a.getWindowActivity(watched), notice)
+  await assert.rejects(a.act(clickFrom(before.id)), hasCode('STALE_SNAPSHOT', 'none'))
+  assert.equal((await a.listApps())[0]?.name, 'clicks:0')
+  await a.getAppState(watched)
+  assert.equal((await a.getWindowActivity(watched)).status, 'unknown')
+})
+
+test('external input invalidates a continuation and retained keyboard target without leaking contents', async t => {
+  const group = createDesktopCoordinator()
+  const { client } = await start(t, 'compact-ok')
+  const a = await group.attach(client)
+  const params = { ...watched, selector: { name: 'button' } }
+  const page = await a.queryControls(params)
+  group.reportExternalInput(a, watched)
+  await assert.rejects(a.queryControls({ ...params, cursor: { snapshotId: page.snapshotId, token: 'next' } }),
+    hasCode('STALE_SNAPSHOT', 'none'))
+  const before = await a.getAppState(watched)
+  await a.perform(clickFrom(before.id))
+  group.reportExternalInput(a, watched)
+  const notice = await a.getWindowActivity(watched)
+  assert.ok(notice.status === 'observed' && notice.source === 'externalInput')
+  await assert.rejects(a.perform({ type: 'typeText', appSessionId: 'control', snapshotId: before.id, text: 'private' }),
+    hasCode('STALE_SNAPSHOT', 'none'))
+  assert.equal((await a.listApps())[0]?.name, 'clicks:1')
+})
+
+test('input during a read retires that frame and even an identical AX revision after another read', async t => {
+  const group = createDesktopCoordinator()
+  const { client } = await start(t, 'compact-ok')
+  const member = await group.attach(client)
+  const observer = createAXObserver(member, watched)
+  const initial = await observer.read()
+  const reading = member.getAppState(watched)
+  group.reportExternalInput(member, watched)
+  await assert.rejects(reading, hasCode('STALE_SNAPSHOT', 'none'))
+  await member.getAppState(watched)
+  const field = createLocator(member, watched, { name: 'button' })
+  await assert.rejects(field.act({ type: 'click' }, { ifRevision: { observer, revision: initial.revision } }),
+    hasCode('STALE_SNAPSHOT', 'none'))
+  const refreshed = await observer.read({ since: initial.revision })
+  assert.equal(refreshed.kind, 'full')
+  assert.notEqual(refreshed.revision, initial.revision)
+  assert.equal((await member.listApps())[0]?.name, 'clicks:0')
+})
+
+test('overlapping writes and activation are refused immediately while a background read proceeds', async t => {
+  const group = createDesktopCoordinator()
+  const first = await start(t, 'compact-ok')
+  const second = await start(t, 'compact-ok')
+  const a = await group.attach(first.client)
+  const b = await group.attach(second.client)
+  const gate = Promise.withResolvers<void>()
+  const perform = first.client.perform
+  first.client.perform = async (...args) => { await gate.promise; return perform(...args) }
+  const source = await a.getAppState(watched)
+  const pending = a.perform(clickFrom(source.id))
+  const read = await b.getAppState(watched)
+  try {
+    await assert.rejects(b.perform(clickFrom(read.id)), hasCode('TARGET_UNAVAILABLE', 'none'))
+    await assert.rejects(b.getAppState({ ...watched, activation: 'allow' }), hasCode('TARGET_UNAVAILABLE', 'none'))
+    await assert.rejects(b.resolveApp({ query: 'Counter', launch: true }), hasCode('TARGET_UNAVAILABLE', 'none'))
+    assert.equal((await b.resolveApp({ query: 'Counter', launch: false })).id, 'app')
+  } finally {
+    gate.resolve()
+    await pending
+  }
+  await assert.rejects(b.perform(clickFrom(read.id)), hasCode('STALE_SNAPSHOT', 'none'))
+  assert.equal((await b.listApps())[0]?.name, 'clicks:0')
+})
+
+test('only possible or applied effects notify peers, and failed cleanup disables subsequent writes', async t => {
+  const group = createDesktopCoordinator()
+  const first = await start(t, 'compact-ok')
+  const second = await start(t, 'compact-ok')
+  const a = await group.attach(first.client)
+  const b = await group.attach(second.client)
+  for (const effect of ['none', 'applied', 'possible'] as const) {
+    const frame = await a.getAppState(watched)
+    await b.getAppState(watched)
+    first.client.perform = async () => { throw new ComputerUseError('TARGET_UNAVAILABLE', 'injected', { effect }) }
+    await assert.rejects(a.perform(clickFrom(frame.id)), hasCode('TARGET_UNAVAILABLE', effect))
+    const notice = await b.getWindowActivity(watched)
+    if (effect === 'none') assert.equal(notice.status, 'unknown')
+    else assert.ok(notice.status === 'observed' && notice.source === (effect === 'applied' ? 'otherController' : 'unknown'))
+  }
+  const frame = await a.getAppState(watched)
+  first.client.perform = async () => {
+    throw new ComputerUseError('CLEANUP_FAILED', 'injected', { effect: 'possible', cleanup: 'unconfirmed' })
+  }
+  await assert.rejects(a.perform(clickFrom(frame.id)), hasCode('CLEANUP_FAILED'))
+  const fresh = await b.getAppState(watched)
+  await assert.rejects(b.act(clickFrom(fresh.id)), { code: 'CLOSED', cleanup: 'unconfirmed' })
+})
+
+test('only matching input interrupts an action, and confirmed completion wins the race', async t => {
+  const group = createDesktopCoordinator()
+  const { client } = await start(t, 'compact-ok')
+  const member = await group.attach(client)
+  const other = { ...watched, windowId: 'other' }
+  await member.queryControls({ ...other, selector: { role: 'AXButton' } })
+  const frame = await member.getAppState(watched)
+  const gate = Promise.withResolvers<void>()
+  let signal: AbortSignal | undefined
+  client.perform = async (_, options) => {
+    signal = options?.signal
+    await gate.promise
+    return { status: 'completed', appSessionId: 'control' }
+  }
+  const operation = member.perform(clickFrom(frame.id), { signal: new AbortController().signal })
+  group.reportExternalInput(member, other)
+  assert.equal(signal?.aborted, false)
+  group.reportExternalInput(member, watched)
+  assert.equal(signal?.aborted, true)
+  gate.resolve()
+  assert.equal((await operation).status, 'completed')
+  await assert.rejects(member.perform(clickFrom(frame.id)), hasCode('STALE_SNAPSHOT', 'none'))
+})
+
+test('coordinated input preserves caller abort and cleanup blocks new input while allowing stop', async t => {
+  const group = createDesktopCoordinator()
+  const first = await start(t, 'compact-ok')
+  const second = await start(t, 'compact-ok')
+  const a = await group.attach(first.client)
+  const b = await group.attach(second.client)
+  const original = await a.getAppState(watched)
+  const other = await b.getAppState(watched)
+  first.client.perform = async (_, options) => {
+    await once(options!.signal!, 'abort')
+    throw new ComputerUseError('CANCELLED', 'Interrupted')
+  }
+  const abort = new AbortController()
+  const pending = a.perform(clickFrom(original.id), { signal: abort.signal })
+  abort.abort()
+  await assert.rejects(pending, hasCode('CANCELLED', 'none'))
+  const gate = Promise.withResolvers<void>()
+  const stop = first.client.stopAppSession
+  first.client.stopAppSession = async input => { await gate.promise; return stop(input) }
+  const stopping = a.stopAppSession({ appSessionId: 'control' })
+  await assert.rejects(b.perform(clickFrom(other.id)), hasCode('TARGET_UNAVAILABLE', 'none'))
+  gate.resolve()
+  await stopping
+  assert.equal((await b.perform(clickFrom(other.id))).status, 'completed')
+})
+
+test('identical session and window strings cannot transfer activity to another process', async t => {
+  const group = createDesktopCoordinator()
+  const first = await start(t, 'compact-ok')
+  const second = await start(t, 'compact-ok')
+  const a = await group.attach(first.client)
+  second.client.listAppSessions = async () => [
+    { id: 'control', app: { id: 'different-process', name: 'Same title' }, status: 'active' }
+  ]
+  const b = await group.attach(second.client)
+  const frame = await a.getAppState(watched)
+  await assert.rejects(b.getAppState(watched), hasCode('PROTOCOL_ERROR'))
+  await b.queryControls({ ...watched, selector: { role: 'AXButton' } })
+  await a.perform(clickFrom(frame.id))
+  assert.equal((await b.getWindowActivity(watched)).status, 'unknown')
+  group.reportExternalInput(b, watched)
+  assert.equal((await a.getWindowActivity(watched)).status, 'unknown')
+})
+
+test('a stopped session cannot return notices from an in-flight access check', async t => {
+  const { client } = await start(t, 'compact-ok')
+  const group = createDesktopCoordinator()
+  const member = await group.attach(client)
+  await member.getAppState(watched)
+  group.reportExternalInput(member, watched)
+  const gate = Promise.withResolvers<void>()
+  client.getWindowInventory = async () => {
+    await gate.promise
+    return { appSessionId: 'control', complete: true, windows: [{ id: 'window', title: 'private' }] }
+  }
+  const pending = member.getWindowActivity(watched)
+  await member.stopAppSession({ appSessionId: 'control' })
+  gate.resolve()
+  await assert.rejects(pending, hasCode('APP_SESSION_STOPPED'))
+})
+
+test('input gap requires affirmative support even if a runtime accepts unknown task options', async t => {
+  const inputGap = { quietMs: 500, maxWaitMs: 0 }
+  for (const mode of ['no-input-gap', 'normal']) {
+    const { connection, sessionId, child } = launch(t, mode)
+    await assert.rejects(connectClient(connection, sessionId, {}, { inputGap }), hasCode('UNSUPPORTED_CAPABILITY', 'none'))
+    assert.equal(child.exitCode, 0)
+  }
+  const legacy = await start(t, 'no-input-gap')
+  assert.equal((await legacy.client.getCapabilities()).capabilities.at(-1)?.name, 'compactAX')
+  const matched = launch(t, 'compact-full')
+  const client = await connectClient(matched.connection, matched.sessionId, {}, { inputGap })
+  await client.close()
+  const invalid = launch(t, 'compact-full')
+  await assert.rejects(connectClient(invalid.connection, invalid.sessionId, {}, {
+    inputGap: { ...inputGap, quietMs: 0 }
+  }), hasCode('INVALID_ARGUMENT', 'none'))
+})
+
+test('native pointer notices apply only to the selected window and invalidate a retained action', async t => {
+  const { client } = await start(t, 'compact-ok')
+  const member = await createDesktopCoordinator().attach(client)
+  const state = await member.getAppState(watched)
+  const pointerActivity = { source: 'externalInput' as const, fromMs: 10, toMs: 20 }
+  const list = client.getWindowInventory
+  client.getWindowInventory = async input => {
+    const result = await list(input)
+    result.windows[0]!.pointerActivity = pointerActivity
+    return result
+  }
+  const notice = { status: 'observed', windowId: 'window', ...pointerActivity }
+  assert.deepEqual(await member.getWindowActivity(watched), notice)
+  assert.deepEqual(await member.getWindowActivity(watched), notice)
+  await assert.rejects(member.perform(clickFrom(state.id)), hasCode('STALE_SNAPSHOT', 'none'))
+  assert.equal((await member.listApps())[0]?.name, 'clicks:0')
+})
+
+test('pointer monitoring requires explicit support while input gap stays usable on older runtimes', async t => {
+  const old = launch(t, 'gap-only')
+  await assert.rejects(connectClient(old.connection, old.sessionId, {}, { pointerActivity: true }),
+    hasCode('UNSUPPORTED_CAPABILITY', 'none'))
+  const compatible = launch(t, 'gap-only')
+  const client = await connectClient(compatible.connection, compatible.sessionId, {}, {
+    inputGap: { quietMs: 100, maxWaitMs: 0 }
+  })
+  assert.equal((await client.getCapabilities()).capabilities.at(-1)?.name, 'inputGap')
+})
+
+test('a late pointer notice cannot invalidate a newer observation', async t => {
+  const { client } = await start(t, 'compact-ok')
+  const member = await createDesktopCoordinator().attach(client)
+  await member.getAppState(watched)
+  const release = Promise.withResolvers<void>()
+  const list = client.getWindowInventory
+  client.getWindowInventory = async input => {
+    const result = await list(input)
+    result.windows[0]!.pointerActivity = { source: 'externalInput', fromMs: 10, toMs: 20 }
+    await release.promise
+    return result
+  }
+  const pending = member.getWindowActivity(watched)
+  const fresh = await member.getAppState(watched)
+  release.resolve()
+  await assert.rejects(pending, hasCode('STALE_SNAPSHOT', 'none'))
+  await member.perform(clickFrom(fresh.id))
+  assert.equal((await member.listApps())[0]?.name, 'clicks:1')
+})
+
+for (const platform of ['linux', 'win32'] as const) {
+  test(`${platform} coordinates session-local window IDs only through a shared identity`, async t => {
+    const group = createDesktopCoordinator()
+    async function member(windowId: string) {
+      const { client } = await start(t, 'compact-ok')
+      const { getCapabilities, getAppState, queryControls } = client
+      const window = { id: windowId, title: 'Duplicate', coordinationId: 'native-1' }
+      client.getCapabilities = async () => ({ ...await getCapabilities(), platform })
+      client.getWindowInventory = async () => ({ appSessionId: 'control', windows: [window], complete: true })
+      client.getAppState = async () => ({ ...await getAppState(watched), window })
+      client.queryControls = async input => ({ ...await queryControls(input), coordinationId: window.coordinationId })
+      return { client: await group.attach(client), target: { ...watched, windowId }, window }
+    }
+    const a = await member('session-a')
+    const b = await member('session-b')
+    const page = await a.client.queryControls({ ...a.target, selector: { action: 'click' } })
+    const observed = await b.client.getAppState(b.target)
+    await b.client.perform(clickFrom(observed.id))
+    const notice = await a.client.getWindowActivity(a.target)
+    assert.ok(notice.status === 'observed' && notice.source === 'otherController')
+    await assert.rejects(a.client.act(clickFrom(page.snapshotId)), hasCode('STALE_SNAPSHOT', 'none'))
+    await a.client.getAppState(a.target)
+    group.reportExternalInput(a.client, a.target)
+    assert.equal((await b.client.getWindowActivity(b.target)).status, 'observed')
+    b.window.coordinationId = 'reused'
+    await assert.rejects(b.client.getWindowActivity(b.target), hasCode('TARGET_UNAVAILABLE'))
+  })
+}

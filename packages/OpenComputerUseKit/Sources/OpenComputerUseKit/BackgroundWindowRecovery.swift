@@ -226,6 +226,20 @@ public enum BackgroundWindowRecoveryRuntime {
     }
 }
 
+// AX can lose the closing window before WindowServer retires its ID. Only recheck identity.
+func recoveryWindowIsLive(_ id: CGWindowID, ownsWindow: () throws -> Bool, retainedID: () -> CGWindowID?,
+                          timeout: TimeInterval = 0.35) throws -> Bool {
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    while try ownsWindow() {
+        if let current = retainedID() { return current == id }
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            throw SDKProtocolError("Recovery window identity is temporarily unavailable")
+        }
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    return false
+}
+
 private final class NativeWindowRecoveryBackend: WindowRecoveryBackend {
     struct Target {
         let app: NSRunningApplication
@@ -257,17 +271,17 @@ private final class NativeWindowRecoveryBackend: WindowRecoveryBackend {
     }
 
     private func liveTarget(_ id: CGWindowID) throws -> Target? {
-        guard let target = targets[id], !target.app.isTerminated else { return nil }
-        guard let running = NSRunningApplication(processIdentifier: target.app.processIdentifier),
-              running.launchDate == target.launchedAt else { return nil }
-        let windows = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]]
-        guard let windows else { throw SDKProtocolError("Recovery window inventory unavailable") }
-        guard let info = windows.first, (info[kCGWindowOwnerPID as String] as? Int32) == target.app.processIdentifier else { return nil }
-        guard let retainedID = SkyLightSPI.shared.windowID(for: target.element) else {
-            throw SDKProtocolError("Recovery window identity is temporarily unavailable")
-        }
-        guard retainedID == id else { return nil }
-        return target
+        guard let target = targets[id] else { return nil }
+        let live = try recoveryWindowIsLive(id, ownsWindow: {
+            guard !target.app.isTerminated,
+                  let running = NSRunningApplication(processIdentifier: target.app.processIdentifier),
+                  running.launchDate == target.launchedAt else { return false }
+            guard let windows = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]] else {
+                throw SDKProtocolError("Recovery window inventory unavailable")
+            }
+            return (windows.first?[kCGWindowOwnerPID as String] as? Int32) == target.app.processIdentifier
+        }, retainedID: { SkyLightSPI.shared.windowID(for: target.element) })
+        return live ? target : nil
     }
 
     func position(windowID: CGWindowID) throws -> CGPoint {

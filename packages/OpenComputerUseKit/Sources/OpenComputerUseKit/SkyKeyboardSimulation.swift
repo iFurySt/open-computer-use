@@ -106,10 +106,11 @@ enum SkyKeyboardDispatcher {
     static func typeText(
         target: SkyKeyboardTarget,
         text: String,
+        expectedFocus: AXUIElement? = nil,
         spi: SkyLightSPI = .shared
     ) throws {
         try deliver(to: target, spi: spi) {
-            try InputSimulation.typeText(text, pid: target.pid)
+            try InputSimulation.typeText(text, pid: target.pid, expectedFocus: expectedFocus)
         }
     }
 
@@ -163,11 +164,13 @@ enum SkyKeyboardDispatcher {
         }
 
         let start = TimingLog.now()
+        try SDKInputGuard.current?.check()
         let focusContext = try spi.beginSyntheticTargetFocus(
             targetPID: target.pid,
             targetWindowID: target.windowID
         )
-        do {
+        try withFocusCleanup {
+            try SDKInputGuard.current?.check()
             try spi.makeSyntheticTargetWindowKey(focusContext)
             TimingLog.log("sky_key.activate", since: start)
             let keyStart = TimingLog.now()
@@ -179,12 +182,23 @@ enum SkyKeyboardDispatcher {
             if releaseSettle > 0 {
                 Thread.sleep(forTimeInterval: releaseSettle)
             }
-        } catch {
-            try? spi.endSyntheticTargetFocus(focusContext)
-            throw error
+        } release: {
+            try spi.endSyntheticTargetFocus(focusContext)
         }
-        try spi.endSyntheticTargetFocus(focusContext)
         TimingLog.log("sky_key.total", since: start)
+    }
+
+    static func withFocusCleanup(_ body: () throws -> Void, release: () throws -> Void) throws {
+        let outcome = Result { try body() }
+        do { try release() }
+        catch {
+            guard SDKInputGuard.current != nil else {
+                try outcome.get()
+                throw error
+            }
+            throw SDKDomainError("CLEANUP_FAILED", "Synthetic focus restoration could not be confirmed", effect: "possible")
+        }
+        try outcome.get()
     }
 
     private static func waitForKeyWindow(_ target: SkyKeyboardTarget, spi: SkyLightSPI) {

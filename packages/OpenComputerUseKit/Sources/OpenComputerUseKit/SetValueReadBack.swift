@@ -59,24 +59,37 @@ private func normalizedSetValueNumber(_ text: String) -> SetValueNumber? {
     return .init(negative: negative, digits: significant, exponent: adjusted)
 }
 
+struct PartialValueWrite: Error {}
+
 func verifySetValueReadBack(
     requested: String,
     elementIndex: String,
+    original: String? = nil,
     read: () -> CFTypeRef?,
     validate: () throws -> Void,
     now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
     sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
 ) throws {
     let deadline = now() + 0.6
+    var previous: String?
     while true {
         try validate()
-        let matches = setValueMatches(requested: requested, actual: read())
+        let observed = read()
+        let matches = setValueMatches(requested: requested, actual: observed)
         try validate()
         if matches { return }
         let remaining = deadline - now()
+        let text = observed as? String
         guard remaining > 0 else {
+            // Only a stable, literal fragment that differs from the original is partial evidence.
+            if let original, let previous, let text, !text.isEmpty, text.utf8.count < requested.utf8.count,
+               text.utf8.elementsEqual(previous.utf8), !text.utf8.elementsEqual(original.utf8),
+               requested.utf8.starts(with: text.utf8) || requested.utf8.suffix(text.utf8.count).elementsEqual(text.utf8) {
+                throw PartialValueWrite()
+            }
             throw ComputerUseError.message("set_value could not verify the requested value for element \(elementIndex). Read the current value before retrying; the write may have changed the control.")
         }
+        previous = text
         sleep(min(0.05, remaining))
     }
 }

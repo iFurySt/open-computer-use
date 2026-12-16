@@ -146,7 +146,7 @@ func (d *linuxDesktop) Capabilities(ctx context.Context) map[string]sdkruntime.A
 	capture := availability(d.engine.CaptureAvailability(ctx))
 	keyboard := d.keyboardInput(ctx)
 	return map[string]sdkruntime.Availability{
-		"accessibility": available, "screenshot": capture, "windowSelection": available,
+		"accessibility": available, "screenshot": capture,
 		"click": available, "performSecondaryAction": available, "setValue": available, "typeText": available,
 		"scroll": keyboard, "drag": d.pointerInput(ctx), "pressKey": keyboard,
 	}
@@ -199,8 +199,9 @@ func (d *linuxDesktop) ListWindows(ctx context.Context, target sdkruntime.Target
 
 func linuxWindowInfo(appSessionID string, window desktop.Window) sdkruntime.Window {
 	return sdkruntime.Window{
-		ID:    sdkruntime.AppID(appSessionID + "\x00" + window.Ref.Bus + "\x00" + string(window.Ref.Path)),
-		Title: window.Title,
+		ID:             sdkruntime.AppID(appSessionID + "\x00" + window.Ref.Bus + "\x00" + string(window.Ref.Path)),
+		Title:          window.Title,
+		CoordinationID: sdkruntime.AppID(window.Ref.Bus + "\x00" + string(window.Ref.Path)),
 	}
 }
 
@@ -352,6 +353,11 @@ func (d *linuxDesktop) Click(ctx context.Context, target sdkruntime.Target, obse
 // allowGlobalInput; pointer input needs X11 or the wlroots virtual pointer, keys
 // need X11, the wlroots virtual keyboard or the Wayland remoteDesktop permission. Targets are checked before any input is sent.
 func (d *linuxDesktop) Act(ctx context.Context, sdkTarget sdkruntime.Target, observation sdkruntime.Observation, element *sdkruntime.Element, action sdkruntime.Action) error {
+	_, err := d.ActWithDelivery(ctx, sdkTarget, observation, element, action)
+	return err
+}
+
+func (d *linuxDesktop) ActWithDelivery(ctx context.Context, sdkTarget sdkruntime.Target, observation sdkruntime.Observation, element *sdkruntime.Element, action sdkruntime.Action) (string, error) {
 	native := observation.Native.(desktop.Observation)
 	// Chromium and Electron pages take text and keys through the page, which needs no global input.
 	// The page channel was resolved while observing, so nothing is inferred from attempted typing.
@@ -359,18 +365,24 @@ func (d *linuxDesktop) Act(ctx context.Context, sdkTarget sdkruntime.Target, obs
 		if endpoint := d.cdpEndpoint(sdkTarget.Key); endpoint != nil {
 			windows, err := d.engine.Windows(ctx, native.App)
 			if err != nil {
-				return sdkError(err)
+				return "", sdkError(err)
 			}
 			if len(windows) == 1 && uniqueLinuxWindowTitle(windows, native.Window) {
+				if err := sdkruntime.CheckInputGap(ctx); err != nil {
+					return "", err
+				}
 				err := deliverWebInput(ctx, endpoint, action)
 				switch {
 				case err == nil:
-					return nil
+					return "page", nil
 				case errors.Is(err, webcdp.ErrNotDelivered):
-					return sdkruntime.Error("TARGET_UNAVAILABLE", "The page ignored the text; it may have blocked or replaced the input")
+					return "", &sdkruntime.DomainError{Code: "TARGET_UNAVAILABLE", Message: "The page ignored the text", Effect: "possible"}
+				default:
+					return "", &sdkruntime.DomainError{Code: "TARGET_UNAVAILABLE", Message: "Page input outcome unknown", Effect: "possible"}
 				}
 			}
 			d.forgetCdpEndpoint(sdkTarget.Key)
+			return "", sdkruntime.Error("TARGET_UNAVAILABLE", "Page target is no longer unique")
 		}
 	}
 	var node desktop.Node
@@ -382,83 +394,86 @@ func (d *linuxDesktop) Act(ctx context.Context, sdkTarget sdkruntime.Target, obs
 		if err := d.requireGlobalInput(action, availability); err != nil {
 			return err
 		}
-		return d.validateDisplayWindow(ctx, native)
+		if err := d.validateDisplayWindow(ctx, native); err != nil {
+			return err
+		}
+		return sdkruntime.CheckInputGap(ctx)
 	}
 	switch action.Type {
 	case "click":
 		click, semantic := desktop.ClickAction(node.Actions)
 		if element != nil && semantic && action.Button == "left" && action.Count == 1 {
-			return sdkError(d.engine.DoAction(ctx, native.Window, node, click))
+			return "accessibility", sdkError(d.engine.DoAction(ctx, native.Window, node, click))
 		}
 		if err := requireWindowInput(d.pointerInput(ctx)); err != nil {
-			return err
+			return "", err
 		}
 		button := map[string]byte{"left": 1, "middle": 2, "right": 3}[action.Button]
 		if element == nil {
 			point, err := d.windowPoint(ctx, target, sdkruntime.Point{X: *action.X, Y: *action.Y})
 			if err != nil {
-				return err
+				return "", err
 			}
-			return sdkError(d.engine.PointerClick(ctx, target, point, button, action.Count))
+			return "global", sdkError(d.engine.PointerClick(ctx, target, point, button, action.Count))
 		}
 		if node.Extents == nil {
-			return sdkruntime.Error("UNSUPPORTED_CAPABILITY", "Element has no bounds for a pointer click")
+			return "", sdkruntime.Error("UNSUPPORTED_CAPABILITY", "Element has no bounds for a pointer click")
 		}
 		current, err := d.engine.Revalidate(ctx, native.Window, node)
 		if err != nil {
-			return sdkError(err)
+			return "", sdkError(err)
 		}
 		center, err := d.engine.ElementCenter(ctx, target, current)
 		if err != nil {
-			return sdkError(err)
+			return "", sdkError(err)
 		}
-		return sdkError(d.engine.PointerClick(ctx, target, center, button, action.Count))
+		return "global", sdkError(d.engine.PointerClick(ctx, target, center, button, action.Count))
 	case "performSecondaryAction":
 		for _, candidate := range node.Actions {
 			if strconv.Itoa(int(candidate.Index)) == action.ActionID {
-				return sdkError(d.engine.DoAction(ctx, native.Window, node, candidate))
+				return "accessibility", sdkError(d.engine.DoAction(ctx, native.Window, node, candidate))
 			}
 		}
-		return sdkruntime.Error("UNSUPPORTED_CAPABILITY", "Element does not expose this secondary action")
+		return "", sdkruntime.Error("UNSUPPORTED_CAPABILITY", "Element does not expose this secondary action")
 	case "setValue":
-		return sdkError(d.engine.SetValue(ctx, native.Window, node, action.Value))
+		return "accessibility", sdkError(d.engine.SetValue(ctx, native.Window, node, action.Value))
 	case "typeText":
 		err := d.engine.TypeText(ctx, native.Window, action.Text)
 		var engineError *desktop.Error
 		if !errors.As(err, &engineError) || engineError.Code != desktop.ErrNoFocusedText {
-			return sdkError(err)
+			return "accessibility", sdkError(err)
 		}
 		if err := requireWindowInput(d.keyboardInput(ctx)); err != nil {
 			var domain *sdkruntime.DomainError
 			errors.As(err, &domain)
-			return sdkruntime.Error(domain.Code, engineError.Message+"; typing without one needs global input: "+domain.Message)
+			return "", sdkruntime.Error(domain.Code, engineError.Message+"; typing without one needs global input: "+domain.Message)
 		}
-		return sdkError(d.engine.TypeKeys(ctx, target, action.Text))
+		return "global", sdkError(d.engine.TypeKeys(ctx, target, action.Text))
 	case "pressKey":
 		if err := requireWindowInput(d.keyboardInput(ctx)); err != nil {
-			return err
+			return "", err
 		}
-		return sdkError(d.engine.PressKey(ctx, target, action.Key))
+		return "global", sdkError(d.engine.PressKey(ctx, target, action.Key))
 	case "scroll":
 		if err := requireWindowInput(d.keyboardInput(ctx)); err != nil {
-			return err
+			return "", err
 		}
-		return sdkError(d.engine.PageScroll(ctx, target, action.Direction, action.Pages))
+		return "global", sdkError(d.engine.PageScroll(ctx, target, action.Direction, action.Pages))
 	case "drag":
 		if err := requireWindowInput(d.pointerInput(ctx)); err != nil {
-			return err
+			return "", err
 		}
 		from, err := d.windowPoint(ctx, target, *action.From)
 		if err != nil {
-			return err
+			return "", err
 		}
 		to, err := d.windowPoint(ctx, target, *action.To)
 		if err != nil {
-			return err
+			return "", err
 		}
-		return sdkError(d.engine.Drag(ctx, target, from, to))
+		return "global", sdkError(d.engine.Drag(ctx, target, from, to))
 	default:
-		return sdkruntime.Error("UNSUPPORTED_CAPABILITY", "Unknown action")
+		return "", sdkruntime.Error("UNSUPPORTED_CAPABILITY", "Unknown action")
 	}
 }
 

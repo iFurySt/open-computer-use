@@ -36,6 +36,10 @@ type Action struct {
 }
 
 // ActionDriver adapts an engine with the complete action surface to session ownership.
+type DeliveryDriver interface {
+	ActWithDelivery(context.Context, Target, Observation, *Element, Action) (string, error)
+}
+
 type ActionDriver interface {
 	Act(context.Context, Target, Observation, *Element, Action) error
 }

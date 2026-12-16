@@ -143,7 +143,7 @@ observations cannot reuse old element references. macOS additionally accepts
 WebP is lossless and `jpegQuality` affects only JPEG. SDK observations use explicit
 options rather than the CLI's user configuration file.
 
-macOS can target a native `windowId`. Keyboard actions accept
+All three runtimes can target a native `windowId`. On macOS keyboard actions accept
 `keyMethod: 'auto' | 'skyKey'`: auto preserves the existing CDP-first routing;
 skyKey explicitly targets background windows. Delivery failures never silently
 switch to global input or replay an uncertain action.
@@ -163,11 +163,50 @@ The optional `configureTask` extension keeps protocol version 2; callers without
 `taskOptions` do not send it. Use matching SDK/native artifacts for new features.
 See [component packaging, configuration and validation boundaries](../../docs/design-docs/upstream-desktop-capabilities.md).
 
+### Waiting for a gap in desktop input
+
+A host can enable this at startup on macOS, Windows and Linux X11 with the
+MIT-SCREEN-SAVER extension. Windows checks activity in the current session.
+Wayland rejects the option even when XWayland is running. Startup fails if
+the runtime cannot confirm support.
+
+```ts
+const computer = await ComputerUse.start({
+  taskOptions: { inputGap: { quietMs: 500, maxWaitMs: 2000 } }
+})
+```
+
+Both values are integer milliseconds. `quietMs` (1–5000) specifies the required
+quiet interval. `maxWaitMs` (0–10000) limits waiting for it. Zero checks
+immediately. The call timeout still applies.
+
+This covers actions, potential launches, permission prompts and observations
+that allow activation or move windows. A waiting request lets background
+reads, cancellation, stop and close proceed. A fresh observation can retire a
+waiting action's snapshot. A second disruptive request fails with
+`TARGET_UNAVAILABLE`. Continuous activity returns `USER_ACTIVE`. A locked macOS
+console or an invalid sample returns `INPUT_ACTIVITY_UNKNOWN`.
+Both activity errors have effect `none`. Recheck authorization and observe
+again before deciding whether to act.
+
+Desktop idle counters may include synthetic events.
+This check cannot identify a user or window and sends no event data to the
+host. It runs before dispatch. For interruption during input, see
+[coordinating private clients](#coordinating-private-clients).
+
 ## Cancellation and failures
 
 Calls accept `signal` and `timeoutMs` (default 30 seconds, except `requestPermissions`, which allows 5 minutes for human interaction). An explicit `timeoutMs` overrides either default. Cancellation sends `$/cancelRequest` and waits up to two additional seconds for the original request's terminal response, or 15 seconds when Locked Use or a virtual display is explicitly enabled for the task. A confirmed completed action can win a cancellation race and is returned as completed. If cancellation cannot be confirmed, the client becomes unusable and starts closing.
 
-`ComputerUseError` includes `code`, `effect` (`none`, `possible`, `applied`) and, when relevant, `cleanup`. An action that completed but whose subsequent observation failed returns `status: 'completed'` with `observation.status: 'unavailable'`. Neither that result nor an uncertain error causes automatic retry. Unconfirmed app cleanup returns `CLEANUP_FAILED` with `cleanup: unconfirmed`, disables further calls and closes the connection. A native action with an uncertain outcome disables further desktop operations in that session; close it before starting a new task.
+`ComputerUseError` includes `code`, `effect` (`none`, `possible`, `applied`) and, when relevant, `cleanup`. An action that completed but whose subsequent observation failed returns `status: 'completed'` with `observation.status: 'unavailable'`. Neither that result nor an uncertain error causes automatic retry. Unconfirmed app cleanup returns `CLEANUP_FAILED` with `cleanup: unconfirmed`, disables further calls and closes the connection. Outside a confirmed app stop, an uncertain native action can disable desktop operations in that session. Close it before starting a new task.
+
+On macOS, stopping an app session interrupts ongoing event sequences at the
+next input check. The runtime posts matching releases for held inputs before
+acknowledging the stop. A cancelled action can report `effect: 'possible'`
+even after releases. A successful app stop retires that context and leaves
+other apps available. A request abort during input can disable the whole
+desktop session. If the runtime explicitly reports `CLEANUP_FAILED`, that
+error takes precedence over a concurrent abort or timeout.
 
 Normal shutdown confirms both the session ID and `cleanup: 'complete'`, then requires exit code 0. Failed cleanup force-terminates the directly owned process, rejects `close()` with `CLEANUP_FAILED`, and reports `cleanup: 'unconfirmed'`. Killing a proxy cannot prove that a native helper released its resources. The native implementation must enforce owner-disconnect cleanup.
 
@@ -289,3 +328,330 @@ X11/Xwayland window icon, then try its lowercase executable name in the installe
 GTK icon theme. These identities do not resolve an installed launch target.
 Native Wayland applications need a matching desktop entry or theme icon; unreadable
 executables and applications with no icon remain unavailable.
+
+## Window-bound controls (unreleased)
+
+Check for the `getWindowInventory` capability before enumerating an active
+application session. An absent or unsupported capability means the host must
+avoid this workflow. The call reads up to 100 top-level windows without
+bringing one forward or consuming an observation. The reported `complete`
+flag covers only that enumeration. It can be false if a window was unreadable,
+the window count changed or the budget expired. Titles may repeat. Select a native ID from an independently identified
+window. Never assume the first window or a title alone is the target.
+On Windows and Linux, window IDs are private to an app session. A separate
+`coordinationId` lets cooperating clients correlate the same native window.
+Only use `windowId` from the current session to address a window. Linux
+refuses display operations when PID and title leave the window ambiguous.
+The macOS runtime binds up to 1,024 distinct IDs per app session. If a
+previously observed ID refers to a different AX window, the session retires
+that ID and reports incomplete enumeration. After stopping the old session,
+select the window again in a newly authorized session.
+
+```ts
+import { createLocator, type ComputerUseClient } from '@cherrystudio/computer-use'
+
+async function editSearch(
+  client: ComputerUseClient, appSessionId: string, windowId: string, value: string, signal: AbortSignal
+) {
+  const inventory = await client.getWindowInventory({ appSessionId }, { signal })
+  if (!inventory.windows.some(window => window.id === windowId)) throw new Error('Window unavailable')
+  const field = createLocator(client, { appSessionId, windowId }, {
+    role: 'AXTextField', action: 'setValue',
+    hasDescendant: { role: 'AXButton', name: '搜索' }
+  })
+  const receipt = await field.act({ type: 'setValue', value }, { signal })
+  // A field readback alone cannot prove that a search was submitted.
+  return receipt
+}
+```
+
+- `createLocator` pins a selector to one window. Each new lookup takes an AX-only
+  observation with activation disabled. On all three platforms, `queryControls` filters the
+  bounded tree inside the runtime. It transmits only matching records and
+  coverage information. A runtime with explicit window support but without
+  this extension can still use SDK-side filtering for a fresh lookup.
+  Permission failures, cancellation and stale cursors propagate to the caller.
+  Native queries accept `maxTreeNodes` up to 5000, `maxTreeDepth` up to 256
+  and the observation's `textLimit`. The Go drivers cap traversal at 128 levels. Direct `query` is macOS only.
+- `find({ limit })` returns up to 20 matches by default (maximum 100), the
+  snapshot ID, total observed match count, inspected count and incomplete
+  reasons. Filters use exact equality and combine with AND. `hasAncestor`
+  and `hasDescendant` each accept one non-nested control filter. The scope is
+  the returned AX tree, which may omit off-screen or virtualized data.
+- Continue with `find({ limit, cursor: page.nextCursor })` only when a cursor
+  exists. Keep the same locator and limit. A continuation reads retained
+  records from one observation. New observations, actions, a stopped session
+  or a closed window invalidate the cursor. A non-empty `incomplete` means
+  that even the last page cannot establish absence or uniqueness.
+- `act` requires a complete, unambiguous match and an advertised element
+  action (`click`, `setValue`, `selectText` or `performSecondaryAction`).
+  It issues at most one write, preserves the normal action receipt and adds
+  `assessment.outcome`. Only a fresh, unambiguous, same-window `setValue`
+  readback can be `confirmed`. Other outcomes are `unverifiable`. A changed
+  window suppresses the unrelated observation while retaining completion.
+- `verify({ exists: false })` or `verify({ value })` samples once.
+  `waitFor({ value }, { signal, timeoutMs: 3000, intervalMs: 100, stableSamples: 2, maxSamples: 30 })`
+  polls without writing. Two successive successes are required by default.
+  A stable mismatch at the sample limit yields `unsatisfied`. Ambiguity,
+  missing evidence, a deadline without confirmation or unstable samples
+  yield `unknown`. Cancellation and permission failures propagate as errors.
+  Each operation shares one deadline across its reads and dispatch. Pass a
+  signal tied to host revocation and stop. Retain the receipt before making
+  independent checks of the application's actual result.
+
+For direct native reads, call
+`client.queryControls({ appSessionId, windowId, selector, limit, cursor })`.
+Omit `cursor` for the first page. It returns the same fields as `find` plus
+the owning app session and window. Each page carries at most 64 KiB of JSON
+match data and one snapshot retains at most 1 MiB of matches. An oversized
+record or an exhausted retention budget adds `bytes` to `incomplete`.
+A smaller page alone does not mark the tree incomplete. Recheck authorization
+before requesting each page. Never forward an entire page to a model by default.
+
+### Verifying application state
+
+A successful edit can leave the old results visible. Use an independent
+application marker when one is available. In this example the application
+exposes its active filter and loading state as separate controls.
+
+```ts
+import { createLocator, waitForWindow, type ComputerUseClient, type WindowTarget } from '@cherrystudio/computer-use'
+
+async function applyFilter(client: ComputerUseClient, target: WindowTarget, value: string, signal: AbortSignal) {
+  const apply = createLocator(client, target, { role: 'AXButton', name: 'Apply filter' })
+  const marker = { name: 'Applied filter' }
+  const receipt = await apply.act({ type: 'click' }, {
+    signal, commit: { selector: marker, acceptedValue: value, rejectedValue: 'invalid' }
+  })
+  return receipt
+}
+
+async function checkResults(client: ComputerUseClient, target: WindowTarget, value: string, signal: AbortSignal) {
+  return waitForWindow(client, target, [
+    { selector: { name: 'Applied filter' }, expect: { value } },
+    { selector: { name: 'Results' }, expect: { value: 'ready' } }
+  ], { signal, timeoutMs: 5000 })
+}
+```
+
+Keep the receipt before checking results. Without a marker, `assessment.commit`
+is `unproven`. With `commit`, the SDK uses bounded AX-only window observations
+before and after the single action. Select a separate, uniquely identifiable
+control without filtering on its value. A change to the declared accepted or
+rejected value yields `committed` or `not_committed`. An unchanged marker,
+missing control, ambiguous match, partial observation or unavailable readback
+leaves the commit unproven. The host decides which marker is meaningful for the
+application. Never repeat a write solely because confirmation was missing.
+
+`verifyWindow` checks 1–16 conditions once. `waitForWindow` accepts the same
+conditions and the locator's polling options. Each sample evaluates every
+condition on **one** bounded AX tree without a screenshot or activation.
+A result based on a sample includes its `snapshotId`. A repeated snapshot
+cannot confirm stability. At the sample limit, differing counterexamples
+produce `unknown`. The checks never submit input or page a virtual list.
+
+### Delivery and partial input
+
+Locators request delivery information automatically. For direct actions use
+`client.act(action, { includeDelivery: true })` or
+`client.perform(action, { includeDelivery: true })`. The SDK negotiates
+`actionDelivery` before the first such action. A runtime without this extension
+receives one ordinary action and the optional `delivery` field stays absent.
+Await an action before issuing another observation of the same window.
+
+Windows reports `accessibility` for UI Automation, `appPost` for window messages
+and `page` for CDP. Linux reports `accessibility` for AT-SPI, `global` for shared
+pointer or keyboard input and `page` for CDP.
+On macOS the final channel can be `accessibility`, `appPost` (targeted events),
+`global`, `skyKey`, `page` (CDP), or `fixture`. A global pointer event requires
+both `allowGlobalInput: true` on that action and the process setting
+`OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1`. A delivery receipt
+cannot establish application acceptance or unchanged foreground focus.
+
+For extended `setValue`, a changed field that settles on a strict prefix or
+suffix can throw `PARTIAL_INPUT` with `effect: 'possible'`. Stop and retain
+the error. Never append or resend the missing text automatically.
+
+After keyboard input, use a field locator to verify the expected replacement.
+Supply the original text and its half-open UTF-16 selection from the authorized
+pre-edit observation. The following check is read-only.
+
+```ts
+const check = await field.waitFor({
+  edit: { before: 'hello world', start: 6, end: 11, text: '跨Space🙂' }
+}, { signal, intervalMs: 100, maxSamples: 10 })
+```
+
+A complete replacement satisfies the check. A stable changed prefix or suffix
+within unchanged surrounding text yields `unsatisfied` with `partial_input`.
+Other changes yield `mismatch`. Unstable or insufficient observations yield
+`unknown`. Use `verify` for a single sample. The verification result excludes
+the old and new field contents. None of these checks identify who changed a field.
+
+### Incremental AX observations
+
+Keep one observer per authorized window and set of tree limits. Read serially.
+The observer retains one complete frame. A read without `since` always returns
+a full view. Use the latest unmodified view to apply a delta.
+
+```ts
+import { applyAXDelta, createAXObserver, type ComputerUseClient, type WindowTarget } from '@cherrystudio/computer-use'
+
+async function refresh(client: ComputerUseClient, target: WindowTarget, signal: AbortSignal) {
+  const observer = createAXObserver(client, target)
+  const first = await observer.read({ signal })
+  if (first.kind !== 'full' || first.incomplete.length) return first
+  const next = await observer.read({ since: first.revision, signal })
+  return next.kind === 'delta' ? applyAXDelta(first, next) : next
+}
+```
+
+- `snapshotId` changes with each observation. An unchanged frame can retain
+  its `revision`. Other observations, including verification, still invalidate
+  native action references but leave the observer's comparison frame alone.
+  Use a locator to resolve a control again before writing.
+- Element IDs identify slots within a snapshot. The same ID can describe a
+  different control on the next read. Deltas carry removals, indexed additions,
+  complete updated records and final positions for reordered, reparented or
+  resized controls. Geometry-only moves carry just the new bounds, index and ID.
+  `focusedElementId` is the new focus ID or `null` when
+  unknown. A revision covers only the observed elements, their order and focus.
+- Full results explain the fallback in `reason`. A missing or incompatible
+  revision yields `baseline_missing`. A delta at least as large as the full
+  result yields `delta_too_large`. An `incomplete` result lists coverage gaps
+  and clears the baseline. Never infer absence from a partial observation.
+  The observer limits the serialized element array to 1 MiB and 5,000 nodes.
+- The SDK computes deltas locally. It negotiates `compactAX` for stable tree slots
+  and no duplicate outline. Only macOS currently reports AX focus. The runtime
+  still reads a bounded AX tree. Older runtimes use `getAppState` with the
+  explicit window and no screenshot. Unsupported window targeting fails.
+  Drop the observer and its views when releasing the session.
+
+### Conditional locator actions
+
+Use `ifRevision` when a write depends on the window state you reviewed.
+Pass the original observer and its latest complete revision. Use the same SDK
+client, app session, window and tree limits for both the observer and locator.
+
+```ts
+import { createAXObserver, createLocator, type ComputerUseClient, type WindowTarget } from '@cherrystudio/computer-use'
+
+async function edit(client: ComputerUseClient, target: WindowTarget, signal: AbortSignal) {
+  const observer = createAXObserver(client, target)
+  const view = await observer.read({ signal })
+  if (view.kind !== 'full' || view.incomplete.length) return view
+  const field = createLocator(client, target, { role: 'AXTextField', name: 'Search' })
+  return field.act({ type: 'setValue', value: 'sample' }, {
+    signal, ifRevision: { observer, revision: view.revision }
+  })
+}
+```
+
+The SDK privately rereads the bounded AX tree and compares all elements,
+their order and the reported focus. It resolves the target and any commit
+marker on that same fresh snapshot. A stale baseline, changed content or
+incomplete comparison fails before input with `STALE_SNAPSHOT` and effect
+`none`. Permission errors and cancellation propagate. Use
+`observer.read({ since: view.revision })` to inspect changes before deciding
+what to do next. The private check leaves the public delta baseline intact.
+
+The comparison covers observed state only. Unknown focus can remain unknown,
+and changes between the final read and native dispatch are still possible.
+The runtime rechecks the target. A revision grants no permission and cannot
+be used as a raw action's snapshot ID.
+
+### Consecutive input
+
+Await each `perform` and save its receipt before authorizing the next step.
+Pass the remaining time and cancellation signal each time. After a selection,
+macOS binds subsequent keyboard input to the selected AX control when known.
+If the focused control changes or becomes unreadable, obtain a fresh observation
+and review the new target. An explicit observation retires the previous keyboard
+target. Stop dependent writes on error and keep all earlier receipts.
+A `possible` effect can include a partial write. Never replay the sequence.
+
+For macOS text events sent to a process, including `skyKey`, the runtime
+rechecks a known focused control before each text chunk. A mismatch before
+the action yields `STALE_SNAPSHOT` with effect `none`. When detected during
+input the effect is `possible`. A focus check cannot recall queued events
+or detect a change between the check and the post. Page-level text insertion
+is a single operation.
+
+### Observing pointer activity in a macOS app
+
+Use `ComputerUse.start({ taskOptions: { pointerActivity: true } })` when the
+host has permission to observe the controlled apps. This requires a matching
+macOS runtime with Accessibility and Input Monitoring access. The SDK never
+prompts for these permissions on startup. Omit the option to disable tracking.
+You can combine it with [input gaps](#waiting-for-a-gap-in-desktop-input).
+
+After the first successful observation of a window, the runtime can detect
+mouse button presses and scroll events routed to that process with a usable
+window ID. It ignores its own process and never subscribes to keys or mouse
+movement. Another program can generate these events. Missing window IDs,
+including those on some scroll events, cannot be attributed.
+
+- Check `getWindowActivity` on the [coordinated client](#coordinating-private-clients)
+  or inspect `pointerActivity` on the matching `getWindowInventory` entry. Recheck
+  authorization first. A fresh observation clears the pending interval.
+- Matching activity invalidates native actions, retained keyboard targets,
+  query continuations and conditional AX actions even without a notice poll.
+  Input already in progress can stop with a possible effect. Inspect the
+  resulting state before deciding on further input.
+- If tracking is interrupted, restore permission and open a new app session
+  with fresh authorization. Stopping the app session or closing the task
+  removes the process listener. No global listener is installed.
+
+### Coordinating private clients
+
+Create one coordinator per desktop in the trusted host process. Attach each
+private SDK client once and use the returned client for all operations,
+including locator and AX observer calls. Close each client when its task ends.
+Attaching requires window enumeration and accessibility access. Windows and
+Linux require the shared identity on each observed window. Native per-window
+pointer notices remain specific to macOS.
+Observe through the coordinated client before acting, even if the original
+client already held a snapshot.
+
+```ts
+import { createDesktopCoordinator, type ComputerUseClient } from '@cherrystudio/computer-use'
+
+const desktop = createDesktopCoordinator()
+
+async function bind(raw: ComputerUseClient, appSessionId: string, windowId: string) {
+  const client = await desktop.attach(raw)
+  const target = { appSessionId, windowId }
+  await client.getAppState({ ...target, activation: 'never', includeScreenshot: false })
+  return {
+    client,
+    // Recheck the user's current grant before calling either host hook.
+    activity: () => client.getWindowActivity(target),
+    onAttributedExternalInput: () => desktop.reportExternalInput(client, target)
+  }
+}
+```
+
+- A completed action in another attached client targeting the same app
+  process and window produces `otherController`. The initiating client is
+  excluded. A possible effect or mixed sources produce `unknown`.
+- Only a trusted host adapter with independent evidence of external input
+  should call `reportExternalInput`. Exclude the host's own dispatches. This
+  hook interrupts matching in-flight input. It accepts no key contents.
+  The coordinator installs no OS input listener.
+- Activity queries recheck window ownership through `getWindowInventory`. A notice
+  contains `status: 'observed'`, `windowId`, `source` and the reporting
+  interval `fromMs` to `toMs` in Unix milliseconds. No notice returns
+  `status: 'unknown'`. Never infer user inactivity from that response.
+- Reading a notice preserves it. A new successful observation of the window
+  clears it. Old action references, cursor continuations and AX revision
+  guards still expire even when the contents are identical. Re-read the
+  window after activity. A changed observation in progress can also fail.
+- Concurrent actions, window activation or placement, potential launches
+  and permission prompts return `TARGET_UNAVAILABLE` before dispatch while
+  another such request or cleanup is running. Background reads and stop
+  remain available. Unconfirmed cleanup disables further disruptive work
+  in the group. The coordinator never queues or retries writes.
+
+The host still controls grants, approval ordering, task ownership and user stop
+decisions. Independent processes, groups and calls through the original raw
+client are outside this coordination boundary.

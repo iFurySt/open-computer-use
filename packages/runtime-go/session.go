@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 )
 
@@ -104,8 +105,22 @@ func (config Config) execute(job work) response {
 	if job.ctx.Err() != nil {
 		return failure(id, "CANCELLED", "Request cancelled before execution")
 	}
+	var discovery struct {
+		Extensions []string `json:"extensions"`
+	}
 	switch job.Method {
-	case "getCapabilities", "getPermissionStatus":
+	case "getCapabilities":
+		if decodeObject(job.Params, &discovery) != nil || (discovery.Extensions != nil && len(discovery.Extensions) == 0) {
+			return failure(id, "INVALID_ARGUMENT", "Invalid capability parameters")
+		}
+		seen := map[string]bool{}
+		for _, name := range discovery.Extensions {
+			if seen[name] || (name != "getWindowInventory" && name != "queryControls" && name != "actionDelivery" && name != "compactAX" && name != "inputGap" && name != "pointerActivity") {
+				return failure(id, "INVALID_ARGUMENT", "Unknown or duplicate capability extension")
+			}
+			seen[name] = true
+		}
+	case "getPermissionStatus":
 		if decodeObject(job.Params, &struct{}{}) != nil {
 			return failure(id, "INVALID_ARGUMENT", "Expected empty parameters")
 		}
@@ -120,9 +135,17 @@ func (config Config) execute(job work) response {
 		available := map[string]Availability{}
 		if desktop, ok := config.Backend.(*Desktop); ok {
 			available = desktop.Capabilities(job.ctx)
+			if slices.Contains(discovery.Extensions, "getWindowInventory") {
+				desktop.sharedWindowIDs = true
+			}
+			if slices.Contains(discovery.Extensions, "inputGap") {
+				available["inputGap"] = desktop.inputGapSupport(job.ctx)
+			}
 		}
-		capabilities := make([]any, 0, 9)
-		for _, name := range []string{"accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "virtualDisplay", "lockedUse", "backgroundKeyboard", "windowSelection"} {
+		names := []string{"accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "virtualDisplay", "lockedUse", "backgroundKeyboard", "windowSelection"}
+		names = append(names, discovery.Extensions...)
+		capabilities := make([]any, 0, len(names))
+		for _, name := range names {
 			availability, exists := available[name]
 			if !exists {
 				availability = Availability{Status: "unsupported", Reason: &Reason{"UNSUPPORTED_CAPABILITY", "Capability is not connected to SDK protocol"}}
@@ -186,16 +209,7 @@ func Serve(input io.ReadCloser, output io.WriteCloser, config Config) error {
 	}()
 	jobs := make(chan work, queueLimit)
 	results := make(chan response, queueLimit)
-	go func() {
-		for job := range jobs {
-			result := config.execute(job)
-			select {
-			case results <- result:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
+	go config.runWorker(ctx, jobs, results)
 	defer close(jobs)
 	out := make(chan response, 2*queueLimit)
 	writeErr := make(chan error, 1)

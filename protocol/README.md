@@ -17,7 +17,8 @@ The native server must own a private control connection and its helper resources
 | Method | Params definition | Result definition |
 | --- | --- | --- |
 | `initialize` | `InitializeInput` | `InitializeResult` |
-| `getCapabilities` | empty object | `Capabilities` |
+| `configureTask` | `TaskOptions` | `TaskOptionsResult` |
+| `getCapabilities` | `CapabilityRequest` | `Capabilities` |
 | `getPermissionStatus` | empty object | `PermissionStatus` |
 | `requestPermissions` | `PermissionRequest` | `PermissionStatus` |
 | `listApps` | empty object | `AppList` |
@@ -27,10 +28,111 @@ The native server must own a private control connection and its helper resources
 | `listAppSessions` | empty object | `AppSessionList` |
 | `stopAppSession` | `AppSessionInput` | `StopAppSessionResult` |
 | `listWindows` | `AppSessionInput` | `WindowList` |
+| `getWindowInventory` | `AppSessionInput` | `WindowInventory` |
+| `query` | `QueryInput` | `QueryResult` |
+| `queryControls` | `ControlQueryInput` | `ControlPage` |
 | `getAppState` | `ObserveInput` | `Snapshot` |
+| `getAXState` | restricted `ObserveInput` | `Snapshot` |
 | `act` | `Action` | `ActionResult` |
 | `perform` | `Action` | `PerformResult` |
+| `actWithDelivery` | `Action` | `ActionDeliveryResult` |
+| `performWithDelivery` | `Action` | `PerformDeliveryResult` |
 | `shutdown` | object containing the session ID | `ShutdownResult` |
+
+The empty v2 capability request retains the legacy capability names. Clients
+can request any nonempty subset of `["getWindowInventory", "queryControls", "actionDelivery", "compactAX", "inputGap", "pointerActivity"]`
+in `extensions`. The SDK tries all six, drops the last extension on each
+compatible discovery failure and finally tries the empty legacy request. Only an `INVALID_ARGUMENT` error with effect `none` allows
+another discovery request within the original deadline. No input is retried.
+
+The optional `inputGap` extension accepts `configureTask` with
+`inputGap: { quietMs, maxWaitMs }` before opening any app session. The SDK
+requires affirmative discovery before configuring the guard. Windows uses GetLastInputInfo in the current session. Linux uses the X11
+screen saver extension and rejects Wayland, including XWayland. Without the option, the
+runtime does not sample desktop input.
+
+The runtime parks at most one disruptive request per connection before
+acquiring desktop resources. It checks activity again before dispatch and
+returns `USER_ACTIVE` or `INPUT_ACTIVITY_UNKNOWN` with effect `none` if the
+check fails. Cancellation and stop retire parked work. Background reads can
+complete first and supersede a parked snapshot. No event contents, timestamps
+or window activity notices are produced by this check. See the
+[SDK limits and guarded operations](../packages/sdk/README.md#waiting-for-a-gap-in-desktop-input).
+
+The macOS `pointerActivity` extension is enabled only by setting
+`pointerActivity: true` in `configureTask`. Check discovery first. Missing
+Accessibility or Input Monitoring access returns `PERMISSION_REQUIRED`.
+Windows and Linux report unsupported. The runtime observes button-down and
+scroll events only for a controlled process, discarding events without a
+matching observed window. `getWindowInventory` may include `pointerActivity` with
+`source` (`externalInput` or `unknown`), `fromMs` and `toMs` in Unix milliseconds.
+It does not consume the notice. Fresh observations supersede that window's
+notice. Snapshots carry an opaque `pointerRevision` so a conditional write
+can detect activity even after a fresh read of identical content. An interrupted
+tap requires a new app session. See [pointer activity](../packages/sdk/README.md#observing-pointer-activity-in-a-macos-app).
+
+The `compactAX` extension enables `getAXState`. It requires an
+explicit window, AX enabled, screenshots disabled, no activation and no
+window placement changes. Maximum tree limits are 5,000 nodes and 256 levels.
+The response omits `tree.text` and may include `tree.focusedElementId` when a
+unique nonsynthetic element matches the observed window's AX focus. Absence
+means unknown. A hidden web area reported by the snapshot builder makes the
+compact tree unavailable. The same native session, cancellation, ownership and
+snapshot replacement rules apply as for `getAppState`. Windows and Linux return stable tree slots without focus information. [Revision comparison and replay](../packages/sdk/README.md#incremental-ax-observations)
+run in the SDK. The SDK checks
+[conditional locator actions](../packages/sdk/README.md#conditional-locator-actions)
+against a fresh frame. The wire action uses that frame's snapshot ID and
+element ID. The observer revision stays local to the SDK.
+
+The `actionDelivery` extension exposes two opt-in methods. They wrap
+the usual result in `{ appSessionId, delivery, result }`. Legacy action shapes
+stay closed. The delivery field reports the final channel of a completed action.
+It survives failed post-action observation. Windows reports UIA, targeted messages or page input. Linux reports AT-SPI,
+global input or page input. The SDK validates the session on the wrapper and on
+any nested snapshot or performance receipt. Failed actions are never replayed
+through a legacy method.
+
+On macOS, for a nonsecure AX text value, the extended methods can report `PARTIAL_INPUT`
+with effect `possible` after a single `setValue` write. The original value must
+be known, the last two readbacks must agree on a changed, nonempty strict prefix
+or suffix, and full verification must have timed out. This error discloses no
+field contents. The existing uncertain-effect stop applies. A keyboard receipt
+alone cannot verify text. See [explicit edit verification](../packages/sdk/README.md#delivery-and-partial-input).
+
+`queryControls` takes an explicit window and an exact selector. The
+first call filters a bounded AX-only snapshot. `inspected` counts the rendered
+records scanned and `matchCount` counts matches across the observed tree
+before result paging. Both counts can understate the application's data.
+`matches` contains only the requested page. The native runtime allows an
+element action on that snapshot only for the unique match in a complete
+observation. A follow-up observation from `act` keeps its usual shape.
+
+A single-use `nextCursor` carries the snapshot ID and an opaque token. Echo
+it as `cursor` with the same scope, selector and budgets. The runtime checks
+the active session, access and window identity again. It returns the next
+retained records or `STALE_SNAPSHOT`, without refreshing the AX tree.
+The 64 KiB match-array and 1 MiB retention limits are independent of node,
+depth, text and result-count limits. The `bytes` reason signals lost records.
+Go drivers cap tree depth at 128 and report any depth truncation.
+
+The original `listWindows` returns an array. The optional `getWindowInventory`
+extension adds enumeration coverage and ownership. On Windows and Linux,
+requesting this extension also enables the shared window identity in ordinary
+observations and action readbacks on this private connection.
+
+On macOS, `getWindowInventory` reads up to 100 entries from the controlled process's
+AXWindows attribute. It returns `appSessionId`, `windows` and `complete` without
+changing the active snapshot. A macOS app session retains the first AX window
+identity for up to 1024 different window IDs. A reused ID with a different AX
+identity is retired for that session. Enumeration skips it and reports
+`complete: false`. A new session requires fresh window selection. A stopped
+session releases the bindings. Windows binds the process lifetime and HWND. Linux binds the AT-SPI bus and
+object path. Both hash these keys with the application session for addressing.
+The separate `coordinationId` on windows and control pages omits the session
+so private clients can compare identities. It grants no control rights. A matching session and window are required for
+responses to `getAppState` and `query` with an explicit `windowId`. An ownership
+mismatch closes the client. The [locator API](../packages/sdk/README.md#window-bound-controls-unreleased)
+combines existing observations and actions in the SDK.
 
 All servers implement lifecycle and app-session methods. macOS and Windows expose all seven engine actions; Linux supports semantic `click` (one left click on an element), `performSecondaryAction`, `setValue` (numbers through Value with range checks, text through EditableText, both read back) and `typeText` into the window's single focused editable field, replacing its selection. On X11, Linux also performs pointer, multiple and non-left clicks, `drag`, `pressKey`, `scroll` (page keys) and `typeText` without a focused field through XTEST, but only with `allowGlobalInput: true` (otherwise `PERMISSION_REQUIRED`). Keys require the observed X window to hold keyboard focus and pointer input requires that window under the point; coordinates are relative to that window and points outside it are rejected. A task-private guard process releases this runtime's held keys and buttons if it exits abnormally. On Wayland, `pressKey`, `scroll` and `typeText` without a focused field need `allowGlobalInput: true`. Compositors with the wlroots virtual keyboard (Sway, Hyprland) need no permission and can type any character; before each key the compositor's IPC must report the target's PID and observed title as the focused window, or, without known IPC, the window must be active over AT-SPI. On GNOME, the Cherry Computer Use Shell extension (`open-computer-use install-gnome-extension`, then log in again) serves window location, per-window capture (covered windows included), pointer and keyboard input after `requestPermissions({ ids: ['gnomeShell'] })` shows the Shell's dialog: clicks and drags are pressed only after the extension finds the target at the point in the same call, keys and text only while the target is the focus window, and text reaches text-input clients as any Unicode. Element points start at the window's client surface (including client-side shadows). On KDE Plasma 6, `open-computer-use install-kde-integration` authorizes the helper for KWin's `ScreenShot2` and `fake_input` through a `.desktop` file, without a new login: KWin scripts locate windows, covered windows are captured, clicks and drags are pressed only once the cursor is at the point and the target is the topmost window there (panels and notifications included), and keys and text go only to the active target; text the keyboard layout lacks is refused before sending. Without these integrations, GNOME and KDE use the RemoteDesktop portal and libei after `requestPermissions({ ids: ['remoteDesktop'] })`, which shows the system dialog; the observed window must be active over AT-SPI before each key and characters the keyboard layout lacks are refused before sending. On Sway and Hyprland, pointer clicks and `drag` use the wlroots virtual pointer with the same `allowGlobalInput` gate: the target window must be visible and contain the point (coordinates are relative to its logical rectangle from the compositor's IPC), the pointer moves first, and buttons are pressed only after the compositor reports the target as the focused window (focus follows the mouse); otherwise the action is refused with effect `none`. Surfaces that never take focus, such as panels and notifications, cannot be detected this way. Screenshots of native Wayland windows come from the compositor on Sway (screen copy of the window's region, refused while floating windows overlap it) and Hyprland (toplevel export), scaled to the window's logical size so screenshot coordinates match pointer coordinates. Other Wayland compositors, and GNOME without the extension, report pointer input and capture as unsupported or unavailable. `getPermissionStatus` reports `gnomeShell` on GNOME (`unavailable` with `systemSettings` until the extension runs, then `notDetermined`, `granted` or `denied`), `kdeIntegration` on KDE (`granted` once installed, otherwise `unavailable` with `systemSettings`; requesting it shows nothing) and `remoteDesktop` only in portal sessions; a declined dialog is reported as `denied`. Availability reflects platform dependencies and permissions. Windows supports window-relative coordinate clicks, multiple/right/middle clicks, directed drag/scroll/key/text input and UIA value/secondary actions. It revalidates the observed window bounds and native element identity before execution. Windows uses the shared PowerShell tree renderer and action dispatcher while retaining window-specific capture; it does not substitute a screen-region image for a background window. macOS and Linux Wayland implement explicit `requestPermissions`; Windows and Linux X11 do not. macOS queries accessibility and screen-capture preflight without prompting, reporting `unknown` when not granted. Windows and Linux X11 return an empty permission list because they have no OS permission flow, not because host authorization is implied. `listApps` only lists applications whose accessibility identity can be read; Linux reports each registered application it could not read on stderr and fails with `TARGET_UNAVAILABLE` when none could be read, so an unreadable desktop is never reported as an empty one. Linux X11 capture accepts both plain depth-24 windows and the ARGB depth-32 windows that compositing clients map.
 
@@ -88,6 +190,17 @@ A one-second cleanup deadline produces `CLEANUP_FAILED` and leaves the context
 stopping if native work has not settled. The runtime disables desktop operations;
 the SDK reports `cleanup: unconfirmed` and closes the connection. Completion may
 win cancellation, and an already dispatched semantic action is never rolled back.
+macOS rechecks cancellation and Accessibility access at input checkpoints,
+including window activation, each process-directed text chunk, chord press
+and drag step.
+It also checks a known AX focus before each text chunk. Lost focus during
+dispatch returns `STALE_SNAPSHOT` with effect `possible`. Each pressed key
+or button owns a prepared release on its original channel. Cancellation
+does not suppress releases or synthetic focus restoration. Posting a release
+does not prove that the application consumed it. Failed synthetic focus
+restoration takes precedence over cancellation or timeout and prevents
+successful stop and shutdown acknowledgements.
+
 Windows directed input is released before acknowledgement; an interrupted partial
 action retains an uncertain effect and is never automatically replayed.
 
@@ -96,6 +209,15 @@ Tray controls and the user-stop latch belong to the Cherry host and are still
 pending. An app disappearing from `listApps()` retires its contexts; execution also
 revalidates native process/window/element identity. Continuous window/exit tracking
 is part of the later overlay integration.
+
+### In-process coordination
+
+The [optional SDK coordinator](../packages/sdk/README.md#coordinating-private-clients)
+uses application identities, shared window identities, `getWindowInventory` and
+request cancellation. Each runtime keeps its private session. The host links
+only clients on one desktop. Peer reports stay in the host process.
+The coordinator merges explicit native pointer reports for the same window
+and marks mixed sources unknown. Attaching alone installs no listener.
 
 ## Cancellation, errors and shutdown
 
@@ -137,9 +259,17 @@ This opt-in test defaults to `dist/Cherry Computer Use.app`; override
 `COMPUTER_USE_RUNTIME_PATH` to test another complete bundle. It compiles an isolated
 AppKit fixture, checks permissions inside the task's app agent, captures and decodes
 three image formats with a size limit, queries and selects text, types Chinese and
-an emoji, and verifies the result through the fixture's own state. App stop and
-runtime close must complete without quitting the target. This does not establish
-cross-Space capture, a specific capture fallback, or Locked Use behavior.
+an emoji, and verifies the selection and text through the fixture's own state.
+Separate fixture processes exercise same-title windows, a closed target, and
+an NSSearchField identified by a child button. The tests change both fields
+between pages and require the original values on continuation. They check that
+ambiguous or incomplete matches cannot authorize writes. A separate submission
+fixture counts clicks and distinguishes field echo, an applied filter, and
+results that finish loading later. A partial-write fixture confirms targeted
+pointer delivery, a single truncated write and refusal of subsequent writes.
+App stop and runtime
+close must leave the target running. Cross-Space capture, a specific capture
+fallback, Locked Use and actual Mail submission need separate verification.
 
 ## Windows engine regression
 
@@ -160,7 +290,7 @@ keyboard assertion; pointer and wheel counters remain on the form.
 
 ## Explicit observation boundary (unreleased)
 
-`perform` returns only a completed receipt with the requested app session ID. It never performs post-action capture. Element and coordinate snapshots are consumed; only keyboard operations can reuse the last target snapshot through `perform`. Explicit re-observation, input failure or app stop clears that retained target. Native validation still runs before every input; macOS also compares focused-window identity and refreshes the focused input element. Existing `act` keeps its observation response.
+`perform` returns only a completed receipt with the requested app session ID. It never performs post-action capture. Element and coordinate snapshots are consumed; only keyboard operations can reuse the last target snapshot through `perform`. Explicit re-observation, input failure or app stop clears that retained target. Native validation still runs before every input; macOS compares focused-window identity and, when known, the focused AX control. A successful `perform` selection or value write binds the next keyboard action to its backing AX element. Clicks can change focus, so macOS samples the resulting control within the target window. For an established AX target, a mismatch or loss of readable focus consumes the target and returns `STALE_SNAPSHOT` with effect `none`. Each real-app input also checks Accessibility access and desktop availability before dispatch. Existing `act` keeps its observation response.
 
 `resolveApp` resolves one application, rejecting ambiguity. macOS uses installed bundles and NSWorkspace background launch; Windows uses AppsFolder/AUMIDs or canonical executables; Linux uses XDG desktop entries, launched through D-Bus activation or their Exec command. Windows/Linux may activate the app according to desktop policy. `resolveAppIdentity` has no launch effect; the host checks its stable identity and passes `expectedIdentity`, which the backend revalidates before dispatch. Launch waits for a matching accessible window. Cancellation or failure after dispatch reports a possible effect, never a guarantee that no app launched. Host authorization remains mandatory before launch and control. Legacy CLI/MCP launch policy is unchanged.
 

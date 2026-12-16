@@ -89,17 +89,44 @@ test(
       await writeFile(
         join(consumer, `consumer.${extension}`),
         `
-import { ComputerUse, ComputerUseError, type ComputerUseClient, type Action, type Snapshot } from '@cherrystudio/computer-use'
+import { ComputerUse, createDesktopCoordinator, type WindowActivity, applyAXDelta, createAXObserver, createLocator, verifyWindow, waitForWindow, ComputerUseError, type ComputerUseClient, type InputDelivery, type Action, type Snapshot } from '@cherrystudio/computer-use'
 const pending: Promise<ComputerUseClient> = ComputerUse.start({}, { signal: new AbortController().signal })
-async function use(client: ComputerUseClient, action: Action) {
+async function use(raw: ComputerUseClient, action: Action) {
+  const group = createDesktopCoordinator()
+  const client = await group.attach(raw)
   const session = await client.openAppSession({ appId: 'app' })
+  const list = await client.getWindowInventory({ appSessionId: session.id })
+  const field = createLocator(client, { appSessionId: session.id, windowId: list.windows[0].id }, { role: 'AXTextField' })
+  const receipt = await field.act({ type: 'setValue', value: 'sample' }, {
+    commit: { selector: { name: 'Active query' }, acceptedValue: 'sample' }
+  })
+  const commit: 'committed' | 'not_committed' | 'unproven' = receipt.assessment.commit
+  const target = { appSessionId: session.id, windowId: list.windows[0].id }
+  await client.getAppState(target)
+  const activity: WindowActivity = await client.getWindowActivity(target)
+  void activity
+  const observer = createAXObserver(client, target)
+  const initial = await observer.read()
+  if (initial.kind === 'full') {
+    await field.act({ type: 'setValue', value: 'checked' }, { ifRevision: { observer, revision: initial.revision } })
+    const update = await observer.read({ since: initial.revision })
+    if (update.kind === 'delta') applyAXDelta(initial, update)
+  }
+  const checks = [{ selector: { name: 'Results' }, expect: { value: 'ready' } }]
+  await verifyWindow(client, target, checks)
+  await waitForWindow(client, target, checks, { maxSamples: 3 })
+  void commit
+  await field.waitFor({ value: 'sample' })
+  // @ts-expect-error Locator actions must target elements, never the shared keyboard.
+  await field.act({ type: 'pressKey', key: 'Return' })
   const snapshot: Snapshot = await client.getAppState({ appSessionId: session.id })
   await client.stopAppSession({ appSessionId: session.id })
   if (snapshot.screenshot.status === 'available') {
     const data: Uint8Array = snapshot.screenshot.image.data
     void data
   }
-  await client.act(action)
+  const delivery: InputDelivery | undefined = (await client.act(action, { includeDelivery: true })).delivery
+  void delivery
   await client.close()
 }
 // @ts-expect-error A click must select an element or provide both coordinates.
@@ -135,11 +162,12 @@ void [pending, use, invalid, ComputerUseError]
       )
       const header =
         format === 'esm'
-          ? "import { ComputerUse, ComputerUseError } from '@cherrystudio/computer-use'"
-          : "const { ComputerUse, ComputerUseError } = require('@cherrystudio/computer-use')"
+          ? "import { ComputerUse, ComputerUseError, createDesktopCoordinator } from '@cherrystudio/computer-use'"
+          : "const { ComputerUse, ComputerUseError, createDesktopCoordinator } = require('@cherrystudio/computer-use')"
       await writeFile(
         entry,
         `${header}\n;(async () => {
+      if (typeof createDesktopCoordinator().attach !== 'function') throw new Error('Missing coordinator')
       try { await ComputerUse.start() } catch (error) {
         if (!(error instanceof ComputerUseError)) throw error
         process.stdout.write(error.code)

@@ -161,6 +161,7 @@ public struct AppSnapshot {
 
     let elements: [Int: ElementRecord]
     var treeTruncation: Set<String> = []
+    var webContentUnavailable = false
     var screenshotNote: String? = nil
     var observation: SnapshotObservationOptions = .defaults
 
@@ -206,7 +207,8 @@ enum SnapshotBuilder {
         observation: SnapshotObservationOptions = .defaults,
         includeScreenshot: Bool? = nil,
         imageConfig: ImageCaptureConfig? = nil,
-        windowID: CGWindowID? = nil
+        windowID: CGWindowID? = nil,
+        validateWindow: ((CGWindowID, AXUIElement) throws -> Void)? = nil
     ) throws -> AppSnapshot {
         var observation = observation
         if let includeScreenshot { observation.includeScreenshot = includeScreenshot }
@@ -237,8 +239,9 @@ enum SnapshotBuilder {
 
         if let windowID {
             guard let selected = windowElement(for: windowID, appElement: appElement) else {
-                throw ComputerUseError.stateUnavailable("The requested window no longer belongs to this application")
+                throw ComputerUseError.actionPreconditionFailed("The requested window no longer belongs to this application")
             }
+            try validateWindow?(windowID, selected)
             focusedWindow = selected
         }
 
@@ -253,7 +256,10 @@ enum SnapshotBuilder {
         // the tree, the capture and every element frame refer to the same window;
         // the title/area heuristics remain the fallback.
         var windowCapture = TimingLog.measure("snapshot.window_capture") {
-            resolveCapture(root: rootWindow, app: app, title: windowTitle, capture: observation.includeScreenshot, imageConfig: imageConfig)
+            if let windowID {
+                return WindowCapture.resolve(for: app.pid, exactWindowID: windowID, capture: observation.includeScreenshot, imageConfig: imageConfig)
+            }
+            return resolveCapture(root: rootWindow, app: app, title: windowTitle, capture: observation.includeScreenshot, imageConfig: imageConfig)
         }
         if windowCapture == nil, windowID == nil,
            recoveryPolicy == .allowActivation,
@@ -270,6 +276,7 @@ enum SnapshotBuilder {
             throw ComputerUseError.stateUnavailable(computerUseNoWindowFoundMessage)
         }
 
+        if windowID == nil { try validateWindow?(windowCapture.windowID, rootWindow) }
         return buildAccessibilitySnapshot(
             app: app,
             appElement: appElement,
@@ -385,6 +392,7 @@ enum SnapshotBuilder {
             windowElement: rootElement,
             elements: renderer.records,
             treeTruncation: renderer.truncated,
+            webContentUnavailable: occlusionNote != nil,
             screenshotNote: screenshot.note,
             observation: observation
         )
@@ -2561,7 +2569,7 @@ extension SnapshotBuilder {
         return (freshContext, fresh)
     }
 
-    private static func belongsToWindow(_ element: AXUIElement, window: AXUIElement) -> Bool {
+    static func belongsToWindow(_ element: AXUIElement, window: AXUIElement) -> Bool {
         if CFEqual(element, window) { return true }
         // AppKit sheet controls can report the enclosing document as AXWindow.
         // A different AXWindow is not decisive: verify the bounded parent chain.
@@ -2578,19 +2586,11 @@ extension SnapshotBuilder {
         return false
     }
 
-    static func listWindows(for pid: pid_t) -> [[String: String]] {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.1)
-        let windows = copyArray(app, attribute: kAXWindowsAttribute) ?? []
-        var seen = Set<CGWindowID>()
-        return windows.compactMap { window in
-            AXUIElementSetMessagingTimeout(window, 0.1)
-            guard isUsableWindowElement(window),
-                  let id = SkyLightSPI.shared.windowID(for: window),
-                  WindowCapture.resolve(for: pid, exactWindowID: id, capture: false) != nil,
-                  seen.insert(id).inserted else { return nil }
-            return ["id": String(id), "title": stringValue(of: window, attribute: kAXTitleAttribute) ?? ""]
-        }
+    static func eligibleWindowID(for window: AXUIElement, pid: pid_t) -> CGWindowID? {
+        guard isUsableWindowElement(window),
+              let id = SkyLightSPI.shared.windowID(for: window), id != 0,
+              WindowCapture.resolve(for: pid, exactWindowID: id, capture: false) != nil else { return nil }
+        return id
     }
 
     static func windowElement(for windowID: CGWindowID, appElement: AXUIElement) -> AXUIElement? {

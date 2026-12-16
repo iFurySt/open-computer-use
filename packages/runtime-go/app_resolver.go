@@ -103,6 +103,9 @@ func (d *Desktop) resolveApp(ctx context.Context, input resolveAppInput) (any, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	if err := d.gap.requireQuiet(ctx); err != nil {
+		return nil, err
+	}
 	if err := launcher.LaunchApp(ctx, identity); err != nil {
 		return nil, err
 	}

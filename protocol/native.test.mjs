@@ -120,7 +120,13 @@ test('public SDK starts two isolated native sessions and closes them independent
   assert.deepEqual(await first.listAppSessions(), [])
   const capabilityNames = schema.definitions.Capability.properties.name.enum
   assert.deepEqual(capabilities.capabilities.map(item => item.name).sort(), [...capabilityNames].sort())
+  await assert.rejects(first.listWindows({ appSessionId: 'foreign' }), { code: 'APP_SESSION_NOT_FOUND', effect: 'none' })
   // Linux global input (scroll, drag, pressKey) follows the session type; a declared type wins.
+  await assert.rejects(first.getWindowInventory({ appSessionId: 'foreign' }), error =>
+    error.code === 'APP_SESSION_NOT_FOUND' &&
+    error.effect === 'none')
+  await assert.rejects(first.queryControls({ appSessionId: 'foreign', windowId: '1', selector: { role: 'AXButton' } }),
+    error => error.code === 'APP_SESSION_NOT_FOUND' && error.effect === 'none')
   const linux = process.platform === 'linux'
   const session = process.env.XDG_SESSION_TYPE
   const wayland = session ? session.toLowerCase() === 'wayland' : Boolean(process.env.WAYLAND_DISPLAY)
@@ -128,7 +134,8 @@ test('public SDK starts two isolated native sessions and closes them independent
   const x11Status = process.env.DISPLAY ? 'available' : 'unavailable'
   const expected = name => !wayland ? [x11Status] : name === 'drag' ? ['unsupported'] : ['available', 'unavailable', 'unsupported']
   const globalOnly = linux ? ['scroll', 'drag', 'pressKey'] : []
-  const macOnly = ['query', 'selectText', 'screenshotFormats', 'virtualDisplay', 'lockedUse', 'backgroundKeyboard']
+  const macOnly = ['query', 'selectText', 'screenshotFormats', 'virtualDisplay', 'lockedUse', 'backgroundKeyboard', 'pointerActivity']
+  if (linux && wayland) macOnly.push('inputGap')
   assert.ok(capabilities.capabilities.every(item => process.platform !== 'darwin' && macOnly.includes(item.name)
     ? item.availability.status === 'unsupported'
     : globalOnly.includes(item.name)
@@ -165,7 +172,15 @@ test('native protocol checks ownership, parameters and framing before cleanup ac
   assert.equal((await runtime.receive()).error.data.code, 'PROTOCOL_MISMATCH')
   await runtime.initialize()
   if (process.platform === 'darwin') assert.equal(agentPIDs(runtime.sessionId).length, 1)
+  runtime.send('legacy', 'getCapabilities', {})
+  const legacy = (await runtime.receive()).result
+  assert.equal(legacy.capabilities.some(item => ['getWindowInventory', 'queryControls', 'actionDelivery', 'compactAX', 'inputGap', 'pointerActivity'].includes(item.name)), false)
+  runtime.send('windows-only', 'getCapabilities', { extensions: ['getWindowInventory'] })
+  const names = (await runtime.receive()).result.capabilities.map(item => item.name)
+  assert.ok(names.includes('getWindowInventory') && !names.includes('queryControls'))
   runtime.send('params', 'getPermissionStatus', { unexpected: true })
+  assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
+  runtime.send('unsafe-ax', 'getAXState', { appSessionId: 'foreign', windowId: '1', activation: 'allow', includeScreenshot: false })
   assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
   runtime.send('unscoped', 'getAppState', { appId: 'foreign' })
   assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
@@ -209,4 +224,65 @@ test('macOS app agent exits when its proxy is killed', { skip: process.platform 
   runtime.child.kill('SIGKILL')
   await runtime.exit
   await expectAgentExit(runtime.sessionId)
+})
+
+test('task input gap requires a matching runtime and rejects invalid thresholds', { timeout: 20000 }, async t => {
+  const runtime = connection(t)
+  runtime.send('init', 'initialize', { protocolVersion: 2, sessionId: runtime.sessionId })
+  assert.equal((await runtime.receive()).result.sessionId, runtime.sessionId)
+  runtime.send('gap', 'getCapabilities', { extensions: ['inputGap'] })
+  const discovery = await runtime.receive()
+  const availability = discovery.result.capabilities.find(c => c.name === 'inputGap').availability
+  const supported = availability.status === 'available'
+  if (process.platform !== 'linux') assert.ok(supported)
+  for (const inputGap of [null, {}, { quietMs: 0, maxWaitMs: 1 }, { quietMs: 50, maxWaitMs: true },
+    { quietMs: 5001, maxWaitMs: 1 }, { quietMs: 1, maxWaitMs: 10001 }, { quietMs: 50, maxWaitMs: 0, extra: 1 }]) {
+    runtime.send('invalid', 'configureTask', { inputGap })
+    assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
+  }
+  runtime.send('configure', 'configureTask', { inputGap: { quietMs: 100, maxWaitMs: 0 } })
+  const configured = await runtime.receive()
+  if (supported) assert.equal(configured.result.status, 'configured')
+  else assert.equal(configured.error.data.code, availability.reason.code)
+  runtime.send('close', 'shutdown', { sessionId: runtime.sessionId })
+  assert.equal((await runtime.receive()).result.cleanup, 'complete')
+  assert.deepEqual(await runtime.exit, [0, null])
+})
+
+test('SDK startup preserves the original input gap during runtime resolution', { timeout: 20000 }, async t => {
+  const taskOptions = { inputGap: { quietMs: 100, maxWaitMs: 0 } }
+  const starting = ComputerUse.start({ runtimePath, taskOptions })
+  taskOptions.inputGap.quietMs = 0
+  if (process.platform === 'linux') {
+    const outcome = await starting.catch(error => error)
+    if (outcome instanceof Error) {
+      assert.ok(['UNSUPPORTED_CAPABILITY', 'INPUT_ACTIVITY_UNKNOWN'].includes(outcome.code))
+      assert.equal(outcome.effect, 'none')
+      return
+    }
+  }
+  const client = await starting
+  t.after(() => client.close())
+  assert.equal((await client.getCapabilities()).capabilities.find(c => c.name === 'inputGap').availability.status, 'available')
+})
+
+test('pointer activity is opt-in and requires native permission or explicit rejection', { timeout: 20000 }, async t => {
+  const runtime = connection(t)
+  runtime.send('init', 'initialize', { protocolVersion: 2, sessionId: runtime.sessionId })
+  assert.equal((await runtime.receive()).result.sessionId, runtime.sessionId)
+  runtime.send('pointer', 'getCapabilities', { extensions: ['pointerActivity'] })
+  const { capabilities } = (await runtime.receive()).result
+  const { availability } = capabilities.find(c => c.name === 'pointerActivity')
+  for (const pointerActivity of [null, false, 1, 'true', {}]) {
+    runtime.send('invalid', 'configureTask', { pointerActivity })
+    assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
+  }
+  runtime.send('configure', 'configureTask', { pointerActivity: true })
+  const configured = await runtime.receive()
+  if (process.platform !== 'darwin') assert.equal(availability.status, 'unsupported')
+  if (availability.status === 'available') assert.equal(configured.result.status, 'configured')
+  else assert.deepEqual(configured.error.data, { code: availability.reason.code, effect: 'none' })
+  runtime.send('close', 'shutdown', { sessionId: runtime.sessionId })
+  assert.equal((await runtime.receive()).result.cleanup, 'complete')
+  assert.deepEqual(await runtime.exit, [0, null])
 })

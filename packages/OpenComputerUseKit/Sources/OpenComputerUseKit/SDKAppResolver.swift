@@ -48,7 +48,7 @@ extension RunningAppDescriptor {
     }
 }
 
-func resolveSDKApp(_ query: String, launch: Bool, expectedIdentity: String? = nil, cancellation: SDKCancellation) throws -> RunningAppDescriptor {
+func resolveSDKApp(_ query: String, launch: Bool, expectedIdentity: String? = nil, cancellation: SDKCancellation, inputGap: SDKInputGap? = nil) throws -> RunningAppDescriptor {
     let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
     func matches() -> [RunningAppDescriptor] {
         AppDiscovery.runningApps().filter {
@@ -82,6 +82,7 @@ func resolveSDKApp(_ query: String, launch: Bool, expectedIdentity: String? = ni
     configuration.activates = false
     let completion = DispatchSemaphore(value: 0)
     let result = SDKLaunchResult()
+    try inputGap?.requireQuiet()
     NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
         result.error = error
         completion.signal()

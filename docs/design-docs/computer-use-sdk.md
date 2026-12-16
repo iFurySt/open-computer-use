@@ -1,6 +1,6 @@
 # packages/sdk 设计草案
 
-状态：客户端、协议 schema、三端原生生命周期及首个桌面切片已实现。Windows 11 ARM64 和 Linux X11 已通过 SDK 真实观察、截图、语义点击测试；macOS 生命周期通过，GUI 验收等待系统授权。其余动作、平台包和 npm 发布尚未完成。实际 API 见 [SDK README](../../packages/sdk/README.md)；本文继续维护 [SDK 与 npm 执行计划](../exec-plans/active/20260916-sdk-npm-distribution.md)的原生改动与后续阶段边界。
+状态：客户端、协议 schema、三端原生生命周期及首个桌面切片已实现。Windows 11 ARM64 和 Linux X11 已通过 SDK 真实观察、截图、语义点击测试；macOS 签名开发包已通过[本地 AppKit 回归](../../protocol/macos-desktop-live.test.mjs)。完整跨平台验收与发布仍待完成。实际 API 见 [SDK README](../../packages/sdk/README.md)；本文继续维护 [SDK 与 npm 执行计划](../exec-plans/active/20260916-sdk-npm-distribution.md)的原生改动与后续阶段边界。
 
 ## 目标与边界
 
@@ -28,6 +28,12 @@
 - SDK 已提供 `openAppSession`、`listAppSessions` 和 `stopAppSession`；观察/动作必须携带 `appSessionId`，快照返回相同归属。请求级 `AbortSignal` 与任务级 `close()` 保留；v1 helper 在握手时被拒绝。显式重开已停止目标会创建新 ID，是否允许重开仍由宿主决定。
 - 用户在 Tray 停止某应用或全部控制后，原生端必须拒绝新操作、取消队列并确认资源释放；宿主阻止 Agent 通过后续调用或重新创建实例自动恢复控制。重新允许由用户决定。
 - 已发生动作保留实际影响状态；光标动画不作为成功凭据。每应用光标不能消除全局输入争用，跨任务/跨应用的协调仍由 Cherry 负责。
+
+### macOS 输入中断
+
+SDK 在一次同步派发期间绑定请求的取消信号。每个输入检查点复核取消和辅助功能权限，包括全局指针派发前的窗口激活和后台键盘的合成焦点准备。逐段向进程输入文本时，如果已知目标控件失去焦点或无法再读取焦点，停止后续输入，保留可能已写入的结果。页面通道的一次性写入没有逐字符检查点。
+
+组合键和指针在按下前准备对应的释放事件。中断时仍沿原路径逆序释放，并撤销合成焦点。应用停止使目标上下文失效，清理成功后其他应用仍可工作。单独取消请求且操作影响不确定时沿用运行时停用规则。撤销合成焦点失败会保留清理错误，后续停止和关闭不能再确认清理成功。
 
 ## 目录
 
@@ -101,9 +107,13 @@ interface ComputerUseClient {
   listApps(options?: CallOptions): Promise<AppInfo[]>
   openAppSession(input: OpenAppSessionInput, options?: CallOptions): Promise<AppSession>
   listAppSessions(options?: CallOptions): Promise<AppSession[]>
+  listWindows(input: AppSessionInput, options?: CallOptions): Promise<WindowInfo[]>
+  getWindowInventory(input: AppSessionInput, options?: CallOptions): Promise<WindowInventory>
+  queryControls(input: ControlQueryInput, options?: CallOptions): Promise<ControlPage>
   stopAppSession(input: AppSessionInput, options?: CallOptions): Promise<StopAppSessionResult>
-  getAppState(input: ObserveInput, options?: CallOptions): Promise<Snapshot>
-  act(input: Action, options?: CallOptions): Promise<ActionResult>
+  getAppState(input: ObserveInput, options?: CallOptions & { compactAX?: boolean }): Promise<Snapshot>
+  act(input: Action, options?: ActionOptions): Promise<ActionResult>
+  perform(input: Action, options?: ActionOptions): Promise<PerformResult>
   onClosed(listener: (event: ClosedEvent) => void): () => void
   close(): Promise<void>
 }
@@ -180,6 +190,7 @@ Snapshot 至少包含 `id`、`appSessionId`、应用和窗口信息、结构化�
 ```ts
 interface ActionResult {
   status: 'completed'
+  delivery?: InputDelivery
   observation:
     | { status: 'available'; snapshot: Snapshot }
     | { status: 'unavailable'; reason: ObservationFailure }
@@ -189,6 +200,54 @@ interface ActionResult {
 `completed` 表示原生动作步骤已完成，不表示“提交表单”等业务目标必然达成。原生端确认点击已执行但截图失败时，返回 `completed + observation.unavailable`，宿主可以重新观察，不能据此自动重试点击。
 
 动作失败、取消、超时或连接中断则返回稳定错误码与 `effect: 'none' | 'possible' | 'applied'`，表示已确认未执行、可能发生部分影响、或已确认执行。可参考的错误码为 `TARGET_UNAVAILABLE`、`STALE_SNAPSHOT`、`PERMISSION_REQUIRED`、`UNSUPPORTED_CAPABILITY`、`CANCELLED`、`TIMEOUT`、`RUNTIME_EXITED`、`PROTOCOL_MISMATCH`、`RUNTIME_NOT_FOUND`；首版随真实失败路径定义，禁止从人类错误文案反推代码。
+
+[动作派发证据](../../packages/sdk/README.md#delivery-and-partial-input)通过可协商的 `actionDelivery` 扩展提供。定位器自动请求，直接调用可设置 `includeDelivery`。三端从实际执行分支返回最终通道，保留旧方法的封闭响应。辅助功能点击、定向事件、全局指针、后台键盘与页面输入分别记录。回执不证明应用已提交，也不能证明前台焦点未曾变化。
+
+非安全文本控件的扩展 `setValue` 在回读超时后，可通过写前值与最后两次字面回读识别部分写入。错误为 `PARTIAL_INPUT` 与 `effect: possible`，不重试。键盘输入后，调用方可用原文、半开 UTF-16 选区与期望文字构造 `edit` 条件。SDK 只读检查替换内容和两侧原文，稳定的部分输入返回 `unsatisfied` 与 `partial_input`。检查结果不包含原文。
+
+## 窗口定位与验证
+
+[任务执行规格](../product-specs/computer-use-task-execution.md)的首批实现沿用协议 v2。客户端通过能力协商发现三端的 `windowSelection`，保留 `listWindows` 的数组返回。新版通过 `getWindowInventory` 取得会话归属、窗口与完整性标记。宿主选择已授权的窗口 ID，SDK 校验每次显式读取的窗口和应用会话。原生派发前检查元素仍属于该窗口。Windows 通过进程启动时间、进程 ID 和 HWND 标识窗口，Linux 使用 AT-SPI 总线与对象路径。同名窗口仍能分别执行语义操作。Linux 在无法唯一映射显示窗口时拒绝截图和全局输入。
+
+[createLocator](../../packages/sdk/README.md#window-bound-controls-unreleased) 优先通过各平台原生 `queryControls` 筛选有界 AX 树，支持祖先、后代和动作条件。新查询生成快照，续读只返回同一快照中保留的记录。旧运行时缺少该扩展时，首次查询可在 SDK 内筛选已授权的窗口观察。观察不完整或匹配不唯一时拒绝写入。单次写入的回执与后续只读验证分别返回。宿主负责授权、取消信号和业务条件。
+
+macOS 以应用会话为单位记录每个窗口 ID 的首次 AX 身份。检测到相同 ID 对应另一个对象后，当前会话停用这个 ID，枚举结果标为不完整。每个会话最多保留 1,024 个不同 ID，不驱逐旧绑定。恢复控制需在获准的新会话重新选择窗口。
+
+[提交和结果核验](../../packages/sdk/README.md#verifying-application-state)由 SDK 组合现有协议实现。宿主可在定位器动作中指定独立状态控件的接受值与可选拒绝值。SDK 从同一次有界观察中解析动作目标和标记，写入一次后检查回执携带的新观察。只有明确的标记值变化才能确认接受或拒绝。单次字段回显、旧标记或缺少证据都不能证明提交。异步结果使用 `verifyWindow` 或 `waitForWindow` 只读核验。每次采样的全部条件在同一窗口、同一份 AX 树中判断，不跨快照拼接。
+
+### 增量观察
+
+[窗口观察器](../../packages/sdk/README.md#incremental-ax-observations)固定会话、窗口和读取限制，仅保留最近一份完整的公开视图。每次读取都替换原生快照，内部核验不改变公开基线。调用方提供最近一次的 `revision` 时，SDK 按元素记录、顺序和焦点计算差分。元素 ID 只用作序列化位置的键，不保证控件跨帧身份。新视图、基线缺失、观察不完整和差分过大均有明确原因。截断的元素数组不超过 1 MiB，不能作为下一次比较的基线。
+
+三端的 `compactAX` 扩展读取有界辅助功能树，省去重复的文本大纲。Windows 与 Linux 使用稳定的树内序号比较相邻观察，动作仍须携带新的快照 ID。macOS 在焦点唯一可识别时返回该元素 ID。旧运行时使用原有显式窗口观察，未知焦点保留为空。SDK 对同一帧的多项条件共用层级索引。父节点已排在子节点前时直接用原顺序，其他情况校验并重建遍历顺序。
+
+### 条件派发与连续操作
+
+[定位器动作](../../packages/sdk/README.md#conditional-locator-actions)可传入 `ifRevision: { observer, revision }`。观察器的私有副本只接受同一客户端、应用会话、窗口和树限制。SDK 在原有时间预算内重新读取，比较完整的元素序列和已报告焦点，在这一帧中解析唯一控件和可选提交标记。基线过期、重用快照、内容变化或无法完整比较时返回 `STALE_SNAPSHOT`，副作用为 `none`。拒绝、取消和目标归属错误保留原含义。私有检查不推进公开差分。读取和派发之间仍有时间差，版本检查不能代替原生身份检查或用户授权。
+
+macOS 在每步动作前检查辅助功能授权和桌面可用性。有焦点证据时，键盘派发先比对窗口和控件的 AX 身份。连续 `perform` 在选区或写值后绑定动作目标，在点击后读取窗口内焦点。已知控件失焦或不可读时拒绝继续。没有控件证据的应用仍依赖原有窗口校验。宿主逐步授权，按顺序保留已完成回执，在失败后停止依赖它的操作。SDK 不引入批量协议。
+
+### 派发前的输入避让
+
+宿主可在启动时设置 [任务参数](../../packages/sdk/README.md#waiting-for-a-gap-in-desktop-input)。SDK 在异步解析运行时前固定配置，通过 v2 能力协商确认支持后才配置任务。未启用时不采样。[Go 运行时](../../packages/runtime-go/input_gap.go)在 Windows 通过 GetLastInputInfo 读取当前会话的空闲时间，在 X11 通过屏保扩展查询。Wayland 拒绝启用，不能用 XWayland 的局部活动推断整个桌面空闲。
+
+[会话](../../packages/OpenComputerUseKit/Sources/OpenComputerUseKit/SDKSession.swift)在申请桌面资源前检查[输入空隙](../../packages/OpenComputerUseKit/Sources/OpenComputerUseKit/SDKInputGap.swift)。一次只等待一个干扰性请求，用单调时钟限制等待，定时回到串行队列复查。等待期间后台读取可更新快照，原动作仍须通过会话、权限和目标校验。停止、取消和关闭均可终止等待。动作在校验目标后再次检查，重新出现输入时直接拒绝。已经按下的按键或按钮始终沿原清理路径释放。
+
+Quartz 针对整个桌面，可能计入合成输入。它只影响派发前的判断，不生成窗口通知，也不能识别用户。无法确认控制台已解锁或采样无效时拒绝干扰性操作。执行中的外部输入中断仍需可信归因。
+
+### macOS 窗口指针活动
+
+宿主显式启用 [pointerActivity](../../packages/sdk/README.md#observing-pointer-activity-in-a-macos-app) 后，[原生监听器](../../packages/OpenComputerUseKit/Sources/OpenComputerUseKit/SDKPointerActivity.swift)按应用控制会话创建只读进程事件监听。只处理按钮按下和带有可靠窗口标识的滚动，仅为观察过的窗口保留合并区间。事件来自当前运行时则忽略，来源缺失则记为未知。外部事件可能来自其他自动化。没有窗口标识时不猜测目标，键盘和鼠标移动不在订阅范围内。
+
+窗口收到活动后，旧快照、连续键盘目标和查询游标失效。在途动作通过原有取消路径中断。后续读取同一窗口时比较读取开始以来的变化，冲突时拒绝发布。成功重读更新不透明的窗口版本，AX 条件即使内容相同也会拒绝旧版本。[协调器](../../packages/sdk/src/desktop-coordinator.ts)在查询窗口归属时合并原生通知，迟到的通知不能覆盖更新的观察。停止和关闭释放监听，权限丢失或监听异常后需要重新建立控制会话。
+
+### 同一宿主的窗口活动
+
+[桌面协调器](../../packages/sdk/src/desktop-coordinator.ts)由宿主按桌面创建，显式接入多个私有客户端。macOS 的应用 ID 由进程、启动时间与应用标识生成。配合原生窗口 ID 匹配同一目标，避免依赖窗口标题或比较不同运行时的会话 ID。Windows 与 Linux 的窗口 ID 包含应用会话，协调器用同一应用下的 `coordinationId` 关联不同客户端，仍用各自的窗口 ID 派发。只有已成功观察的窗口能查询通知。查询时重新枚举当前会话的窗口，确认授权和归属。宿主还需独立复核本次读取的业务授权。
+
+协调器在动作回执到达后通知其他客户端。可能已生效和混合来源标记未知。宿主确认外部输入后可以仅报告目标，协调器沿原取消链中断同一窗口的在途操作。没有系统输入监听时无法判断用户是否空闲。已观察窗口只保留合并后的来源、起止时间和失效代次。读取通知不消费状态，后续成功观察清除通知。条件派发同时校验活动代次与内容，即使内容恢复原状也拒绝旧版本。
+
+同一协调器内有冲突的请求直接返回未派发，允许后台读取和停止。清理未确认时阻止后续干扰性操作。跨进程排队、批准回调和停止后的重绑限制仍由宿主负责。详见 [SDK 接入示例](../../packages/sdk/README.md#coordinating-private-clients)。
 
 ## 原生协议与取消
 
@@ -234,9 +293,9 @@ macOS 已完成上表迁移：SDK backend 与 MCP 共用引擎，结果不经过
 
 三端进程关系、控制通道与具体改动位置见 [原生运行时设计](computer-use-runtime.md)。
 
-1. SDK、`protocol/` 与 Swift/Go 生命周期切片已落地；`start → initialize → capabilities → close` 已在三端本机环境验证。真实键鼠输入取消恢复属于尚未接入的动作阶段。
-2. 三端已接入 `listApps → getAppState → click` 结构化链路，覆盖快照失效和动作/采集结果区分。Windows ARM64/Linux X11 真实 GUI 通过；macOS GUI 待授权。Windows 的七种动作适配与中文输入修复见 [执行计划](../exec-plans/completed/20261009-windows-sdk-engine.md)；Linux 的其余六类动作仍不支持。
-3. 已采用固定证书重建 macOS helper，重新授权及权限保持/真实桌面验收仍待完成。每应用控制上下文与 v2 协议契约已实现；下一步接 Cherry 控制归属、用户停止状态、Tray 单应用/全部停止和已支持点击的软件光标。
+1. SDK、`protocol/` 与 Swift/Go 生命周期切片已落地；`start → initialize → capabilities → close` 已在三端本机环境验证。macOS 输入中断与清理见[本地验收记录](../exec-plans/active/20261214-computer-use-task-execution.md)。
+2. 三端已接入 `listApps → getAppState → click` 结构化链路，覆盖快照失效和动作/采集结果区分。Windows ARM64/Linux X11 真实 GUI 通过；macOS 已在专用 AppKit 窗口验证。Windows 的七种动作适配与中文输入修复见 [执行计划](../exec-plans/completed/20261009-windows-sdk-engine.md)；Linux 的其余六类动作仍不支持。
+3. macOS 签名开发包使用已有授权。重新授权及权限保持仍需另验。每应用控制上下文与 v2 协议契约已实现；下一步接 Cherry 控制归属、用户停止状态、Tray 单应用/全部停止和已支持点击的软件光标。
 4. 通过 Cherry 原有普通工具入口复用任务级 SDK 实例及应用控制上下文，完成“观察并返回图片 → 下一次工具调用执行动作”，验证用户停止后不能被 Agent 自动恢复；关闭 Code Mode 也必须完整可用。
 5. 扩展输入、移动、拖拽及分步取消，补齐七类动作与平台限制，使用打包后的 SDK/runtime tarball 完成三端桌面验收。持久脚本、JS reset 与跨脚本变量留到后续 Code Mode 阶段单独验收。
 

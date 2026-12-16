@@ -5,6 +5,19 @@ capture, identity checks and independent session cleanup. They do not use the
 user's applications or external services. Build the SDK before running Node tests;
 `sdk:test` rebuilds its output and must not run concurrently with native tests.
 
+## Windows and Linux window checks
+
+Build the SDK, set `COMPUTER_USE_RUNTIME_PATH` to the matching executable,
+then run `node protocol/fixtures/device-test.mjs` on a logged-in desktop with
+Node 24. Windows needs Windows PowerShell and WinForms. Linux needs Python 3
+with PyGObject, GTK 3 and AT-SPI. The script starts two test windows and two
+private clients. It checks selection, AX deltas, semantic delivery, peer
+invalidation and closed-window rejection, then closes its own fixture.
+It prints the input-gap capability and checks configuration when available.
+Add `--input-gap` on Windows or X11 and follow the mouse movement prompts
+to check busy and idle admission on an activation-enabled observation.
+This test does not check screen capture or keyboard delivery.
+
 ## Windows (interactive desktop)
 
 With Node 24 and Go 1.23.4 or later installed, run Windows PowerShell (`powershell.exe`) from the repository root in a logged-in desktop session:

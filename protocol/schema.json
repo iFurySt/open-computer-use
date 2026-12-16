@@ -93,7 +93,10 @@
         "UNSUPPORTED_PLATFORM",
         "CLOSED",
         "CLEANUP_FAILED",
-        "OBSERVATION_NOT_REQUESTED"
+        "OBSERVATION_NOT_REQUESTED",
+        "PARTIAL_INPUT",
+        "USER_ACTIVE",
+        "INPUT_ACTIVITY_UNKNOWN"
       ],
       "title": "ErrorCode"
     },
@@ -240,7 +243,13 @@
             "virtualDisplay",
             "lockedUse",
             "backgroundKeyboard",
-            "windowSelection"
+            "windowSelection",
+            "getWindowInventory",
+            "queryControls",
+            "actionDelivery",
+            "compactAX",
+            "inputGap",
+            "pointerActivity"
           ]
         },
         "availability": {
@@ -607,6 +616,38 @@
         },
         "title": {
           "type": "string"
+        },
+        "pointerActivity": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "enum": [
+                "externalInput",
+                "unknown"
+              ]
+            },
+            "fromMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "toMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "source",
+            "fromMs",
+            "toMs"
+          ],
+          "additionalProperties": false
+        },
+        "coordinationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
         }
       },
       "required": [
@@ -615,13 +656,6 @@
       ],
       "additionalProperties": false,
       "title": "WindowInfo"
-    },
-    "WindowList": {
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/WindowInfo"
-      },
-      "title": "WindowList"
     },
     "Point": {
       "type": "object",
@@ -802,6 +836,11 @@
                   "type": "string",
                   "description": "Runtime-rendered outline of the same tree; line prefixes are element IDs."
                 },
+                "focusedElementId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Only in compact AX responses when a unique observed element has focus."
+                },
                 "truncated": {
                   "type": "array",
                   "items": {
@@ -875,6 +914,11 @@
               "additionalProperties": false
             }
           ]
+        },
+        "pointerRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
         }
       },
       "required": [
@@ -1472,6 +1516,29 @@
         },
         "virtualDisplay": {
           "type": "boolean"
+        },
+        "inputGap": {
+          "type": "object",
+          "properties": {
+            "quietMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5000
+            },
+            "maxWaitMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000
+            }
+          },
+          "required": [
+            "quietMs",
+            "maxWaitMs"
+          ],
+          "additionalProperties": false
+        },
+        "pointerActivity": {
+          "const": true
         }
       },
       "required": [],
@@ -1564,6 +1631,303 @@
       ],
       "additionalProperties": false,
       "title": "QueryResult"
+    },
+    "WindowList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/WindowInfo"
+      },
+      "title": "WindowList"
+    },
+    "WindowInventory": {
+      "type": "object",
+      "properties": {
+        "appSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WindowInfo"
+          },
+          "maxItems": 100
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "appSessionId",
+        "windows",
+        "complete"
+      ],
+      "additionalProperties": false,
+      "title": "WindowInventory"
+    },
+    "CapabilityRequest": {
+      "type": "object",
+      "properties": {
+        "extensions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "getWindowInventory",
+              "queryControls",
+              "actionDelivery",
+              "compactAX",
+              "inputGap",
+              "pointerActivity"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 6,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "title": "CapabilityRequest"
+    },
+    "ControlMatch": {
+      "type": "object",
+      "title": "ControlMatch",
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/definitions/ActionKind"
+        }
+      },
+      "minProperties": 1
+    },
+    "ControlSelector": {
+      "type": "object",
+      "title": "ControlSelector",
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/definitions/ActionKind"
+        },
+        "hasAncestor": {
+          "$ref": "#/definitions/ControlMatch"
+        },
+        "hasDescendant": {
+          "$ref": "#/definitions/ControlMatch"
+        }
+      },
+      "minProperties": 1
+    },
+    "ControlCursor": {
+      "type": "object",
+      "title": "ControlCursor",
+      "additionalProperties": false,
+      "properties": {
+        "snapshotId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "token": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "snapshotId",
+        "token"
+      ]
+    },
+    "ControlQueryInput": {
+      "type": "object",
+      "title": "ControlQueryInput",
+      "additionalProperties": false,
+      "properties": {
+        "appSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "windowId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "maxTreeNodes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000
+        },
+        "maxTreeDepth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "textLimit": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "const": "max"
+            }
+          ]
+        },
+        "selector": {
+          "$ref": "#/definitions/ControlSelector"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "cursor": {
+          "$ref": "#/definitions/ControlCursor"
+        }
+      },
+      "required": [
+        "appSessionId",
+        "windowId",
+        "selector"
+      ]
+    },
+    "ControlPage": {
+      "type": "object",
+      "title": "ControlPage",
+      "additionalProperties": false,
+      "properties": {
+        "appSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "windowId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "snapshotId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inspected": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000
+        },
+        "matchCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000
+        },
+        "matches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Element"
+          },
+          "maxItems": 100
+        },
+        "incomplete": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "nodes",
+              "depth",
+              "text",
+              "hierarchy",
+              "bytes",
+              "unavailable"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "nextCursor": {
+          "$ref": "#/definitions/ControlCursor"
+        },
+        "coordinationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "appSessionId",
+        "windowId",
+        "snapshotId",
+        "inspected",
+        "matchCount",
+        "matches",
+        "incomplete"
+      ]
+    },
+    "InputDelivery": {
+      "type": "string",
+      "enum": [
+        "accessibility",
+        "appPost",
+        "global",
+        "skyKey",
+        "page",
+        "fixture"
+      ],
+      "title": "InputDelivery"
+    },
+    "ActionDeliveryResult": {
+      "type": "object",
+      "properties": {
+        "appSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "delivery": {
+          "$ref": "#/definitions/InputDelivery"
+        },
+        "result": {
+          "$ref": "#/definitions/ActionResult"
+        }
+      },
+      "required": [
+        "appSessionId",
+        "delivery",
+        "result"
+      ],
+      "additionalProperties": false,
+      "title": "ActionDeliveryResult"
+    },
+    "PerformDeliveryResult": {
+      "type": "object",
+      "properties": {
+        "appSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "delivery": {
+          "$ref": "#/definitions/InputDelivery"
+        },
+        "result": {
+          "$ref": "#/definitions/PerformResult"
+        }
+      },
+      "required": [
+        "appSessionId",
+        "delivery",
+        "result"
+      ],
+      "additionalProperties": false,
+      "title": "PerformDeliveryResult"
     }
   }
 }

@@ -105,8 +105,12 @@ func TestActionRefreshDoesNotSwitchToAnotherWindow(t *testing.T) {
 	d := NewDesktop(fixture)
 	first := observed(t, d)
 	params := map[string]any{"appSessionId": first.AppSessionID}
-	list, err := desktopCall(t, d, "listWindows", params)
-	if err != nil || len(list.([]Window)) != 2 || list.([]Window)[0] != first.Window {
+	legacy, err := desktopCall(t, d, "listWindows", params)
+	if err != nil || len(legacy.([]Window)) != 2 {
+		t.Fatal(legacy, err)
+	}
+	list, err := desktopCall(t, d, "getWindowInventory", params)
+	if err != nil || len(list.(WindowList).Windows) != 2 || list.(WindowList).Windows[0] != first.Window {
 		t.Fatalf("default observation disagrees with discovered window: %v, %v", list, err)
 	}
 	fixture.afterClick = func() { fixture.firstClosed = true }
@@ -252,4 +256,44 @@ func TestAppIconQueryIsPresentationOnly(t *testing.T) {
 			t.Fatalf("accepted invalid icon request: %v", input)
 		}
 	}
+}
+
+type coordinatedFixture struct{ windowFixture }
+
+func (f *coordinatedFixture) Observe(ctx context.Context, target Target, opts ObserveOptions) (Observation, error) {
+	state, err := f.windowFixture.Observe(ctx, target, opts)
+	state.Window.CoordinationID = "shared"
+	return state, err
+}
+
+func TestLegacyObservationsOmitUnnegotiatedWindowFields(t *testing.T) {
+	d := NewDesktop(&coordinatedFixture{})
+	first := observed(t, d)
+	if first.Window.CoordinationID != "" {
+		t.Fatal("legacy snapshot gained a window field")
+	}
+	result, err := desktopCall(t, d, "act", clickParams(first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := result.(map[string]any)["observation"].(map[string]any)["snapshot"].(Snapshot)
+	if next.Window.CoordinationID != "" {
+		t.Fatal("legacy action gained a window field")
+	}
+	h := start(t, d)
+	h.initialize(t)
+	h.send(t, "extended", "getCapabilities", map[string]any{"extensions": []string{"getWindowInventory"}})
+	if h.receive(t).Error != nil {
+		t.Fatal("inventory negotiation failed")
+	}
+	h.send(t, "read", "getAppState", map[string]any{"appSessionId": first.AppSessionID})
+	state := h.receive(t).Result.(map[string]any)
+	if state["window"].(map[string]any)["coordinationId"] != "shared" {
+		t.Fatal("missing shared identity")
+	}
+	h.send(t, "close", "shutdown", map[string]string{"sessionId": "test-session"})
+	if h.receive(t).Error != nil {
+		t.Fatal("shutdown failed")
+	}
+	finish(t, h, false)
 }

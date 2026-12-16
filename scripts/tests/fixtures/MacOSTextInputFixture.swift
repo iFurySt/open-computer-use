@@ -20,6 +20,10 @@ final class ProbeTextView: NSTextView {
     var selectedWrites = 0
     var moveFocusOnProbe = false
     var moveFocus: (() -> Void)?
+    override func didChangeText() {
+        super.didChangeText()
+        if CommandLine.arguments.contains("--redirect-after-input") { moveFocus?() }
+    }
     override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
         if attribute == .value { return string }
         if attribute == .selectedTextRange { return NSValue(range: selectedRange()) }
@@ -43,6 +47,7 @@ final class ProbeTextView: NSTextView {
             }
             switch valueMode {
             case "ignore": return
+            case "prefix": string = String(value.prefix(3))
             case "trim": string = value.trimmingCharacters(in: .whitespacesAndNewlines)
             case "numeric": string = String(Int(value) ?? 0)
             case "delay": DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.string = value }
@@ -73,6 +78,8 @@ final class Controller {
     let view = ProbeTextView(frame: NSRect(x: 20, y: 100, width: 460, height: 190))
     let field = NSTextField(frame: NSRect(x: 20, y: 40, width: 460, height: 30))
     let sheetField = NSTextField(frame: NSRect(x: 20, y: 45, width: 320, height: 30))
+    var search: NSSearchField?
+    var submissions = 0
     var sheet: NSPanel?
     var otherWindow: NSWindow?
     let otherField = NSTextField(frame: NSRect(x: 20, y: 40, width: 300, height: 30))
@@ -90,12 +97,29 @@ final class Controller {
         sheetField.setAccessibilityLabel("Sheet input")
         window.contentView!.addSubview(view)
         window.contentView!.addSubview(field)
+        if CommandLine.arguments.contains("--control-query") {
+            let search = NSSearchField(frame: NSRect(x: 20, y: 8, width: 240, height: 26))
+            search.setAccessibilityLabel("Search input")
+            (search.cell as? NSSearchFieldCell)?.searchButtonCell?.setAccessibilityLabel("搜索")
+            self.search = search
+            window.contentView!.addSubview(search)
+        }
+        if CommandLine.arguments.contains("--submission") {
+            let apply = NSButton(title: "Apply filter", target: self, action: #selector(applyFilter))
+            apply.frame = NSRect(x: 280, y: 8, width: 160, height: 26)
+            window.contentView!.addSubview(apply)
+        }
         view.moveFocus = { [weak self] in
             guard let self else { return }
             self.window.makeFirstResponder(self.field)
         }
         window.makeKeyAndOrderFront(nil)
         Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [self] _ in tick() }
+    }
+    @objc func applyFilter() {
+        submissions += 1
+        field.stringValue = search?.stringValue ?? ""
+        view.string = "loading"
     }
     func tick() {
         if let data = try? Data(contentsOf: commandURL),
@@ -109,6 +133,18 @@ final class Controller {
                 view.valueMode = "normal"
                 view.valueWrites = 0; view.selectedWrites = 0
             }
+            if cmd["localClick"] as? Bool == true {
+                for type in [CGEventType.otherMouseDown, .otherMouseUp] {
+                    let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .center)
+                    event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.windowNumber))
+                    event?.postToPid(getpid())
+                }
+            }
+            if cmd["resize"] as? Bool == true { window.setContentSize(NSSize(width: 620, height: 390)) }
+            if cmd["finishLoad"] as? Bool == true && view.string == "loading" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.view.string = "ready" }
+            }
+            if let text = cmd["searchValue"] as? String { search?.stringValue = text }
             if let mode = cmd["valueMode"] as? String { view.valueMode = mode }
             if let flag = cmd["valueWritable"] as? Bool { view.valueWritable = flag }
             if let flag = cmd["selectedWritable"] as? Bool { view.selectedWritable = flag }
@@ -137,7 +173,7 @@ final class Controller {
                 let other = NSWindow(contentRect: NSRect(x: 220, y: 220, width: 380, height: 180),
                     styleMask: [.titled], backing: .buffered, defer: false)
                 other.isReleasedWhenClosed = false
-                other.title = "Other document"
+                other.title = cmd["sameTitle"] as? Bool == true ? window.title : "Other document"
                 otherField.setAccessibilityLabel("Other document input")
                 other.contentView!.addSubview(otherField)
                 otherWindow = other
@@ -158,8 +194,9 @@ final class Controller {
         }
         let range = view.selectedRange()
         let data = try! JSONSerialization.data(withJSONObject: [
+            "search": search?.stringValue ?? "", "submissions": submissions,
             "serial": serial, "view": view.string, "field": field.stringValue, "sheet": sheetField.stringValue,
-            "windowID": window.windowNumber, "sheetWindowID": sheet?.windowNumber ?? 0,
+            "contentWidth": window.contentView!.bounds.width, "windowID": window.windowNumber, "sheetWindowID": sheet?.windowNumber ?? 0,
             "otherWindowID": otherWindow?.windowNumber ?? 0,
             "selection": [range.location, range.length], "target": target,
             "valueWrites": view.valueWrites, "selectedWrites": view.selectedWrites])

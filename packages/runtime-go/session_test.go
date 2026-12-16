@@ -250,3 +250,57 @@ func TestFramingUsesUTF8BytesAndRejectsAmbiguousLengths(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowDiscoveryRequiresOptInAndReportsUnsupported(t *testing.T) {
+	h := start(t, NewDesktop(&desktopFixture{}))
+	h.initialize(t)
+	for _, extended := range []bool{false, true} {
+		params := map[string]any{}
+		if extended {
+			params["extensions"] = []string{"getWindowInventory", "queryControls", "actionDelivery", "compactAX", "inputGap", "pointerActivity"}
+		}
+		h.send(t, "capabilities", "getCapabilities", params)
+		result := h.receive(t).Result.(map[string]any)
+		found := 0
+		for _, item := range result["capabilities"].([]any) {
+			entry := item.(map[string]any)
+			if entry["name"] == "getWindowInventory" || entry["name"] == "queryControls" || entry["name"] == "actionDelivery" || entry["name"] == "compactAX" || entry["name"] == "inputGap" || entry["name"] == "pointerActivity" {
+				found++
+				if entry["availability"].(map[string]any)["status"] != "unsupported" {
+					t.Fatal("reported unsupported window enumeration as available")
+				}
+			}
+		}
+		if (extended && found != 6) || (!extended && found != 0) {
+			t.Fatalf("unexpected extended capability for %v", params)
+		}
+	}
+	for _, test := range []struct {
+		gap  map[string]any
+		code string
+	}{
+		{map[string]any{"quietMs": 100, "maxWaitMs": 0}, "UNSUPPORTED_CAPABILITY"},
+		{map[string]any{"quietMs": 100}, "INVALID_ARGUMENT"},
+		{map[string]any{"quietMs": 0, "maxWaitMs": 10}, "INVALID_ARGUMENT"},
+	} {
+		h.send(t, "gap", "configureTask", map[string]any{"inputGap": test.gap})
+		if err := h.receive(t).Error; err == nil || err.Data["code"] != test.code || err.Data["effect"] != "none" {
+			t.Fatalf("unexpected input gap response: %+v", err)
+		}
+	}
+	h.send(t, "pointer", "configureTask", map[string]any{"pointerActivity": true})
+	if err := h.receive(t).Error; err == nil || err.Data["code"] != "UNSUPPORTED_CAPABILITY" {
+		t.Fatalf("unexpected pointer activity response: %+v", err)
+	}
+	h.send(t, "query", "queryControls", map[string]any{"appSessionId": "test"})
+	if err := h.receive(t).Error; err == nil || err.Data["code"] != "UNSUPPORTED_CAPABILITY" || err.Data["effect"] != "none" {
+		t.Fatalf("unexpected control query response: %+v", err)
+	}
+	h.send(t, "list", "getWindowInventory", map[string]any{"appSessionId": "test"})
+	if err := h.receive(t).Error; err == nil || err.Data["code"] != "UNSUPPORTED_CAPABILITY" || err.Data["effect"] != "none" {
+		t.Fatalf("unexpected enumeration response: %+v", err)
+	}
+	h.send(t, "close", "shutdown", map[string]any{"sessionId": "test-session"})
+	h.receive(t)
+	finish(t, h, false)
+}

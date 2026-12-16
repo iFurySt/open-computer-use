@@ -372,6 +372,18 @@ extension SDKSessionTests {
 
     func testNativeDesktopRejectsForeignIDsAndMalformedOptionsBeforePlatformAccess() throws {
         let desktop = MacOSSDKDesktop()
+        XCTAssertThrowsError(try desktop.call("listWindows", params: [:], cancellation: SDKCancellation())) { error in
+            XCTAssertEqual((error as? SDKDomainError)?.code, "INVALID_ARGUMENT")
+        }
+        XCTAssertThrowsError(try desktop.call("listWindows", params: ["appSessionId": "foreign"], cancellation: SDKCancellation())) { error in
+            XCTAssertEqual((error as? SDKDomainError)?.code, "APP_SESSION_NOT_FOUND")
+        }
+        XCTAssertThrowsError(try desktop.call("getWindowInventory", params: ["appSessionId": "foreign"], cancellation: SDKCancellation())) { error in
+            XCTAssertEqual((error as? SDKDomainError)?.code, "APP_SESSION_NOT_FOUND")
+        }
+        XCTAssertThrowsError(try desktop.call("getWindowInventory", params: ["appSessionId": "foreign", "activation": "allow"], cancellation: SDKCancellation())) { error in
+            XCTAssertEqual((error as? SDKDomainError)?.code, "INVALID_ARGUMENT")
+        }
         for options: [String: Any] in [
             ["appSessionId": "foreign", "maxTreeNodes": true],
             ["appSessionId": "foreign", "textLimit": NSNull()],
@@ -382,12 +394,6 @@ extension SDKSessionTests {
             }
         }
         XCTAssertThrowsError(try desktop.call("getAppState", params: ["appSessionId": "foreign"], cancellation: SDKCancellation())) { error in
-            XCTAssertEqual((error as? SDKDomainError)?.code, "APP_SESSION_NOT_FOUND")
-        }
-        XCTAssertThrowsError(try desktop.call("listWindows", params: [:], cancellation: SDKCancellation())) { error in
-            XCTAssertEqual((error as? SDKDomainError)?.code, "INVALID_ARGUMENT")
-        }
-        XCTAssertThrowsError(try desktop.call("listWindows", params: ["appSessionId": "foreign"], cancellation: SDKCancellation())) { error in
             XCTAssertEqual((error as? SDKDomainError)?.code, "APP_SESSION_NOT_FOUND")
         }
         XCTAssertThrowsError(try desktop.call("act", params: ["type": "click", "appSessionId": "foreign", "snapshotId": "foreign", "elementId": "button"], cancellation: SDKCancellation())) { error in
@@ -401,5 +407,143 @@ extension SDKSessionTests {
         let finder = try XCTUnwrap(listed.first { $0["identity"] as? String == "com.apple.finder" })
         let resolved = try MacOSSDKDesktop().call("resolveApp", params: ["query": finder["id"]!, "launch": false], cancellation: SDKCancellation()) as! [String: Any]
         XCTAssertEqual(resolved["id"] as? String, finder["id"] as? String)
+    }
+}
+
+private final class InputGapBackend: SDKDesktopBackend, SDKInputGapProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var firstAge: TimeInterval?
+    private var age: TimeInterval = 0
+    private var stopped = false
+    private var dispatched: [String] = []
+    let sampled = DispatchSemaphore(value: 0)
+    private(set) var inputGap: SDKInputGap?
+    var calls: [String] { lock.withLock { dispatched } }
+
+    init(wait: Int = 2000, firstAge: TimeInterval? = nil) throws {
+        self.firstAge = firstAge
+        inputGap = try SDKInputGap(["quietMs": 100, "maxWaitMs": wait]) { [weak self] in
+            guard let self else { return .nan }
+            let value = lock.withLock {
+                defer { self.firstAge = nil }
+                return self.firstAge ?? age
+            }
+            sampled.signal()
+            return value
+        }
+    }
+    func update(_ value: TimeInterval) { lock.withLock { age = value } }
+    func inputTargetStatus(_ id: String) -> String? { lock.withLock { stopped ? "stopped" : "active" } }
+    func prepareAppStop(_ params: [String: Any]) throws -> @Sendable () throws -> SDKMessage {
+        lock.withLock { stopped = true }
+        return { SDKMessage(["status": "stopped"]) }
+    }
+    func capabilities() -> [String: [String: Any]] { [:] }
+    func close() throws {}
+    func call(_ method: String, params: [String: Any], cancellation: SDKCancellation) throws -> Any {
+        lock.withLock { dispatched.append(method) }
+        return ["status": "completed"]
+    }
+}
+
+extension SDKSessionTests {
+    func testBusyDesktopRejectsDisruptiveRequestsWithoutBlockingBackgroundReads() throws {
+        let backend = try InputGapBackend(wait: 0)
+        let h = try SessionHarness(desktop: backend)
+        try h.initialize()
+        let guarded: [(String, [String: Any])] = [
+            ("act", [:]), ("actWithDelivery", [:]), ("perform", [:]), ("performWithDelivery", [:]),
+            ("resolveApp", ["query": "Fixture"]), ("requestPermissions", ["ids": ["accessibility"]]),
+            ("getAppState", ["activation": "allow"]), ("getAppState", ["windowPlacement": "agentDisplay"]),
+            ("getAppState", ["windowPlacement": "restore"])
+        ]
+        for (method, params) in guarded {
+            try h.send("busy", method, params)
+            let response = try h.receive()
+            XCTAssertEqual(errorCode(response), "USER_ACTIVE", method)
+            XCTAssertEqual(((response["error"] as? [String: Any])?["data"] as? [String: String])?["effect"], "none")
+        }
+        for age in [Double.nan, -.infinity, .infinity, -1] {
+            backend.update(age)
+            try h.send("unknown", "perform")
+            XCTAssertEqual(errorCode(try h.receive()), "INPUT_ACTIVITY_UNKNOWN")
+        }
+        let reads = ["resolveApp", "getAppState", "listWindows", "getWindowInventory", "getAXState", "query", "queryControls"]
+        for method in reads {
+            try h.send("read", method, method == "resolveApp" ? ["launch": false] : [:])
+            XCTAssertNotNil(try h.receive()["result"])
+        }
+        XCTAssertEqual(backend.calls, reads)
+        try h.finish()
+    }
+
+    func testInputGapYieldsToReadsThenDispatchesOnceWhenQuiet() throws {
+        let backend = try InputGapBackend()
+        let h = try SessionHarness(desktop: backend)
+        try h.initialize()
+        try h.send("write", "performWithDelivery", ["appSessionId": "one"])
+        XCTAssertEqual(backend.sampled.wait(timeout: .now() + 1), .success)
+        try h.send("read", "getAppState", ["appSessionId": "two", "activation": "never"])
+        XCTAssertEqual(try h.receive()["id"] as? String, "read")
+        try h.send("second", "act")
+        XCTAssertEqual(errorCode(try h.receive()), "TARGET_UNAVAILABLE")
+        backend.update(0.1)
+        XCTAssertEqual(try h.receive()["id"] as? String, "write")
+        try h.finish()
+        XCTAssertEqual(backend.calls, ["getAppState", "performWithDelivery"])
+    }
+
+    func testInputGapDeadlineAndFinalRecheck() throws {
+        let backend = try InputGapBackend(wait: 50)
+        let h = try SessionHarness(desktop: backend)
+        try h.initialize()
+        try h.send("busy", "perform")
+        XCTAssertEqual(errorCode(try h.receive()), "USER_ACTIVE")
+        XCTAssertTrue(backend.calls.isEmpty)
+        try h.finish()
+        let gap = try XCTUnwrap(backend.inputGap)
+        backend.update(0.1)
+        XCTAssertNil(try gap.delay(elapsed: 0.05))
+        XCTAssertThrowsError(try gap.delay(elapsed: 0.08))
+        backend.update(0)
+        XCTAssertThrowsError(try gap.requireQuiet()) { XCTAssertEqual(($0 as? SDKDomainError)?.code, "USER_ACTIVE") }
+    }
+
+    func testActivityReturningAfterAdmissionPreventsPermissionPrompt() throws {
+        let h = try SessionHarness(permissionRequest: { _, _ in
+            XCTFail("Permission prompt reached the OS after activity resumed")
+            return []
+        }, desktop: InputGapBackend(wait: 0, firstAge: 1))
+        try h.initialize()
+        try h.send("prompt", "requestPermissions", ["ids": ["accessibility"]])
+        XCTAssertEqual(errorCode(try h.receive()), "USER_ACTIVE")
+        try h.finish()
+    }
+
+    func testStopCancelAndShutdownRetireParkedInput() throws {
+        for method in ["stopAppSession", "$/cancelRequest", "shutdown"] {
+            let backend = try InputGapBackend()
+            let h = try SessionHarness(desktop: backend)
+            try h.initialize()
+            try h.send("write", "act", ["appSessionId": "one"])
+            XCTAssertEqual(backend.sampled.wait(timeout: .now() + 1), .success)
+            if method == "stopAppSession" {
+                try h.send("stop", method, ["appSessionId": "one"])
+                let replies = try [h.receive(), h.receive()]
+                XCTAssertEqual(replies.compactMap(errorCode), ["APP_SESSION_STOPPED"])
+                XCTAssertNotNil(replies.first { $0["id"] as? String == "stop" }?["result"])
+                try h.finish()
+            } else if method == "shutdown" {
+                try h.send("close", method, ["sessionId": "owned"])
+                XCTAssertEqual(errorCode(try h.receive()), "CANCELLED")
+                XCTAssertEqual(try h.receive()["id"] as? String, "close")
+                XCTAssertEqual(h.done.wait(timeout: .now() + 1), .success)
+            } else {
+                try h.send(nil, method, ["id": "write"])
+                XCTAssertEqual(errorCode(try h.receive()), "CANCELLED")
+                try h.finish()
+            }
+            XCTAssertTrue(backend.calls.isEmpty)
+        }
     }
 }

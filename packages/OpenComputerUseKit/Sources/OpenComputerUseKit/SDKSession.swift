@@ -17,6 +17,8 @@ public final class SDKSession: @unchecked Sendable {
     private let desktop: (any SDKDesktopBackend)?
     private let lock = NSLock()
     private let execution = DispatchQueue(label: "computer-use.sdk.execution")
+    // Only the serial execution queue accesses the parked request.
+    private var waiting: (id: String, token: SDKCancellation)?
     private let output = DispatchQueue(label: "computer-use.sdk.output")
     private let finished = DispatchSemaphore(value: 0)
     private let controlRequests = DispatchGroup()
@@ -130,16 +132,22 @@ public final class SDKSession: @unchecked Sendable {
             }
             return
         }
-        execution.async {
+        let execute: @Sendable () -> Void = {
             let response: SDKMessage
             if cancellation.isCancelled {
                 response = self.error(id, "CANCELLED", "Request cancelled before execution")
             } else if method == "getCapabilities" || method == "getPermissionStatus" {
-                if (message.value["params"] as? [String: Any])?.isEmpty != true {
-                    response = self.error(id, "INVALID_ARGUMENT", "Expected empty parameters")
+                let params = message.value["params"] as? [String: Any]
+                let extensions = params?["extensions"] as? [String] ?? []
+                let extended = method == "getCapabilities" && params?.count == 1 && !extensions.isEmpty
+                    && Set(extensions).isSubset(of: ["getWindowInventory", "queryControls", "actionDelivery", "compactAX", "inputGap", "pointerActivity"]) && Set(extensions).count == extensions.count
+                if params?.isEmpty != true && !extended {
+                    response = self.error(id, "INVALID_ARGUMENT", "Invalid discovery parameters")
                 } else if method == "getCapabilities" {
                     let available = self.desktop?.capabilities() ?? [:]
-                    let capabilities = ["accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "virtualDisplay", "lockedUse", "backgroundKeyboard", "windowSelection"].map { name in
+                    var names = ["accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "virtualDisplay", "lockedUse", "backgroundKeyboard", "windowSelection"]
+                    names.append(contentsOf: extensions)
+                    let capabilities = names.map { name in
                         ["name": name, "availability": available[name] ?? ["status": "unsupported", "reason": ["code": "UNSUPPORTED_CAPABILITY", "message": "Capability is not connected to SDK protocol"]]] as [String: Any]
                     }
                     response = self.result(id, ["platform": "darwin", "capabilities": capabilities])
@@ -159,6 +167,7 @@ public final class SDKSession: @unchecked Sendable {
                           let ids = params["ids"] as? [String], !ids.isEmpty, ids.allSatisfy({ !$0.isEmpty }), Set(ids).count == ids.count else {
                         throw SDKDomainError("INVALID_ARGUMENT", "Expected unique permission IDs")
                     }
+                    try (self.desktop as? SDKInputGapProviding)?.inputGap?.requireQuiet()
                     response = self.result(id, ["permissions": try self.permissionRequest(ids, cancellation)])
                 } catch let error as SDKDomainError {
                     response = self.error(id, error.code, error.message, effect: error.effect)
@@ -180,6 +189,50 @@ public final class SDKSession: @unchecked Sendable {
             self.send(response)
             _ = self.lock.withLock { self.pending.removeValue(forKey: id) }
         }
+        execution.async {
+            self.admit(id, method, message, cancellation, started: ProcessInfo.processInfo.systemUptime, execute: execute)
+        }
+    }
+
+    private func admit(_ id: String, _ method: String, _ message: SDKMessage, _ token: SDKCancellation,
+                       started: TimeInterval, execute: @escaping @Sendable () -> Void) {
+        guard lock.withLock({ pending[id] === token }) else { return }
+        let resumed = waiting?.token === token
+        if resumed { waiting = nil }
+        guard !token.isCancelled, let provider = desktop as? SDKInputGapProviding, let gap = provider.inputGap,
+              let params = message.value["params"] as? [String: Any], SDKInputGap.protects(method, params) else {
+            execute()
+            return
+        }
+        do throws(SDKDomainError) {
+            guard waiting == nil else {
+                throw SDKDomainError("TARGET_UNAVAILABLE", "Another request is waiting for a desktop input gap")
+            }
+            if let appID = params["appSessionId"] as? String {
+                guard let status = provider.inputTargetStatus(appID) else {
+                    throw SDKDomainError("APP_SESSION_NOT_FOUND", "Application session does not exist")
+                }
+                guard status == "active" else {
+                    throw SDKDomainError("APP_SESSION_STOPPED", "Application control has stopped")
+                }
+            }
+            let elapsed = resumed ? ProcessInfo.processInfo.systemUptime - started : 0
+            if let delay = try gap.delay(elapsed: elapsed) {
+                waiting = (id, token)
+                execution.asyncAfter(deadline: .now() + delay) {
+                    self.admit(id, method, message, token, started: started, execute: execute)
+                }
+                return
+            }
+            execute()
+        } catch {
+            reject(id, error)
+        }
+    }
+
+    private func reject(_ id: String, _ failure: SDKDomainError) {
+        send(error(id, failure.code, failure.message))
+        _ = lock.withLock { pending.removeValue(forKey: id) }
     }
 
     private func result(_ id: String, _ value: Any) -> SDKMessage {
@@ -222,6 +275,10 @@ public final class SDKSession: @unchecked Sendable {
             self.finish(SDKProtocolError("CLEANUP_FAILED: request or output did not settle"))
         }
         execution.async {
+            if let waiting = self.waiting {
+                self.waiting = nil
+                self.reject(waiting.id, SDKDomainError("CANCELLED", "Request cancelled before execution"))
+            }
             do {
                 guard self.controlRequests.wait(timeout: .now() + (self.desktop?.cleanupTimeout ?? 1)) == .success else {
                     throw SDKProtocolError("Application cleanup did not settle")
