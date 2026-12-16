@@ -4,6 +4,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$MinimumScreenshotDimension = 24
+$MinimumScreenshotArea = 20000
+$HangProbeTimeoutMs = 1000
 $DefaultTextLimit = 500
 $AccessibilityTreeMaxNodeCount = 1200
 $AccessibilityTreeMaxDepth = 64
@@ -25,6 +28,116 @@ using System.Text;
 using System.Windows.Automation;
 
 public static class OCUWin32 {
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int valueSize);
+
+    public class TopWindow {
+        public IntPtr Handle, Owner, ContentHandle;
+        public uint ProcessId, HostProcessId;
+        public bool Enabled, Hosted;
+        public string Title, ClassName;
+        public uint Style, ExStyle;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+
+    // Visible top-level windows in z-order, topmost first. A UWP app's window is an ApplicationFrameWindow that
+    // belongs to ApplicationFrameHost.exe; it is reported under the pid of the app whose CoreWindow it hosts.
+    public static System.Collections.Generic.List<TopWindow> TopLevelWindows() {
+        System.Collections.Generic.List<TopWindow> windows = new System.Collections.Generic.List<TopWindow>();
+        EnumWindows(delegate(IntPtr hwnd, IntPtr parameter) {
+            if (!IsWindowVisible(hwnd)) return true;
+            TopWindow window = new TopWindow();
+            window.Handle = hwnd;
+            window.Owner = GetWindow(hwnd, 4 /* GW_OWNER */);
+            window.Enabled = IsWindowEnabled(hwnd);
+            GetWindowThreadProcessId(hwnd, out window.ProcessId);
+            window.HostProcessId = window.ProcessId;
+            // Do not reinterpret an ordinary window just because it has a child with this class name.
+            if (ClassNameOf(hwnd) == "ApplicationFrameWindow") {
+                IntPtr core = FindWindowEx(hwnd, IntPtr.Zero, "Windows.UI.Core.CoreWindow", null);
+                uint corePid;
+                if (core != IntPtr.Zero && GetWindowThreadProcessId(core, out corePid) != 0 && corePid != 0) {
+                    window.Hosted = corePid != window.ProcessId;
+                    window.ContentHandle = core;
+                    window.ProcessId = corePid;
+                }
+            }
+            window.ClassName = ClassNameOf(hwnd);
+            window.Style = (uint)GetWindowLong(hwnd, -16);
+            window.ExStyle = (uint)GetWindowLong(hwnd, -20);
+            System.Text.StringBuilder title = new System.Text.StringBuilder(512);
+            GetWindowText(hwnd, title, title.Capacity);
+            window.Title = title.ToString();
+            windows.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return windows;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    public static extern int GetWindowLong(IntPtr hwnd, int index);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsHungAppWindow(IntPtr hWnd);
+    [DllImport("kernel32.dll", EntryPoint = "SetLastError")]
+    private static extern void ClearLastError(uint error);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hWnd, UInt32 msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+    // A window whose thread has stopped pumping messages: Windows already flags it hung, or it does not answer
+    // WM_NULL within timeoutMs. A handle that is no longer a window is not called hung.
+    public static bool IsHung(IntPtr hWnd, uint timeoutMs) {
+        IntPtr result;
+        if (!IsWindow(hWnd)) return false;
+        if (IsHungAppWindow(hWnd)) return true;
+        ClearLastError(0);
+        if (SendMessageTimeout(hWnd, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero,
+            0x0022 /* SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT */, timeoutMs, out result) != IntPtr.Zero) return false;
+        int error = Marshal.GetLastWin32Error();
+        if (error == 0 || error == 1460 /* ERROR_TIMEOUT */) return true;
+        // A rejected probe (e.g. UIPI) is not evidence that the app hung.
+        throw new System.ComponentModel.Win32Exception(error, "Window response probe failed");
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr info, int length, out int returned);
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+
+    // The process's mandatory integrity level (0x2000 medium, 0x3000 high, 0x4000 system), or -1 if unreadable.
+    public static int IntegrityLevel(uint processId) {
+        IntPtr process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, processId);
+        if (process == IntPtr.Zero) return -1;
+        IntPtr token = IntPtr.Zero, buffer = IntPtr.Zero;
+        try {
+            if (!OpenProcessToken(process, 0x0008 /* TOKEN_QUERY */, out token)) return -1;
+            int length;
+            GetTokenInformation(token, 25 /* TokenIntegrityLevel */, IntPtr.Zero, 0, out length);
+            if (length <= 0) return -1;
+            buffer = Marshal.AllocHGlobal(length);
+            if (!GetTokenInformation(token, 25, buffer, length, out length)) return -1;
+            IntPtr sid = Marshal.ReadIntPtr(buffer); // TOKEN_MANDATORY_LABEL.Label.Sid
+            int count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+            return count == 0 ? -1 : Marshal.ReadInt32(GetSidSubAuthority(sid, (uint)(count - 1)));
+        } finally {
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            if (token != IntPtr.Zero) CloseHandle(token);
+            CloseHandle(process);
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct LASTINPUTINFO { public uint size, tick; }
     [DllImport("user32.dll")]
@@ -559,6 +672,13 @@ function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$b
         throw "Coordinate clicks cannot be delivered to this hosted application while it is in the background; click the element instead, or bring the window to the foreground and retry"
     }
     $clickWindow = [OCUWin32]::ClickTarget($hwnd, $screenX, $screenY)
+    if ($script:OwnedDialog -eq $hwnd -and $count -eq 1 -and $button -in @("", "left") -and
+        $clickWindow -ne $hwnd -and [OCUWin32]::ClassNameOf($clickWindow) -eq "Button") {
+        if (-not [OCUWin32]::PostMessage($clickWindow, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)) {
+            throw "The file dialog button could not be clicked."
+        }
+        return
+    }
     $point = New-Object OCUWin32+POINT
     $point.X = $screenX
     $point.Y = $screenY
@@ -606,32 +726,37 @@ function Send-Drag([IntPtr]$hwnd, [int]$fromX, [int]$fromY, [int]$toX, [int]$toY
         $script:sdkCode = 'UNSUPPORTED_CAPABILITY'
         throw "Dragging cannot be delivered to this hosted application while it is in the background; bring the window to the foreground and retry"
     }
-    $dragWindow = $hwnd
+    $dragWindow = [OCUWin32]::ClickTarget($hwnd, $fromX, $fromY)
+    if ($dragWindow -eq [IntPtr]::Zero) { throw "Drag start is not inside a usable child window" }
+    Assert-WindowResponds $dragWindow 'drag target'
     $start = New-Object OCUWin32+POINT
     $start.X = $fromX
     $start.Y = $fromY
-    [void][OCUWin32]::ScreenToClient($dragWindow, [ref]$start)
+    if (-not [OCUWin32]::ScreenToClient($dragWindow, [ref]$start)) { throw "Drag start changed" }
     $end = New-Object OCUWin32+POINT
     $end.X = $toX
     $end.Y = $toY
-    [void][OCUWin32]::ScreenToClient($dragWindow, [ref]$end)
+    if (-not [OCUWin32]::ScreenToClient($dragWindow, [ref]$end)) { throw "Drag end changed" }
 
     $steps = 12
     $startParam = ConvertTo-LParam $start.X $start.Y
-    [void][OCUWin32]::PostMessage($dragWindow, $WM_MOUSEMOVE, [IntPtr]::Zero, $startParam)
+    Assert-OperationActive
+    if (-not [OCUWin32]::PostMessage($dragWindow, $WM_MOUSEMOVE, [IntPtr]::Zero, $startParam)) { throw "Drag start failed" }
     Assert-OperationActive
     $lastParam = $startParam
+    if (-not [OCUWin32]::PostMessage($dragWindow, $WM_LBUTTONDOWN, [IntPtr]1, $startParam)) { throw "Drag press failed" }
     try {
-        [void][OCUWin32]::PostMessage($dragWindow, $WM_LBUTTONDOWN, [IntPtr]1, $startParam)
         for ($i = 1; $i -le $steps; $i++) {
             Assert-OperationActive
             $x = [int][math]::Round($start.X + (($end.X - $start.X) * $i / $steps))
             $y = [int][math]::Round($start.Y + (($end.Y - $start.Y) * $i / $steps))
             $lastParam = ConvertTo-LParam $x $y
-            [void][OCUWin32]::PostMessage($dragWindow, $WM_MOUSEMOVE, [IntPtr]1, $lastParam)
+            if (-not [OCUWin32]::PostMessage($dragWindow, $WM_MOUSEMOVE, [IntPtr]1, $lastParam)) { throw "Drag movement failed" }
             Start-Sleep -Milliseconds 20
         }
-    } finally { [void][OCUWin32]::PostMessage($dragWindow, $WM_LBUTTONUP, [IntPtr]::Zero, $lastParam) }
+    } finally {
+        if (-not [OCUWin32]::PostMessage($dragWindow, $WM_LBUTTONUP, [IntPtr]::Zero, $lastParam)) { throw "Drag release failed" }
+    }
 }
 
 function Send-Scroll([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$direction, [double]$pages, $bounds) {
@@ -813,39 +938,126 @@ function Send-Key([IntPtr]$hwnd, [string]$key) {
     }
 }
 
-function Resolve-App([string]$query) {
+function Get-VirtualScreenFrame {
+    $x = [OCUWin32]::GetSystemMetrics(76)
+    $y = [OCUWin32]::GetSystemMetrics(77)
+    $width = [OCUWin32]::GetSystemMetrics(78)
+    $height = [OCUWin32]::GetSystemMetrics(79)
+    if ($width -le 0 -or $height -le 0) {
+        return $null
+    }
+    return New-Frame $x $y $width $height
+}
+
+function Test-FrameIntersectsVirtualScreen($frame) {
+    if ($null -eq $frame) {
+        return $false
+    }
+    $virtualScreen = Get-VirtualScreenFrame
+    if ($null -eq $virtualScreen) {
+        return $false
+    }
+    return (
+        $frame.x -lt ($virtualScreen.x + $virtualScreen.width) -and
+        ($frame.x + $frame.width) -gt $virtualScreen.x -and
+        $frame.y -lt ($virtualScreen.y + $virtualScreen.height) -and
+        ($frame.y + $frame.height) -gt $virtualScreen.y
+    )
+}
+
+function Test-CapturableFrame($frame) {
+    if ($null -eq $frame) {
+        return $false
+    }
+    if ($frame.width -lt $MinimumScreenshotDimension -or $frame.height -lt $MinimumScreenshotDimension) {
+        return $false
+    }
+    if (($frame.width * $frame.height) -lt $MinimumScreenshotArea) {
+        return $false
+    }
+    return Test-FrameIntersectsVirtualScreen $frame
+}
+
+function Get-CapturableWindowFrame([IntPtr]$hwnd) {
+    if ($hwnd -eq [IntPtr]::Zero) {
+        return $null
+    }
+    if (-not [OCUWin32]::IsWindowVisible($hwnd) -or [OCUWin32]::IsIconic($hwnd)) {
+        return $null
+    }
+    try {
+        [int]$cloaked = 0
+        $result = [OCUWin32]::DwmGetWindowAttribute($hwnd, 14, [ref]$cloaked, 4)
+        if ($result -ne 0 -or $cloaked -ne 0) {
+            return $null
+        }
+    } catch {
+        # An unknown DWM visibility state is not a trustworthy screenshot
+        # source. Keep the accessibility tree, but fail closed for the image.
+        return $null
+    }
+    $frame = Get-WindowRectFrame $hwnd
+    if (-not (Test-CapturableFrame $frame)) {
+        return $null
+    }
+    return $frame
+}
+
+function Assert-InputAllowed($process) {
+    $own = [OCUWin32]::IntegrityLevel([uint32]$PID)
+    $targets = @([uint32]$process.Id)
+    if ($process.Hosted) { $targets += [uint32]$process.HostProcessId }
+    foreach ($targetId in $targets) {
+        $target = [OCUWin32]::IntegrityLevel($targetId)
+        if ($targetId -eq 0 -or $target -lt 0 -or $own -lt 0) {
+            throw "Cannot verify process integrity levels; no input was sent. Check that the target is still running and accessible, then observe it again."
+        }
+        if ($target -gt $own) {
+            throw "$($process.ProcessName) or its window host runs elevated, at a higher integrity level than Open Computer Use. No input was sent. Run the app without elevation, or run Open Computer Use elevated."
+        }
+    }
+}
+
+function Resolve-App([string]$query, [switch]$NoLaunch, [switch]$SkipModal) {
     $normalized = $query.Trim()
+    if ([string]::IsNullOrWhiteSpace($normalized)) { throw "app query must not be empty" }
     $processQuery = $normalized
     if ($processQuery.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase)) {
         $processQuery = $processQuery.Substring(0, $processQuery.Length - 4)
     }
-    $processes = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 })
+    $windows = @(Get-AppWindows)
     $pidValue = 0
-    if ([int]::TryParse($normalized, [ref]$pidValue)) {
-        $match = $processes | Where-Object { $_.Id -eq $pidValue } | Select-Object -First 1
-        if ($null -ne $match) {
-            return $match
+    $isPid = [int]::TryParse($normalized, [ref]$pidValue)
+    $match = $null
+    # A numeric PID is an identity, never a fallback title or executable name.
+    if ($isPid) {
+        $match = $windows | Where-Object { $_.Id -eq $pidValue } | Select-Object -First 1
+        if ($null -eq $match) { throw "appNotFound(`"$query`")" }
+    } else {
+        $match = Get-TaskbarWindows $windows | Where-Object { $_.TaskbarName -ieq $normalized } | Select-Object -First 1
+    }
+    if ($null -eq $match -and -not $isPid) {
+        foreach ($test in @(
+            { $_.ProcessName -ieq $processQuery },
+            { $_.MainWindowTitle -ieq $normalized },
+            { ([string]$_.MainWindowTitle).IndexOf($normalized, [StringComparison]::OrdinalIgnoreCase) -ge 0 })) {
+            $match = Select-AppWindow @($windows | Where-Object $test)
+            if ($null -ne $match) { break }
         }
     }
-
-    $match = $processes | Where-Object {
-        $_.ProcessName -ieq $processQuery -or
-        "$($_.ProcessName).exe" -ieq $normalized -or
-        $_.MainWindowTitle -ieq $normalized -or
-        $_.MainWindowTitle -ilike "*$normalized*"
-    } | Select-Object -First 1
     if ($null -ne $match) {
-        return $match
+        if ($SkipModal) { return $match }
+        return (Resolve-ModalWindow $match)
     }
 
-    if (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH") {
+    if (-not $NoLaunch -and (Test-EnvFlagEnabled "OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH")) {
         try {
             $started = Start-Process -FilePath $normalized -PassThru
             for ($i = 0; $i -lt 20; $i++) {
                 Start-Sleep -Milliseconds 250
-                $candidate = Get-Process -Id $started.Id -ErrorAction SilentlyContinue
-                if ($null -ne $candidate -and $candidate.MainWindowHandle -ne 0) {
-                    return $candidate
+                $candidate = Get-AppWindows | Where-Object { $_.Id -eq $started.Id } | Select-Object -First 1
+                if ($null -ne $candidate) {
+                    return (Resolve-ModalWindow $candidate)
                 }
             }
         } catch {
@@ -853,6 +1065,207 @@ function Resolve-App([string]$query) {
     }
 
     throw "appNotFound(`"$query`")"
+}
+
+function Test-TaskbarClass([string]$className) {
+    return $className -eq "Shell_TrayWnd" -or $className -eq "Shell_SecondaryTrayWnd"
+}
+
+# A process can own several visible top-level windows, and the topmost is often a 1x1 helper (explorer has many).
+# Prefer the topmost window that can be captured; fall back to the topmost so element actions still resolve.
+function Select-UsableWindow($windowList) {
+    if ($windowList.Count -eq 0) { return $null }
+    foreach ($candidate in $windowList) {
+        if ($null -ne (Get-CapturableWindowFrame ([IntPtr]$candidate.MainWindowHandle))) { return $candidate }
+    }
+    return $windowList[0]
+}
+
+# An app's window for a name or title match: its topmost capturable ordinary window, else its primary taskbar,
+# else another taskbar (explorer with no File Explorer window open; the always-on-top taskbars would otherwise shadow
+# File Explorer), else the topmost.
+function Select-AppWindow($windowList) {
+    if ($windowList.Count -eq 0) { return $null }
+    foreach ($group in @(
+        @($windowList | Where-Object { -not (Test-TaskbarClass $_.WindowClass) }),
+        @($windowList | Where-Object { $_.WindowClass -eq "Shell_TrayWnd" }),
+        @($windowList | Where-Object { $_.WindowClass -eq "Shell_SecondaryTrayWnd" }))) {
+        foreach ($candidate in $group) {
+            if ($null -ne (Get-CapturableWindowFrame ([IntPtr]$candidate.MainWindowHandle))) { return $candidate }
+        }
+    }
+    return $windowList[0]
+}
+
+# The taskbars as app windows named "Taskbar" (the primary, Shell_TrayWnd) and "Taskbar 2", "Taskbar 3", ... for
+# the other monitors' on-screen taskbars, left to right.
+function Get-TaskbarWindows($windows) {
+    $primary = @($windows | Where-Object { $_.WindowClass -eq "Shell_TrayWnd" } | Select-Object -First 1)
+    $secondary = @($windows | Where-Object { $_.WindowClass -eq "Shell_SecondaryTrayWnd" } | ForEach-Object {
+        $frame = Get-CapturableWindowFrame ([IntPtr]$_.MainWindowHandle)
+        if ($null -ne $frame) { [pscustomobject]@{ Window = $_; X = $frame.x; Y = $frame.y } }
+    } | Sort-Object X, Y | ForEach-Object { $_.Window })
+    $number = 1
+    foreach ($window in @($primary) + @($secondary)) {
+        if ($null -eq $window) { continue }
+        $name = if ($number -eq 1) { "Taskbar" } else { "Taskbar $number" }
+        $window | Add-Member -NotePropertyName TaskbarName -NotePropertyValue $name -Force
+        $window.MainWindowTitle = $name
+        $window
+        $number++
+    }
+}
+
+# Follow disabled owners through nested modal dialogs. A cross-process hop
+# requires a unique, directly owned standard dialog on this desktop.
+function Resolve-ModalWindow($match) {
+    if ($match.Enabled) { return $match }
+    $root = $match
+    $seen = @{}
+    $windows = @(Get-AppWindows -IncludeOwned)
+    for ($depth = 0; -not $match.Enabled; $depth++) {
+        $key = [long]$match.MainWindowHandle
+        if ($depth -ge 32 -or $seen.ContainsKey($key)) { throw "Modal window chain changed; observe the app again." }
+        $seen[$key] = $true
+        $children = @($windows | Where-Object { $_.Owner -eq $key })
+        $dialog = $children | Where-Object Id -eq $match.Id | Select-Object -First 1
+        if ($null -eq $dialog -and $match.Id -eq $root.Id) {
+            $standardDialogs = @($children | Where-Object { $_.WindowClass -eq "#32770" -and -not $_.Hosted })
+            if ($standardDialogs.Count -eq 1) { $dialog = $standardDialogs[0] }
+        }
+        if ($null -eq $dialog) { break }
+        $match = $dialog
+    }
+    if ($match.Id -ne $root.Id) {
+        $match | Add-Member -NotePropertyName ModalOwner -NotePropertyValue $root -Force
+    }
+    return $match
+}
+
+# The apps' windows as (process, window) records, topmost first: every visible top-level window without an owner.
+# Process.MainWindowHandle names one window per process and misses UWP apps, whose window belongs to
+# ApplicationFrameHost.exe, so another app's title could match that frame instead.
+function Get-AppWindows([switch]$IncludeOwned) {
+    $names = @{}
+    foreach ($process in (Get-Process)) {
+        $names[[uint32]$process.Id] = $process.ProcessName
+    }
+    foreach ($window in [OCUWin32]::TopLevelWindows()) {
+        if ((-not $IncludeOwned -and $window.Owner -ne [IntPtr]::Zero) -or -not $names.ContainsKey($window.ProcessId)) {
+            continue
+        }
+        [pscustomobject]@{
+            ProcessName = $names[$window.ProcessId]
+            Id = [int]$window.ProcessId
+            MainWindowHandle = $window.Handle
+            MainWindowTitle = $window.Title
+            Enabled = $window.Enabled
+            Hosted = [bool]$window.Hosted
+            HostProcessId = [int]$window.HostProcessId
+            ContentWindowHandle = [long]$window.ContentHandle
+            WindowClass = $window.ClassName
+            Owner = [long]$window.Owner
+            Style = [uint32]$window.Style
+            ExStyle = [uint32]$window.ExStyle
+        }
+    }
+}
+
+# Resolve the app independently so a title on another process cannot claim its name.
+function Resolve-WindowById([string]$query, [long]$windowId) {
+    $window = Get-AppWindows -IncludeOwned | Where-Object { [long]$_.MainWindowHandle -eq $windowId } | Select-Object -First 1
+    if ($null -eq $window) { throw "windowNotFound($windowId): the window is closed or hidden. Run list_windows again." }
+    $app = Resolve-App $query -NoLaunch -SkipModal
+    if ($window.Id -eq $app.Id) { return $window }
+    $modal = Resolve-ModalWindow $app
+    if ([long]$modal.MainWindowHandle -eq $windowId -and $modal.Id -eq $window.Id) { return $modal }
+    throw "Window $windowId belongs to $($window.ProcessName) (pid $($window.Id)), not '$query'."
+}
+
+# Windows the user just opened over an app: its menus, dropdown lists, tool windows and other popups. They are
+# separate top-level windows, so the app's own UI Automation tree does not contain them.
+function Test-PopupWindow($window) {
+    $WS_POPUP = [uint32]2147483648; $WS_EX_TOOLWINDOW = [uint32]0x80; $WS_EX_TOPMOST = [uint32]0x8; $WS_EX_NOACTIVATE = [uint32]0x08000000
+    # Tooltips, shadows, input-method windows, the desktop and the taskbars are popup-styled but are not popups.
+    if ($window.WindowClass -in @("tooltips_class32", "SysShadow", "IME", "MSCTFIME UI", "Progman", "WorkerW") -or (Test-TaskbarClass $window.WindowClass)) { return $false }
+    if ($window.WindowClass -in @("#32768", "ComboLBox")) { return $true }
+    if (([uint32]$window.Style -band $WS_POPUP) -eq 0) { return $false }
+    return ($window.Owner -ne 0) -or (([uint32]$window.ExStyle -band ($WS_EX_TOOLWINDOW -bor $WS_EX_TOPMOST -bor $WS_EX_NOACTIVATE)) -ne 0)
+}
+
+# A popup is usable when it is visible, not cloaked, on screen and at least 20 px each way. Menus are often
+# below the screenshot area minimum that applies to app windows.
+function Get-VisiblePopupFrame([IntPtr]$hwnd) {
+    if ($hwnd -eq [IntPtr]::Zero -or -not [OCUWin32]::IsWindowVisible($hwnd) -or [OCUWin32]::IsIconic($hwnd)) { return $null }
+    try {
+        [int]$cloaked = 0
+        if ([OCUWin32]::DwmGetWindowAttribute($hwnd, 14, [ref]$cloaked, 4) -ne 0 -or $cloaked -ne 0) { return $null }
+    } catch { return $null }
+    $frame = Get-WindowRectFrame $hwnd
+    if ($null -eq $frame -or $frame.width -lt 20 -or $frame.height -lt 20 -or -not (Test-FrameIntersectsVirtualScreen $frame)) { return $null }
+    return $frame
+}
+
+function Test-PopupOwner($window, [long]$targetHandle, $windowsByHandle) {
+    $owner = $window.Owner
+    for ($depth = 0; $owner -ne 0 -and $depth -lt 16; $depth++) {
+        if ($owner -eq $targetHandle) { return $true }
+        $parent = $windowsByHandle[$owner]
+        if ($null -eq $parent -or $parent.Id -ne $window.Id) { return $false }
+        $owner = $parent.Owner
+    }
+    return $false
+}
+
+function Get-PopupWindows($process) {
+    $targetHandle = [long]$process.MainWindowHandle
+    $windows = @(Get-AppWindows -IncludeOwned | Where-Object { $_.Id -eq $process.Id })
+    $windowsByHandle = @{}
+    foreach ($window in $windows) { $windowsByHandle[[long]$window.MainWindowHandle] = $window }
+    return @($windows | Where-Object {
+        [long]$_.MainWindowHandle -ne $targetHandle -and (Test-PopupWindow $_) -and
+            (Test-PopupOwner $_ $targetHandle $windowsByHandle) -and
+            $null -ne (Get-VisiblePopupFrame ([IntPtr]$_.MainWindowHandle))
+    } | Select-Object -First 6)
+}
+
+function List-Windows([string]$query) {
+    $entries = New-Object System.Collections.Generic.List[object]
+    $app = Resolve-App $query -NoLaunch -SkipModal
+    $modal = Resolve-ModalWindow $app
+    $windows = @(Get-AppWindows -IncludeOwned)
+    $taskbars = @{}
+    foreach ($taskbar in @(Get-TaskbarWindows @($windows | Where-Object { $_.Owner -eq 0 }))) {
+        $taskbars[[long]$taskbar.MainWindowHandle] = $taskbar.TaskbarName
+    }
+    foreach ($window in $windows) {
+        if ($window.Id -ne $app.Id -and
+            ($window.Id -ne $modal.Id -or $window.MainWindowHandle -ne $modal.MainWindowHandle)) { continue }
+        $isPopup = Test-PopupWindow $window
+        $handle = [long]$window.MainWindowHandle
+        $frame = if ($isPopup) { Get-VisiblePopupFrame ([IntPtr]$handle) } else { Get-CapturableWindowFrame ([IntPtr]$handle) }
+        if ($null -eq $frame) { continue }
+        $kind = if ($taskbars.ContainsKey($handle)) { "taskbar" } elseif ($isPopup) { "popup" } elseif ($window.Owner -ne 0) { "owned" } else { "window" }
+        $entries.Add([ordered]@{
+            window_id = $handle
+            title = (Limit-Text $window.MainWindowTitle 120)
+            pid = [int]$window.Id
+            kind = $kind
+            class = [string]$window.WindowClass
+            owner_window_id = [long]$window.Owner
+            enabled = [bool]$window.Enabled
+            bounds = @{ x = $frame.x; y = $frame.y; w = $frame.width; h = $frame.height }
+        })
+    }
+    return (@{ windows = @($entries.ToArray()) } | ConvertTo-Json -Depth 5 -Compress)
+}
+
+# A window whose thread has stopped pumping messages holds every UI Automation call and SendMessage made on it, so
+# each call would run into the bridge timeout. Two unanswered probes tell a hung window from one busy for a moment.
+function Assert-WindowResponds([IntPtr]$hwnd, [string]$name) {
+    if ([OCUWin32]::IsHung($hwnd, $HangProbeTimeoutMs) -and [OCUWin32]::IsHung($hwnd, $HangProbeTimeoutMs)) {
+        throw "$name is not responding: its window did not answer within $(2 * $HangProbeTimeoutMs / 1000) s. Try again once it responds."
+    }
 }
 
 function Get-ProcessWindows([int]$processId) {
@@ -863,6 +1276,7 @@ function Get-WindowHostedProcessId([IntPtr]$hwnd, [int]$hostProcessId) {
     if ([OCUWin32]::ClassNameOf($hwnd) -ne 'ApplicationFrameWindow') {
         return [int]$hostProcessId
     }
+    Assert-WindowResponds $hwnd 'ApplicationFrameHost'
     try {
         $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
         $condition = New-Object Windows.Automation.NotCondition (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $hostProcessId)
@@ -926,6 +1340,8 @@ function Get-MainElement($process, [long]$windowHandle = 0) {
     if ($windowHandle -eq 0 -and $null -ne $script:TargetHwnd) { $windowHandle = [long]$script:TargetHwnd }
     $hwnd = if ($windowHandle -ne 0) { [IntPtr][long]$windowHandle } else { [IntPtr][long]$process.MainWindowHandle }
     if ($hwnd -ne [IntPtr]::Zero -and [OCUWin32]::IsAlive($hwnd)) {
+        Assert-WindowResponds $hwnd $process.ProcessName
+        if ($process.Hosted) { Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $process.ProcessName }
         return [Windows.Automation.AutomationElement]::FromHandle($hwnd)
     }
     if ($windowHandle -ne 0) { throw 'The selected window is no longer available' }
@@ -1221,7 +1637,8 @@ function Get-PrioritizedTree($root, [int]$MaxNodes, [int]$MaxDepth) {
     [pscustomobject]@{ nodes = @($selected | Sort-Object path); truncated = $state.truncated; reasons = @($state.reasons) }
 }
 
-function Render-Tree($element, $windowBounds, $TextLimit = $script:DefaultTextLimit, [int]$MaxTreeNodes = $script:AccessibilityTreeMaxNodeCount, [int]$MaxTreeDepth = $script:AccessibilityTreeMaxDepth) {
+function Render-Tree($element, $windowBounds, $TextLimit = $script:DefaultTextLimit, [int]$MaxTreeNodes = $script:AccessibilityTreeMaxNodeCount, [int]$MaxTreeDepth = $script:AccessibilityTreeMaxDepth, [int]$StartIndex = 0) {
+    $paths = New-Object System.Collections.Generic.List[string]
     $records = New-Object System.Collections.Generic.List[object]
     $lines = New-Object System.Collections.Generic.List[string]
     $effectiveMaxTreeNodes = if ($MaxTreeNodes -gt 0) { $MaxTreeNodes } else { $script:AccessibilityTreeMaxNodeCount }
@@ -1239,7 +1656,8 @@ function Render-Tree($element, $windowBounds, $TextLimit = $script:DefaultTextLi
     foreach ($work in $plan.nodes) {
         Assert-OperationActive
         $depth = $work.depth
-        $index = $records.Count
+        $paths.Add([string]$work.path)
+        $index = $StartIndex + $records.Count
         $record = Get-TreeRecord $work.node $index $windowBounds $TextLimit
         $parentPath = if ($work.path.Contains('/')) { $work.path.Substring(0, $work.path.LastIndexOf('/')) } else { $null }
         $parent = if ($null -ne $parentPath -and $parents.ContainsKey($parentPath)) { $parents[$parentPath] } else { -1 }
@@ -1274,6 +1692,7 @@ function Render-Tree($element, $windowBounds, $TextLimit = $script:DefaultTextLi
 
     [pscustomobject]@{
         truncated = @($truncated)
+        paths = $paths.ToArray()
         records = $records.ToArray()
         lines = $lines.ToArray()
     }
@@ -1291,8 +1710,8 @@ function Test-WindowCaptureBounds($bounds, [IntPtr]$hwnd) {
         $current.width -eq $bounds.width -and $current.height -eq $bounds.height
 }
 
-function Capture-WindowPngBase64($bounds, [IntPtr]$hwnd) {
-    if (-not (Test-WindowCaptureBounds $bounds $hwnd)) {
+function Capture-WindowPngBase64($bounds, [IntPtr]$hwnd, $popups = @()) {
+    if (-not (Test-WindowCaptureBounds $bounds $hwnd) -or -not (Test-CapturableFrame $bounds)) {
         return $null
     }
     $bitmap = $null
@@ -1301,12 +1720,33 @@ function Capture-WindowPngBase64($bounds, [IntPtr]$hwnd) {
     try {
         $bitmap = New-Object System.Drawing.Bitmap ([int][math]::Round($bounds.width)), ([int][math]::Round($bounds.height))
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-        # Capture the requested HWND even when another app covers it.
+        Assert-InputWindowBounds $hwnd $bounds
+        # PW_RENDERFULLCONTENT captures the requested HWND even when occluded.
+        # Never substitute desktop pixels on failure: they may belong to another app.
+        # The bridge process has a 30-second timeout for unresponsive renderers.
         $hdc = $graphics.GetHdc()
         try {
             if (-not [OCUWin32]::PrintWindow($hwnd, $hdc, 2)) { return $null }
         } finally { $graphics.ReleaseHdc($hdc) }
-        if (-not (Test-WindowCaptureBounds $bounds $hwnd)) { return $null }
+        Assert-InputWindowBounds $hwnd $bounds
+        # Draw open popups (menus, dropdowns) where they sit over the window, bottom of the z-order first. Each is
+        # captured from its own HWND, so pixels from unrelated windows are still never included.
+        $popupList = @($popups)
+        for ($i = $popupList.Count - 1; $i -ge 0; $i--) {
+            $popupHwnd = [IntPtr]$popupList[$i].MainWindowHandle
+            $popupFrame = Get-VisiblePopupFrame $popupHwnd
+            if ($null -eq $popupFrame -or -not (Test-WindowCaptureBounds $popupFrame $popupHwnd) -or
+                [OCUWin32]::OwnerProcessOf($popupHwnd) -ne [uint32]$popupList[$i].HostProcessId) { continue }
+            Assert-WindowResponds $popupHwnd 'popup'
+            $popupBitmap = New-Object System.Drawing.Bitmap ([int][math]::Round($popupFrame.width)), ([int][math]::Round($popupFrame.height))
+            try {
+                $popupGraphics = [System.Drawing.Graphics]::FromImage($popupBitmap)
+                $popupHdc = $popupGraphics.GetHdc()
+                $captured = $false
+                try { $captured = [OCUWin32]::PrintWindow($popupHwnd, $popupHdc, 2) } finally { $popupGraphics.ReleaseHdc($popupHdc); $popupGraphics.Dispose() }
+                if ($captured) { $graphics.DrawImage($popupBitmap, [float]($popupFrame.x - $bounds.x), [float]($popupFrame.y - $bounds.y)) }
+            } finally { $popupBitmap.Dispose() }
+        }
         $stream = New-Object System.IO.MemoryStream
         $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
         $bytes = $stream.ToArray()
@@ -1320,10 +1760,19 @@ function Capture-WindowPngBase64($bounds, [IntPtr]$hwnd) {
     }
 }
 
-function Get-FocusedSummary($processId, $TextLimit = $script:DefaultTextLimit) {
+function Test-FocusInWindow($focused, $root) {
+    if ($null -eq $root) { return $true }
+    for ($depth = 0; $null -ne $focused -and $depth -lt 64; $depth++) {
+        if ($root.Equals($focused)) { return $true }
+        $focused = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($focused)
+    }
+    return $false
+}
+
+function Get-FocusedSummary($processId, $TextLimit = $script:DefaultTextLimit, $root = $null) {
     try {
         $focused = [Windows.Automation.AutomationElement]::FocusedElement
-        if ($null -ne $focused -and $focused.Current.ProcessId -eq $processId) {
+        if ($null -ne $focused -and $focused.Current.ProcessId -eq $processId -and (Test-FocusInWindow $focused $root)) {
             $role = $focused.Current.LocalizedControlType
             $name = Limit-Text $focused.Current.Name $TextLimit
             if ([string]::IsNullOrWhiteSpace($name)) {
@@ -1336,6 +1785,8 @@ function Get-FocusedSummary($processId, $TextLimit = $script:DefaultTextLimit) {
     return $null
 }
 
+# Three states: false is a known non-Chromium window; null means classification
+# failed. Unknown windows omit optional selected text instead of probing a risky provider.
 function Test-ChromiumWindow($processId) {
     try {
         $process = Get-Process -Id $processId -ErrorAction Stop
@@ -1358,7 +1809,7 @@ function Read-SafeSelectedText($focused, $TextLimit) {
     return $null
 }
 
-function Get-SelectedText($processId, $TextLimit = $script:DefaultTextLimit) {
+function Get-SelectedText($processId, $TextLimit = $script:DefaultTextLimit, $root = $null) {
     # Chromium and Electron UIA providers raise an uncatchable AccessViolationException
     # inside TextPatternRange.GetText, which terminates the PowerShell runspace and
     # fails every observation/action for that app. Skip the selection read for them.
@@ -1367,7 +1818,7 @@ function Get-SelectedText($processId, $TextLimit = $script:DefaultTextLimit) {
     }
     try {
         $focused = [Windows.Automation.AutomationElement]::FocusedElement
-        if ($null -eq $focused -or $focused.Current.ProcessId -ne $processId) {
+        if ($null -eq $focused -or $focused.Current.ProcessId -ne $processId -or -not (Test-FocusInWindow $focused $root)) {
             return $null
         }
         return Read-SafeSelectedText $focused $TextLimit
@@ -1393,32 +1844,100 @@ function Resolve-ObservationOptions($operation) {
 
 function Resolve-OperationWindow($process, $operation) {
     if ($operation.expected_pid -and [int]$operation.expected_pid -ne [int]$process.Id) {
-        throw 'staleSnapshot: the observed application has restarted; get_app_state is required'
+        throw 'staleSnapshot: Target process/window changed; the observed application has restarted; get_app_state is required'
     }
     $hwnd = if ($operation.windowHandle) { [IntPtr][long]$operation.windowHandle } else { [IntPtr][long]$process.MainWindowHandle }
-    if ($operation.windowHandle -and (-not [OCUWin32]::IsAlive($hwnd) -or [OCUWin32]::OwnerProcessOf($hwnd) -ne [uint32]$process.Id)) {
-        throw 'staleSnapshot: the observed window is no longer owned by the application; get_app_state is required'
+    $owner = if ($process.Hosted) { $process.HostProcessId } else { $process.Id }
+    if (($process.Hosted -or $process.ModalOwner) -and $hwnd -ne $process.MainWindowHandle) {
+        throw 'staleSnapshot: Target process/window changed; run get_app_state before acting.'
+    }
+    if ($operation.windowHandle -and (-not [OCUWin32]::IsAlive($hwnd) -or [OCUWin32]::OwnerProcessOf($hwnd) -ne [uint32]$owner)) {
+        throw 'staleSnapshot: Target process/window changed; the observed window is no longer owned by the application; get_app_state is required'
     }
     return $hwnd
 }
 
-function Build-Snapshot([string]$query, $TextLimit = $script:DefaultTextLimit, [int]$MaxTreeNodes = $script:AccessibilityTreeMaxNodeCount, [int]$MaxTreeDepth = $script:AccessibilityTreeMaxDepth, [bool]$IncludeAX = $true, [bool]$IncludeScreenshot = $true) {
-    if (-not $IncludeAX -and -not $IncludeScreenshot) { throw "At least one observation channel is required" }
-    $process = Resolve-App $query
-    $hwnd = Resolve-OperationWindow $process ([pscustomobject]@{ windowHandle = $script:TargetHwnd })
-    $element = Get-MainElement $process $hwnd
-    $bounds = Get-WindowBounds $process $element $hwnd
-    $rendered = if ($IncludeAX) { Render-Tree $element $bounds $TextLimit $MaxTreeNodes $MaxTreeDepth } else { @{ records = @(); lines = @(); truncated = @() } }
-    $image = if ($IncludeScreenshot) { Capture-WindowPngBase64 $bounds $hwnd } else { $null }
-    $focus = if ($IncludeAX) { Get-FocusedSummary $process.Id $TextLimit } else { $null }
-    $selection = if ($IncludeAX) { Get-SelectedText $process.Id $TextLimit } else { $null }
+function Build-Snapshot([string]$query, $TextLimit = $script:DefaultTextLimit, [int]$MaxTreeNodes = $script:AccessibilityTreeMaxNodeCount, [int]$MaxTreeDepth = $script:AccessibilityTreeMaxDepth, [bool]$IncludeAX = $true, [bool]$IncludeScreenshot = $true, [long]$WindowId = 0, [switch]$FallBackToApp) {
+    if (-not $IncludeAX -and -not $IncludeScreenshot) {
+        throw "At least one of include_ax or include_screenshot must be true"
+    }
+    $process = $null
+    if ($WindowId -gt 0) {
+        try { $process = Resolve-WindowById $query $WindowId }
+        catch { if (-not $FallBackToApp -or $_.Exception.Message -notmatch '^windowNotFound') { throw } }
+    }
+    $windowBound = $null -ne $process
+    if (-not $windowBound) { $process = Resolve-App $query }
+    $script:TargetHwnd = [long]$process.MainWindowHandle
+    $element = Get-MainElement $process
+    $bounds = Get-WindowBounds $process $element
+    $rendered = @{ lines = @(); records = @() }
+    $focus = $null
+    $selection = $null
+    $image = $null
+    $popups = @(Get-PopupWindows $process)
+    if ($IncludeAX) {
+        $nodeBudget = if ($MaxTreeNodes -gt 0) { $MaxTreeNodes } else { $script:AccessibilityTreeMaxNodeCount }
+        # Popups are small and are what the user just opened, so they keep a share of the node budget.
+        $popupReserve = if ($popups.Count -gt 0) { [int][math]::Min(300, [math]::Floor($nodeBudget / 4)) } else { 0 }
+        $rendered = Render-Tree $element $bounds $TextLimit ([math]::Max(1, $nodeBudget - $popupReserve)) $MaxTreeDepth
+        $records = New-Object System.Collections.Generic.List[object]
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($record in $rendered.records) { $records.Add($record) }
+        foreach ($line in $rendered.lines) { $lines.Add($line) }
+        $mainPaths = @($rendered.paths)
+        foreach ($popup in $popups) {
+            # UI Automation already lists owned popups (WPF menus, for example) under their owner. Tag that subtree
+            # with the popup's HWND so actions reach it, instead of rendering it twice.
+            $rootIndex = -1
+            for ($i = 0; $i -lt $rendered.records.Count; $i++) {
+                if ([long]$rendered.records[$i].nativeWindowHandle -eq [long]$popup.MainWindowHandle) { $rootIndex = $i; break }
+            }
+            if ($rootIndex -ge 0) {
+                $rootPath = $mainPaths[$rootIndex]
+                for ($i = 0; $i -lt $rendered.records.Count; $i++) {
+                    if ($i -eq $rootIndex -or $mainPaths[$i].StartsWith($rootPath + '/')) {
+                        $rendered.records[$i] | Add-Member -NotePropertyName windowHandle -NotePropertyValue ([long]$popup.MainWindowHandle) -Force
+                    }
+                }
+                continue
+            }
+            $remaining = $nodeBudget - $records.Count
+            if ($remaining -le 0) { $lines.Add('[Popup windows omitted: the node budget is spent.]'); break }
+            $popupHwnd = [IntPtr]$popup.MainWindowHandle
+            $popupFrame = Get-VisiblePopupFrame $popupHwnd
+            if ($null -eq $popupFrame -or -not (Test-WindowCaptureBounds $popupFrame $popupHwnd) -or
+                [OCUWin32]::OwnerProcessOf($popupHwnd) -ne [uint32]$popupList[$i].HostProcessId) { continue }
+            Assert-WindowResponds $popupHwnd 'popup'
+            $label = if ([string]::IsNullOrWhiteSpace($popup.MainWindowTitle)) { $popup.WindowClass } else { Limit-Text $popup.MainWindowTitle $TextLimit }
+            $lines.Add(("Popup window {0} ({1}) Frame: {{x: {2}, y: {3}, width: {4}, height: {5}}}" -f [long]$popupHwnd, $label,
+                [int][math]::Round($popupFrame.x - $bounds.x), [int][math]::Round($popupFrame.y - $bounds.y), [int][math]::Round($popupFrame.width), [int][math]::Round($popupFrame.height)))
+            try {
+                Assert-WindowResponds $popupHwnd $process.ProcessName
+                $popupTree = Render-Tree ([Windows.Automation.AutomationElement]::FromHandle($popupHwnd)) $bounds $TextLimit $remaining $MaxTreeDepth $records.Count
+                foreach ($record in $popupTree.records) {
+                    $record | Add-Member -NotePropertyName windowHandle -NotePropertyValue ([long]$popupHwnd) -Force
+                    $records.Add($record)
+                }
+                foreach ($line in $popupTree.lines) { $lines.Add($line) }
+            } catch {
+                $lines.Add("[Popup window $([long]$popupHwnd) could not be read: $($_.Exception.Message)]")
+            }
+        }
+        $rendered = @{ lines = $lines.ToArray(); records = $records.ToArray() }
+        $focusRoot = if ($windowBound) { $element } else { $null }
+        $focus = Get-FocusedSummary $process.Id $TextLimit $focusRoot
+        $selection = Get-SelectedText $process.Id $TextLimit $focusRoot
+    }
+    if ($IncludeScreenshot) { $image = Capture-WindowPngBase64 $bounds ([IntPtr]$process.MainWindowHandle) $popups }
     [pscustomobject]@{
         app = [pscustomobject]@{
             name = $process.ProcessName
             bundleIdentifier = $process.ProcessName
             pid = [int]$process.Id
         }
-        windowHandle = [long]$hwnd
+        windowHandle = [long]$process.MainWindowHandle
+        windowBound = $windowBound
         windowTitle = Limit-Text $process.MainWindowTitle $TextLimit
         windowBounds = $bounds
         screenshotPngBase64 = $image
@@ -1431,12 +1950,23 @@ function Build-Snapshot([string]$query, $TextLimit = $script:DefaultTextLimit, [
 
 function List-Apps {
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($process in (Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | Sort-Object ProcessName, Id)) {
+    $windows = @(Get-AppWindows)
+    # Each app with the window Resolve-App picks for it: its topmost capturable window, taskbars aside.
+    $apps = @($windows | Where-Object { -not (Test-TaskbarClass $_.WindowClass) } | Group-Object Id | ForEach-Object { Select-UsableWindow @($_.Group) })
+    foreach ($process in ($apps | Sort-Object ProcessName, Id)) {
+        if ($null -eq (Get-CapturableWindowFrame ([IntPtr]$process.MainWindowHandle))) {
+            continue
+        }
         $title = $process.MainWindowTitle
         if ([string]::IsNullOrWhiteSpace($title)) {
             $title = "untitled"
         }
         $lines.Add(("{0} -- {1} [running, pid={2}, window={3}]" -f $process.ProcessName, $process.ProcessName, $process.Id, $title))
+    }
+    foreach ($taskbar in @(Get-TaskbarWindows $windows)) {
+        $frame = Get-CapturableWindowFrame ([IntPtr]$taskbar.MainWindowHandle)
+        if ($null -eq $frame) { continue }
+        $lines.Add(("{0} -- {1} [running, pid={2}, window={0} at {3},{4} {5}x{6}]" -f $taskbar.TaskbarName, $taskbar.ProcessName, $taskbar.Id, $frame.x, $frame.y, $frame.width, $frame.height))
     }
     return ($lines -join "`n")
 }
@@ -1468,7 +1998,16 @@ function Get-AllElements($root) {
 
 function Find-Element($process, $record) {
     if ($null -eq $record) { return $null }
-    foreach ($element in (Get-AllElements (Get-MainElement $process))) {
+    $root = $null
+    if ($null -ne $record.windowHandle -and [long]$record.windowHandle -gt 0 -and [long]$record.windowHandle -ne [long]$process.MainWindowHandle) {
+        $popup = @(Get-PopupWindows $process | Where-Object { [long]$_.MainWindowHandle -eq [long]$record.windowHandle })
+        if ($popup.Count -eq 0) { throw "The popup window holding element $($record.index) closed. Run get_app_state again before acting; nothing was sent." }
+        Assert-WindowResponds ([IntPtr][long]$record.windowHandle) $process.ProcessName
+        $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$record.windowHandle)
+    } else {
+        $root = Get-MainElement $process
+    }
+    foreach ($element in (Get-AllElements $root)) {
         try {
             if (-not (Same-RuntimeId @($element.GetRuntimeId()) @($record.runtimeId))) { continue }
             $current = $element.Current
@@ -1506,6 +2045,43 @@ function Get-CurrentPatternOrNull($element, $pattern) {
     }
 }
 
+function Wait-PatternState([scriptblock]$reached) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $held = $false
+        try { $held = [bool](& $reached) } catch { }
+        if ($held) { return $true }
+        if ($clock.Elapsed.TotalSeconds -ge 0.6) { return $false }
+        Start-Sleep -Milliseconds 50
+    }
+}
+
+function Invoke-VerifiedToggle($pattern) {
+    $before = [string]$pattern.Current.ToggleState
+    $pattern.Toggle()
+    if (-not (Wait-PatternState { [string]$pattern.Current.ToggleState -ne $before })) {
+        throw "Toggle could not be verified: the control still reads $before. Read its state before retrying; the toggle may still apply."
+    }
+}
+
+function Invoke-VerifiedSelect($pattern) {
+    $pattern.Select()
+    if (-not (Wait-PatternState { $pattern.Current.IsSelected })) {
+        throw "Select could not be verified: the item is still not selected. Read its state before retrying; the selection may still apply."
+    }
+}
+
+function Invoke-VerifiedDisclosure($pattern, [bool]$expand) {
+    if ($expand) { $pattern.Expand() } else { $pattern.Collapse() }
+    if (-not (Wait-PatternState {
+        $state = [string]$pattern.Current.ExpandCollapseState
+        if ($expand) { $state -eq "Expanded" -or $state -eq "PartiallyExpanded" } else { $state -eq "Collapsed" }
+    })) {
+        $action = if ($expand) { "Expand" } else { "Collapse" }
+        throw "$action could not be verified: the item still reads $($pattern.Current.ExpandCollapseState). Read its state before retrying; the change may still apply."
+    }
+}
+
 function Invoke-PreferredClick($element) {
     $invoke = Get-CurrentPatternOrNull $element ([Windows.Automation.InvokePattern]::Pattern)
     if ($null -ne $invoke) {
@@ -1514,12 +2090,12 @@ function Invoke-PreferredClick($element) {
     }
     $selection = Get-CurrentPatternOrNull $element ([Windows.Automation.SelectionItemPattern]::Pattern)
     if ($null -ne $selection) {
-        $selection.Select()
+        Invoke-VerifiedSelect $selection
         return $true
     }
     $toggle = Get-CurrentPatternOrNull $element ([Windows.Automation.TogglePattern]::Pattern)
     if ($null -ne $toggle) {
-        $toggle.Toggle()
+        Invoke-VerifiedToggle $toggle
         return $true
     }
     return $false
@@ -1533,19 +2109,19 @@ function Invoke-SecondaryAction($element, [string]$action) {
         }
         "toggle" {
             $pattern = Get-CurrentPatternOrNull $element ([Windows.Automation.TogglePattern]::Pattern)
-            if ($null -ne $pattern) { $pattern.Toggle(); return }
+            if ($null -ne $pattern) { Invoke-VerifiedToggle $pattern; return }
         }
         "select" {
             $pattern = Get-CurrentPatternOrNull $element ([Windows.Automation.SelectionItemPattern]::Pattern)
-            if ($null -ne $pattern) { $pattern.Select(); return }
+            if ($null -ne $pattern) { Invoke-VerifiedSelect $pattern; return }
         }
         "expand" {
             $pattern = Get-CurrentPatternOrNull $element ([Windows.Automation.ExpandCollapsePattern]::Pattern)
-            if ($null -ne $pattern) { $pattern.Expand(); return }
+            if ($null -ne $pattern) { Invoke-VerifiedDisclosure $pattern $true; return }
         }
         "collapse" {
             $pattern = Get-CurrentPatternOrNull $element ([Windows.Automation.ExpandCollapsePattern]::Pattern)
-            if ($null -ne $pattern) { $pattern.Collapse(); return }
+            if ($null -ne $pattern) { Invoke-VerifiedDisclosure $pattern $false; return }
         }
         "scrollintoview" {
             $pattern = Get-CurrentPatternOrNull $element ([Windows.Automation.ScrollItemPattern]::Pattern)
@@ -1585,7 +2161,7 @@ function Invoke-Scroll($element, [string]$direction, [double]$pages) {
         try {
             $scroll.Scroll($horizontal, $vertical)
         } catch {
-            return $false
+            throw "ScrollPattern failed after $i completed page calls; scrolling may already have occurred. Run get_app_state before retrying. No wheel fallback was sent."
         }
         Start-Sleep -Milliseconds 40
     }
@@ -1857,21 +2433,55 @@ $operation = $operationJson | ConvertFrom-Json
 try {
     if ($operation.tool -eq "list_apps") {
         $response = [pscustomobject]@{ ok = $true; text = (List-Apps) }
+    } elseif ($operation.tool -eq "list_windows") {
+        $response = [pscustomobject]@{ ok = $true; text = (List-Windows ([string]$operation.app)) }
     } elseif ($operation.tool -eq "get_app_state") {
-        $observe = Resolve-ObservationOptions $operation
-        $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app (Resolve-TextLimit $operation.text_limit) ([int]$operation.max_tree_nodes) ([int]$operation.max_tree_depth) $observe.include_ax $observe.include_screenshot) }
+        $observation = Resolve-ObservationOptions $operation
+        $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app (Resolve-TextLimit $operation.text_limit) ([int]$operation.max_tree_nodes) ([int]$operation.max_tree_depth) $observation.include_ax $observation.include_screenshot ([long]$operation.window_id)) }
     } else {
-        $process = Resolve-App $operation.app
+        # Act on the window the caller observed (window_id), not whichever window of the app is now on top.
+        $process = if ([long]$operation.window_id -gt 0) { Resolve-WindowById $operation.app ([long]$operation.window_id) } else { Resolve-App $operation.app }
         $hwnd = Resolve-OperationWindow $process $operation
-        $script:TargetHwnd = $hwnd
+        if ($hwnd -ne $process.MainWindowHandle) {
+            $process = Resolve-WindowById $operation.app ([long]$hwnd)
+        }
+        if ($process.Enabled -eq $false) { throw "Target window is disabled and no active modal window was found; observe the app again before input." }
+        if ($null -ne $process.ModalOwner) { Assert-InputAllowed $process.ModalOwner }
+        Assert-InputAllowed $process
+        # Before anything is sent: input posted to a hung window waits in its queue and lands whenever it recovers.
+        Assert-WindowResponds $hwnd $process.ProcessName
+        if ($process.Hosted) { Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $process.ProcessName }
+        if ($process.Hosted -and $operation.tool -eq "press_key") {
+            throw "Posted keys to a hosted app frame are unsupported."
+        }
         $windowBounds = $operation.windowBounds
         $element = Find-Element $process $operation.element
+        if ($null -ne $element -and $null -ne $operation.element.windowHandle -and [long]$operation.element.windowHandle -gt 0 -and [long]$operation.element.windowHandle -ne [long]$hwnd) {
+            # A popup element: its frame is relative to the observed window. Re-express it relative to the popup
+            # and deliver any posted fallback to the popup's HWND.
+            $popupHwnd = [IntPtr][long]$operation.element.windowHandle
+            $popupBounds = Get-VisiblePopupFrame $popupHwnd
+            if ($null -eq $popupBounds) { throw "The popup window holding element $($operation.element.index) is no longer visible. Run get_app_state again; nothing was sent." }
+            Assert-WindowResponds $popupHwnd $process.ProcessName
+            if ($null -ne $operation.element.frame -and $null -ne $windowBounds) {
+                $operation.element.frame = New-Frame ($operation.element.frame.x + $windowBounds.x - $popupBounds.x) ($operation.element.frame.y + $windowBounds.y - $popupBounds.y) $operation.element.frame.width $operation.element.frame.height
+            }
+            $windowBounds = $popupBounds
+            $hwnd = $popupHwnd
+            $script:PopupTargetHwnd = $popupHwnd
+        }
 
+        if ($null -ne $process.ModalOwner -and $process.WindowClass -eq "#32770") {
+            $script:OwnedDialog = $process.MainWindowHandle
+        }
+        $script:TargetHwnd = $hwnd
+        $operation | Add-Member -NotePropertyName windowHandle -NotePropertyValue ([long]$hwnd) -Force
+        $operation | Add-Member -NotePropertyName windowBounds -NotePropertyValue $windowBounds -Force
         Invoke-Operation $process $operation $element
 
         Start-Sleep -Milliseconds 120
         try {
-            $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app) }
+            $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app -WindowId ([long]$operation.window_id) -FallBackToApp) }
         } catch {
             $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
         }

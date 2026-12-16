@@ -48,6 +48,9 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 	case "list_apps":
 		return s.listApps()
 	case "get_app_state":
+		if placement, ok := args["window_placement"]; ok && placement != "keep" {
+			return textResult("window_placement is no longer supported", true)
+		}
 		maxTreeNodes, err := optionalPositiveInt(args, "max_tree_nodes")
 		if err != nil {
 			return textResult(err.Error(), true)
@@ -382,6 +385,12 @@ func globalTarget(snapshot *appSnapshot) desktop.GlobalTarget {
 
 // screenPoint maps an element centre or window-relative x/y to the screen using
 // the accessible window bounds that the element frames are relative to.
+// Check both the requested coordinate and the actual pixel after rounding.
+func insideWindowAxis(origin, size, offset float64) bool {
+	pixel := math.Round(origin+offset) - origin
+	return offset >= 0 && offset < size && pixel >= 0 && pixel < size
+}
+
 func screenPoint(snapshot *appSnapshot, record *elementRecord, x, y *float64) (desktop.Point, error) {
 	bounds := snapshot.WindowBounds
 	if bounds == nil {
@@ -392,6 +401,9 @@ func screenPoint(snapshot *appSnapshot, record *elementRecord, x, y *float64) (d
 			return desktop.Point{}, fmt.Errorf("element %d has no frame for a pointer click", record.Index)
 		}
 		return desktop.Point{X: bounds.X + record.Frame.X + record.Frame.Width/2, Y: bounds.Y + record.Frame.Y + record.Frame.Height/2}, nil
+	}
+	if x == nil || y == nil || !insideWindowAxis(bounds.X, bounds.Width, *x) || !insideWindowAxis(bounds.Y, bounds.Height, *y) {
+		return desktop.Point{}, errors.New("point is outside the observed window")
 	}
 	return desktop.Point{X: bounds.X + *x, Y: bounds.Y + *y}, nil
 }
@@ -552,7 +564,10 @@ func (s *service) drag(app string, fromX, fromY, toX, toY *float64) toolCallResu
 	if err != nil {
 		return textResult(err.Error(), true)
 	}
-	to, _ := screenPoint(snapshot, nil, toX, toY)
+	to, err := screenPoint(snapshot, nil, toX, toY)
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
 	return s.act(app, snapshot, func(ctx context.Context) error {
 		return s.engine.Drag(ctx, globalTarget(snapshot), from, to)
 	})

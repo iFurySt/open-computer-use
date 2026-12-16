@@ -22,7 +22,7 @@ final class LockedUseDisplayPreflightTests: XCTestCase {
     func testCancellationDuringDisplayPreparationNeverBeginsLease() {
         var releases = 0
         let cancellation = SDKCancellation()
-        let client = LockedUseConnection(clientSocket: -1, prepareDisplay: { token in
+        let client = LockedUseConnection(clientSocket: -1, agentSocketMissing: { false }, prepareDisplay: { token in
             token?.cancel()
             return LockedUseDisplayHold(releaseAssertion: { releases += 1 })
         }, connectForAcquisition: { _ in
@@ -206,10 +206,39 @@ final class LockedUseDisplayPreflightTests: XCTestCase {
         XCTAssertEqual(releases, 1)
     }
 
+    func testMissingAgentSocketSkipsDisplayPreparation() {
+        let client = LockedUseConnection(clientSocket: -1, agentSocketMissing: { true },
+            prepareDisplay: { _ in XCTFail("Missing Locked Use must not wake the display"); return nil },
+            connectForAcquisition: { _ in
+                XCTFail("Missing socket must not start acquisition")
+                throw POSIXError(.ENOENT)
+            })
+        XCTAssertThrowsError(try client.acquire(session: .init(state: .locked, userID: 501, auditSessionID: 42))) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Mac is locked"))
+        }
+    }
+
+    func testUnavailableBrokerExplainsLockedSessionAndReleasesHold() {
+        for code in [POSIXErrorCode.ENOENT, .ECONNREFUSED] {
+            var releases = 0
+            let client = LockedUseConnection(clientSocket: -1, agentSocketMissing: { false },
+                prepareDisplay: { _ in LockedUseDisplayHold(releaseAssertion: { releases += 1 }) },
+                connectForAcquisition: { _ in throw POSIXError(code) })
+            XCTAssertThrowsError(try client.acquire(session: .init(state: .locked, userID: 501, auditSessionID: 42))) { error in
+                guard case ComputerUseError.stateUnavailable(let message) = error else {
+                    return XCTFail("Unexpected broker error: \(error)")
+                }
+                XCTAssertTrue(message.contains("Mac is locked"))
+                XCTAssertTrue(message.contains("ocu locked-use status --json"))
+            }
+            XCTAssertEqual(releases, 1)
+        }
+    }
+
     func testAcquisitionConnectionErrorReleasesHoldInLongLivedClient() {
         enum Failure: Error { case connection }
         var releases = 0
-        let client = LockedUseConnection(clientSocket: -1,
+        let client = LockedUseConnection(clientSocket: -1, agentSocketMissing: { false },
             prepareDisplay: { _ in LockedUseDisplayHold(releaseAssertion: { releases += 1 }) },
             connectForAcquisition: { _ in
                 XCTAssertEqual(releases, 0)
@@ -223,7 +252,7 @@ final class LockedUseDisplayPreflightTests: XCTestCase {
     func testDisconnectDuringPreflightReleasesHoldWithoutContactingBroker() {
         var releases = 0
         var client: LockedUseConnection!
-        client = LockedUseConnection(clientSocket: -1,
+        client = LockedUseConnection(clientSocket: -1, agentSocketMissing: { false },
             prepareDisplay: { _ in
                 client.end(disconnecting: true)
                 return LockedUseDisplayHold(releaseAssertion: { releases += 1 })

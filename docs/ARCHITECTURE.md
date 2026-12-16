@@ -1,6 +1,6 @@
 # 架构总览
 
-这个仓库当前已经从模板收敛成一个本地 `computer-use` 项目。主线仍是 Swift 实现的 macOS automation MCP server，同时新增了实验性的 Windows 和 Linux runtime，用独立 Go 二进制暴露原有 9 个 Computer Use tools；macOS 增加 `query` / `select_text`，共 11 个。
+这个仓库当前已经从模板收敛成一个本地 `computer-use` 项目。主线仍是 Swift 实现的 macOS automation MCP server，同时新增了实验性的 Windows 和 Linux runtime，用独立 Go 二进制暴露原有 9 个 Computer Use tools；macOS 增加 `query` / `select_text`，共 11 个。Windows 增加 `list_windows`，共 10 个。
 
 正式产品身份为 **Cherry Computer Use**：macOS Bundle ID `com.cherryai.cherrystudio.computer-use`，开发版为 `.dev`。SDK 由 Changesets 管理版本，并随同版本六个平台后端包发布到 Cherry scope，CLI workspace 为 private，暂不公开发布，见 [发布指南](releases/RELEASE_GUIDE.md)。
 
@@ -34,8 +34,6 @@
   - 后台窗口恢复子进程：同一可执行文件的内部入口，继承管道断开后恢复登记过的窗口位置和遮挡状态；无持久窗口记录。
 - `packages/LockedUseNative` / `experiments/LockedUse`
   可选锁屏保护的原生签名/身份校验、Broker、Guardian、installer 与认证插件源码；由 Cherry app 构建脚本捆绑，用户另行安装和验证。
-- `packages/OpenComputerUseVirtualDisplayShim`
-  macOS 虚拟屏桥接；任务显式启用。恢复进程持有独立显示器子进程，应用会话停止时先恢复窗口，最后一个停放窗口恢复后结束显示器进程并确认屏幕移除。
 - `experiments/CursorMotion`
   独立的 Swift cursor motion lab，用于试验 `Bezier + arc + spring` 参数模型、调参 UI 和独立渲染，不直接耦合主 MCP runtime。
 - `experiments/StandaloneCursor`
@@ -79,7 +77,7 @@
 - `ComputerUseService` 负责把 Computer Use tool 请求映射到本地能力，`ComputerUseToolDispatcher` 则把 11 个 tool 的参数解析与 service 方法分发收敛成 MCP server 和 `open-computer-use call` 共用的一层。
 - `list_apps` 通过 Spotlight metadata query 拉取标准 application 目录里的 app bundle，并读取 `kMDItemUseCount` / `kMDItemLastUsedDate_Ranking` 这类系统元数据；再与 `NSWorkspace` 的运行态 app 合并，输出“当前运行中 + 近 14 天用过”的视图。
 - `get_app_state` 分别按 `include_ax` / `include_screenshot` 采集控件树与截图，至少选择一个通道。macOS 支持明确窗口、focused sheet、被遮挡及其他 Space 的窗口，窗口身份与截图必须对应；CLI 的激活恢复和 SDK 默认不激活约束分别保留。节点预算优先可见操作控件，结果恢复文档顺序。fixture 仍仅走测试 bridge；详细契约见[新增桌面能力](design-docs/upstream-desktop-capabilities.md)。
-- MCP `tools/list` 在原有 9 个 tools 上增加 macOS `query` / `select_text`；三端支持按需观察，平台专属选项拒绝静默降级。
+- MCP `tools/list` 在原有 9 个 tools 上增加 macOS `query` / `select_text` 和 Windows `list_windows`；三端支持按需观察，平台专属选项拒绝静默降级。
 - `open-computer-use call <tool> --args '{...}'` 会直接输出 MCP-style JSON result；`open-computer-use call --calls '[...]'` / `--calls-file <path>` 会在同一进程里顺序执行 JSON 数组里的 tool calls，并复用同一个 `ComputerUseService` 内存态，因此 `get_app_state` 之后的 action tool 可以继续使用同一轮 snapshot 的 `element_index`。序列执行默认会在成功的相邻操作之间 sleep 1 秒，也可以用 `--sleep <seconds>` 覆盖；遇到 `isError=true` 的 tool result 后停止。
 - 对真实 app 的 `get_app_state` / action tool 入口，当前只保留一层密码管理器 bundle denylist：bundle-id 直传时直接返回 safety denial；名称匹配时默认不解析到这些 app。终端、Chrome / Atlas 和系统组件不再属于内置阻止目标。
 - 普通 app 的 element frame 当前按“窗口左上角为原点”的 window-relative 坐标输出，便于后续把 `element_index` 和截图坐标统一到同一套参考系。
@@ -129,7 +127,7 @@
 - 窗口身份是 HWND，而不是 `Process.MainWindowHandle`：共享宿主（`ApplicationFrameHost`）的一个 PID 下挂着多个应用的窗口，`MainWindowHandle` 只返回其中一个且会随激活跳变。bridge 用 `EnumWindows` 枚举真实顶层窗口，UWP 按每个窗口的宿主 AUMID 匹配目标；校验用 `IsWindow(hwnd)` + `GetWindowThreadProcessId(hwnd) == pid`，`apps` 也按窗口枚举，因此计算器与设置是两个独立的 app。 SDK 发现目标时跳过任一边长不超过 1 像素的窗口。普通应用优先使用仍在可见候选列表中的主窗口，否则选同进程的首个有效候选。Windows SDK 的 `listWindows` 与 `getAppState({ windowId })` 复用同一候选规则，窗口 ID 限于应用会话，动作回读沿用快照窗口。多个合格窗口并存时，键盘通过原生窗口路由，避免按网页标题猜测 CDP 目标。
 - Windows CLI/MCP 截图与 SDK 一样使用目标 HWND 的 PrintWindow；CLI 在采集前后核对窗口几何并拒绝无效、隐藏或最小化窗口，不再截取可能属于遮挡应用的桌面像素。macOS/Windows 的 `set_value` 写入一次后直接读回最多 0.6 秒，未确认则报错；Windows/Linux CLI 的 `set_value` 保留原始空白和空字符串。
 - Windows runtime 默认只连接已经运行的 app，不会在 `get_app_state` 找不到进程时自动 `Start-Process`，也不会默认允许 `SetFocus` secondary action；这两条前台抢占路径分别需要 `OPEN_COMPUTER_USE_WINDOWS_ALLOW_APP_LAUNCH=1` 和 `OPEN_COMPUTER_USE_WINDOWS_ALLOW_FOCUS_ACTIONS=1` 显式打开。`type_text` 默认优先对可写文本控件的 child HWND 发送 `EM_SETSEL` / `EM_REPLACESEL`，不再默认走可能触发前台激活的 UIA `ValuePattern.SetValue` fallback；需要旧行为时必须设置 `OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK=1`。UIA pattern 和 Win32 message fallback 本身仍是 best-effort：很多控件可以在后台响应，但 Windows 没有一套对所有 GUI toolkit 都等价于 macOS AX 的后台键鼠输入模型。
-- 这 9 个 tool 的协议面与 macOS 主线保持一致：`list_apps`、`get_app_state`、`click`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`、`set_value`。其中 element-targeted action 会优先复用上一轮 `get_app_state` 的 runtime id / automation metadata，coordinate action 使用 screenshot/window-relative 坐标。
+- Windows 还支持 `list_windows` 和 `get_app_state.window_id`。CLI/MCP 校验弹窗归属和跨进程模态框，SDK 继续使用应用会话内的窗口标识。共同的 9 个工具为：`list_apps`、`get_app_state`、`click`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`、`set_value`。其中 element-targeted action 会优先复用上一轮 `get_app_state` 的 runtime id / automation metadata，coordinate action 使用 screenshot/window-relative 坐标。
 - Windows `click_method=accessibility` 映射到 UI Automation pattern，`app_post` 映射到 HWND `PostMessage`；macOS-only 的 `sky_click` 和没有实现的 `global` 都会在 snapshot lookup 前明确返回 unsupported。`auto` 仍保持 UIA 优先、window message fallback 的现有行为。
 - Windows UI Automation 需要运行在已登录用户的桌面 session 里。通过 SSH 作为脱离桌面的后台进程运行时，PowerShell 可以启动并返回 JSON，但系统可能不给它暴露顶层窗口；这种情况下 `list_apps` 会是空，`get_app_state` 可能返回 `appNotFound(...)`。
 - 当前 Windows 侧仍是功能性第一版：没有 visual cursor overlay、没有 installer/onboarding、没有 code signing，也没有独立的 Windows smoke fixture。后续 TODO 记录在 `docs/exec-plans/active/20260422-windows-computer-use-runtime.md`。
@@ -160,7 +158,6 @@
 
 - 单元测试：`swift test`
 - 独立 AppKit 输入回归：`OPEN_COMPUTER_USE_RUN_UPSTREAM_LIVE_TESTS=1 OPEN_COMPUTER_USE_VISUAL_CURSOR=0 swift test --filter UpstreamNativeInputTests`（需辅助功能权限，不需要录屏权限；只操作测试进程的窗口）。
-- 在上述命令上增加 `OPEN_COMPUTER_USE_RUN_AGENT_DISPLAY_LIVE_TEST=1`，显式验证 fixture 虚拟屏停放、既有显示器原点与窗口恢复；只需 AX 权限，会临时创建虚拟屏。
 - standalone cursor 构建：`swift build --product StandaloneCursor`
 - cursor lab 构建：`swift build --product CursorMotion`
 - 端到端 smoke：`./scripts/run-tool-smoke-tests.sh`（11-tool 注册、原有工具与 `select_text` 的 headless fixture 回归、visual cursor idle；真实 AX query 另有定向测试）。

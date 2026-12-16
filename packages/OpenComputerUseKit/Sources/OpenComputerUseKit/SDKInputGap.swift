@@ -36,7 +36,7 @@ struct SDKInputGap: Sendable {
         case "act", "actWithDelivery", "perform", "performWithDelivery", "requestPermissions": return true
         case "resolveApp": return params["launch"] as? Bool != false
         case "getAppState":
-            return params["activation"] as? String == "allow" || (params["windowPlacement"] as? String ?? "keep") != "keep"
+            return params["activation"] as? String == "allow"
         default: return false
         }
     }

@@ -127,7 +127,7 @@ rpc.onRequest('stopAppSession', () => {
   return { appSessionId: mode === 'wrong-app-stop' ? 'foreign' : 'control', status: 'stopped', cleanup: 'complete' }
 })
 rpc.onRequest('configureTask', (input) => {
-  if (input.lockedUse || input.virtualDisplay) return error('UNSUPPORTED_CAPABILITY')
+  if (input.lockedUse) return error('UNSUPPORTED_CAPABILITY')
   return { status: 'configured' }
 })
 rpc.onRequest('query', (input) => {

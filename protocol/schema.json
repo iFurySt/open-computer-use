@@ -240,7 +240,6 @@
             "query",
             "selectText",
             "screenshotFormats",
-            "virtualDisplay",
             "lockedUse",
             "backgroundKeyboard",
             "windowSelection",
@@ -978,13 +977,6 @@
         "windowId": {
           "type": "string",
           "minLength": 1
-        },
-        "windowPlacement": {
-          "enum": [
-            "keep",
-            "agentDisplay",
-            "restore"
-          ]
         }
       },
       "required": [
@@ -1512,9 +1504,6 @@
       "type": "object",
       "properties": {
         "lockedUse": {
-          "type": "boolean"
-        },
-        "virtualDisplay": {
           "type": "boolean"
         },
         "inputGap": {

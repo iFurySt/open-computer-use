@@ -33,8 +33,19 @@ func (e *Engine) Revalidate(ctx context.Context, window Window, node Node) (Node
 		}
 		parent = next
 	}
+	if offscreenField(current) {
+		return Node{}, fail("TARGET_UNAVAILABLE", "Text field is offscreen; show it before sending input")
+	}
 	current.Path, current.Parent, current.Depth = node.Path, node.Parent, node.Depth
 	return current, nil
+}
+
+// A covered window can lack SHOWING. Only the explicit AT-SPI sentinel
+// identifies an offscreen field; missing geometry is inconclusive.
+func offscreenField(node Node) bool {
+	box := node.Extents
+	return box != nil && (box.X == math.MinInt32 || box.Y == math.MinInt32) &&
+		(node.States.Has(StateEditable) || node.Supports("EditableText") || node.Role == "text" || node.Role == "entry" || node.Role == "password text")
 }
 
 // dispatch runs one state-changing call. Once sent, it is awaited even if the
@@ -177,7 +188,7 @@ func (e *Engine) TypeText(ctx context.Context, window Window, text string) error
 	if err != nil {
 		return err
 	}
-	if !node.States.Has(StateEditable) || node.States.Has(StateReadOnly) {
+	if !node.States.Has(StateFocused) || !node.States.Has(StateEditable) || node.States.Has(StateReadOnly) {
 		return fail("TARGET_UNAVAILABLE", "Focused text field is not editable")
 	}
 	if ctx.Err() != nil {

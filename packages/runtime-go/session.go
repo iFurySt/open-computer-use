@@ -142,7 +142,7 @@ func (config Config) execute(job work) response {
 				available["inputGap"] = desktop.inputGapSupport(job.ctx)
 			}
 		}
-		names := []string{"accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "virtualDisplay", "lockedUse", "backgroundKeyboard", "windowSelection"}
+		names := []string{"accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "lockedUse", "backgroundKeyboard", "windowSelection"}
 		names = append(names, discovery.Extensions...)
 		capabilities := make([]any, 0, len(names))
 		for _, name := range names {

@@ -5,11 +5,10 @@ struct SDKObservationOptions {
     let observation: SnapshotObservationOptions
     let image: ImageCaptureConfig
     let windowID: CGWindowID?
-    let placement: String
 
     init(_ params: [String: Any]) throws {
         let invalid = SDKDomainError("INVALID_ARGUMENT", "Invalid observation parameters")
-        guard Set(params.keys).isSubset(of: ["appSessionId", "activation", "maxTreeNodes", "maxTreeDepth", "textLimit", "includeScreenshot", "includeAX", "screenshot", "windowId", "windowPlacement"]),
+        guard Set(params.keys).isSubset(of: ["appSessionId", "activation", "maxTreeNodes", "maxTreeDepth", "textLimit", "includeScreenshot", "includeAX", "screenshot", "windowId"]),
               let session = params["appSessionId"] as? String, !session.isEmpty else { throw invalid }
         if let activation = params["activation"], !["never", "allow"].contains(activation as? String ?? "") { throw invalid }
         observation = SnapshotObservationOptions(includeAX: try sdkBoolean(params["includeAX"], fallback: true),
@@ -20,8 +19,6 @@ struct SDKObservationOptions {
             _ = try sdkPositiveInteger(params[key], fallback: 1)
         }
         windowID = try sdkWindowID(params["windowId"])
-        placement = params["windowPlacement"] as? String ?? "keep"
-        guard ["keep", "agentDisplay", "restore"].contains(placement), params["windowPlacement"] == nil || params["windowPlacement"] is String else { throw invalid }
         var image = ImageCaptureConfig.defaults
         if let value = params["screenshot"] {
             guard observation.includeScreenshot, let settings = value as? [String: Any],

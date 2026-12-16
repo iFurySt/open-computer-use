@@ -323,10 +323,35 @@ public struct LockedUseBrokerCoordinator: Sendable {
     public mutating func disconnected(_ context: Context) throws {
         if context.id == unshieldedDiagnostic?.owner.id { unshieldedDiagnostic?.cancel() }
         registry.revoke(connectionID: context.id)
-        if isOwner(context), let owner { try apply(machine.end(owner: owner, reason: .disconnected)) }
-        else if isGuardian(context) || isWatchdog(context) || (context.id == pluginID && !everGranted), let owner {
+        guard let owner = machine.owner else { return }
+        if isOwner(context) { try apply(machine.end(owner: owner, reason: .disconnected)) }
+        else if isGuardian(context) || isWatchdog(context) || (context.id == pluginID && !everGranted) {
             try apply(machine.end(owner: owner, reason: .guardLost))
         }
+    }
+
+    /// Called by the Broker's timer. Only a kernel ESRCH counts as exit.
+    public mutating func pollRecordedProcesses(hasExited: (Int32) -> Bool) throws {
+        let ownerExited = recordedOwner.map { hasExited($0.processID) } ?? false
+        let guardianExited = recordedGuardian.map { hasExited($0.processID) }
+        if recovering, phase == .relocking, !everGranted, !observedUnlocked,
+           ownerExited, guardianExited != false,
+           recordedWatchdog.map({ hasExited($0.processID) }) != false {
+            // The daemon persists everGranted before sending the allow.
+            // An ungranted recovery has no outstanding authorization. With
+            // every worker gone, there is no protected desktop to hand back.
+            // Retire the lease without treating process exit as lock evidence.
+            let wasAccepting = accepting
+            let now = receiptTime
+            self = .init(enabled: prerequisites.enabled, backendValidated: prerequisites.backendValidated,
+                         requiresWatchdog: requiresWatchdog, bootSessionID: bootSessionID,
+                         validationMode: validationMode)
+            accepting = wasAccepting
+            try tick(now: now)
+            return
+        }
+        if guardianExited == true { try guardianProcessExited() }
+        if ownerExited { try ownerProcessExited() }
     }
 
     public mutating func guardianProcessExited() throws {
@@ -398,6 +423,11 @@ public struct LockedUseBrokerCoordinator: Sendable {
         if isOwner(context) { effects = agentEffects; agentEffects.removeAll() }
         if isGuardian(context) {
             effects = guardianEffects; guardianEffects.removeAll()
+            // A previous release reply may have been lost on the socket. Only
+            // replay this idempotent command on an authenticated recovery hello.
+            if releaseSent, message.operation == .guardianRecoveryHello {
+                effects.append("releaseGuards")
+            }
             if effects.contains("releaseGuards") { releaseSent = true }
         }
         if isWatchdog(context), releaseSent || guardianGone && guardianEffects.contains("releaseGuards") {

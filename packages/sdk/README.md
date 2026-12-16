@@ -148,12 +148,9 @@ All three runtimes can target a native `windowId`. On macOS keyboard actions acc
 skyKey explicitly targets background windows. Delivery failures never silently
 switch to global input or replay an uncertain action.
 
-`ComputerUse.start({ taskOptions: { virtualDisplay: true, lockedUse: true } })`
-enables either optional resource for this task; both default to false. With virtual
-displays enabled, `getAppState({ appSessionId, windowPlacement: 'agentDisplay' })`
-parks the target window; `restore` returns it and `keep` leaves it in place.
-Stopping an app restores its windows. Closing the task releases all its resources
-and waits for protection cleanup. A failed restoration or unconfirmed relock is
+`ComputerUse.start({ taskOptions: { lockedUse: true } })`
+enables task protection. It defaults to off. Closing the task waits for
+protection cleanup. An unconfirmed relock is reported as
 `CLEANUP_FAILED`, never a successful close.
 
 Locked Use also requires explicitly installed and validated, Developer ID-signed Cherry
@@ -196,7 +193,7 @@ host. It runs before dispatch. For interruption during input, see
 
 ## Cancellation and failures
 
-Calls accept `signal` and `timeoutMs` (default 30 seconds, except `requestPermissions`, which allows 5 minutes for human interaction). An explicit `timeoutMs` overrides either default. Cancellation sends `$/cancelRequest` and waits up to two additional seconds for the original request's terminal response, or 15 seconds when Locked Use or a virtual display is explicitly enabled for the task. A confirmed completed action can win a cancellation race and is returned as completed. If cancellation cannot be confirmed, the client becomes unusable and starts closing.
+Calls accept `signal` and `timeoutMs` (default 30 seconds, except `requestPermissions`, which allows 5 minutes for human interaction). An explicit `timeoutMs` overrides either default. Cancellation sends `$/cancelRequest` and waits up to two additional seconds for the original request's terminal response, or 15 seconds when Locked Use is explicitly enabled for the task. A confirmed completed action can win a cancellation race and is returned as completed. If cancellation cannot be confirmed, the client becomes unusable and starts closing.
 
 `ComputerUseError` includes `code`, `effect` (`none`, `possible`, `applied`) and, when relevant, `cleanup`. An action that completed but whose subsequent observation failed returns `status: 'completed'` with `observation.status: 'unavailable'`. Neither that result nor an uncertain error causes automatic retry. Unconfirmed app cleanup returns `CLEANUP_FAILED` with `cleanup: unconfirmed`, disables further calls and closes the connection. Outside a confirmed app stop, an uncertain native action can disable desktop operations in that session. Close it before starting a new task.
 
@@ -646,7 +643,7 @@ async function bind(raw: ComputerUseClient, appSessionId: string, windowId: stri
   clears it. Old action references, cursor continuations and AX revision
   guards still expire even when the contents are identical. Re-read the
   window after activity. A changed observation in progress can also fail.
-- Concurrent actions, window activation or placement, potential launches
+- Concurrent actions, window activation, potential launches
   and permission prompts return `TARGET_UNAVAILABLE` before dispatch while
   another such request or cleanup is running. Background reads and stop
   remain available. Unconfirmed cleanup disables further disruptive work

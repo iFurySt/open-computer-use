@@ -110,7 +110,7 @@ async function expectAgentExit(sessionId) {
 test('public SDK starts two isolated native sessions and closes them independently', { timeout: 30000 }, async t => {
   const first = await ComputerUse.start({ runtimePath })
   t.after(() => first.close().catch(() => {}))
-  const second = await ComputerUse.start({ runtimePath, taskOptions: { lockedUse: false, virtualDisplay: false } })
+  const second = await ComputerUse.start({ runtimePath, taskOptions: { lockedUse: false } })
   t.after(() => second.close().catch(() => {}))
   const capabilities = await first.getCapabilities()
   assert.equal(capabilities.platform, process.platform)
@@ -134,7 +134,7 @@ test('public SDK starts two isolated native sessions and closes them independent
   const x11Status = process.env.DISPLAY ? 'available' : 'unavailable'
   const expected = name => !wayland ? [x11Status] : name === 'drag' ? ['unsupported'] : ['available', 'unavailable', 'unsupported']
   const globalOnly = linux ? ['scroll', 'drag', 'pressKey'] : []
-  const macOnly = ['query', 'selectText', 'screenshotFormats', 'virtualDisplay', 'lockedUse', 'backgroundKeyboard', 'pointerActivity']
+  const macOnly = ['query', 'selectText', 'screenshotFormats', 'lockedUse', 'backgroundKeyboard', 'pointerActivity']
   if (linux && wayland) macOnly.push('inputGap')
   assert.ok(capabilities.capabilities.every(item => process.platform !== 'darwin' && macOnly.includes(item.name)
     ? item.availability.status === 'unsupported'
@@ -181,6 +181,10 @@ test('native protocol checks ownership, parameters and framing before cleanup ac
   runtime.send('params', 'getPermissionStatus', { unexpected: true })
   assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
   runtime.send('unsafe-ax', 'getAXState', { appSessionId: 'foreign', windowId: '1', activation: 'allow', includeScreenshot: false })
+  assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
+  runtime.send('retired-display', 'configureTask', { virtualDisplay: true })
+  assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
+  runtime.send('retired-placement', 'getAppState', { appSessionId: 'foreign', windowPlacement: 'agentDisplay' })
   assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')
   runtime.send('unscoped', 'getAppState', { appId: 'foreign' })
   assert.equal((await runtime.receive()).error.data.code, 'INVALID_ARGUMENT')

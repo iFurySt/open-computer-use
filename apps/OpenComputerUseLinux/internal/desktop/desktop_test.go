@@ -143,3 +143,18 @@ func TestEmptyDuplicateRegistrationIsDropped(t *testing.T) {
 		t.Fatalf("kept %s", got)
 	}
 }
+
+func TestOffscreenFieldRequiresExplicitMarker(t *testing.T) {
+	n := Node{Role: "entry"}
+	if offscreenField(n) {
+		t.Fatal("unknown geometry")
+	}
+	n.Extents = &Rect{X: -200, Y: 5, Width: 10, Height: 10}
+	if offscreenField(n) {
+		t.Fatal("secondary display")
+	}
+	n.Extents.Y = -1 << 31
+	if !offscreenField(n) {
+		t.Fatal("offscreen marker ignored")
+	}
+}

@@ -158,7 +158,6 @@ type ObserveOptions struct {
 	IncludeAX         *bool           `json:"includeAX,omitempty"`
 	Screenshot        *CaptureOptions `json:"screenshot,omitempty"`
 	WindowID          string          `json:"windowId,omitempty"`
-	WindowPlacement   string          `json:"windowPlacement,omitempty"`
 	IncludeScreenshot *bool           `json:"includeScreenshot,omitempty"`
 	AppSessionID      string          `json:"appSessionId"`
 	Activation        string          `json:"activation"`
@@ -303,7 +302,6 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 		var pending *inputGap
 		var options struct {
 			LockedUse       bool            `json:"lockedUse"`
-			VirtualDisplay  bool            `json:"virtualDisplay"`
 			InputGap        json.RawMessage `json:"inputGap"`
 			PointerActivity *bool           `json:"pointerActivity"`
 		}
@@ -327,8 +325,8 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 		if options.PointerActivity != nil {
 			return nil, Error("UNSUPPORTED_CAPABILITY", "Pointer activity is only supported on macOS")
 		}
-		if options.LockedUse || options.VirtualDisplay {
-			return nil, Error("UNSUPPORTED_CAPABILITY", "Locked Use and virtual displays are only supported on macOS")
+		if options.LockedUse {
+			return nil, Error("UNSUPPORTED_CAPABILITY", "Locked Use is only supported on macOS")
 		}
 		d.gap, d.configured = pending, true
 		return map[string]any{"status": "configured"}, nil
@@ -478,7 +476,7 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 		}
 		if method == "getAXState" {
 			if options.WindowID == "" || options.Activation != "never" || options.IncludeScreenshot == nil || *options.IncludeScreenshot ||
-				options.IncludeAX != nil && !*options.IncludeAX || options.Screenshot != nil || options.WindowPlacement != "" && options.WindowPlacement != "keep" ||
+				options.IncludeAX != nil && !*options.IncludeAX || options.Screenshot != nil ||
 				options.MaxTreeNodes > 5000 || options.MaxTreeDepth > 256 {
 				return nil, Error("INVALID_ARGUMENT", "Expected a bounded read-only window observation")
 			}
@@ -487,8 +485,8 @@ func (d *Desktop) Call(ctx context.Context, method string, params json.RawMessag
 		if options.IncludeAX != nil && !*options.IncludeAX && options.IncludeScreenshot != nil && !*options.IncludeScreenshot {
 			return nil, Error("INVALID_ARGUMENT", "At least one observation channel must be requested")
 		}
-		if options.WindowPlacement != "" && options.WindowPlacement != "keep" || options.Screenshot != nil {
-			return nil, Error("UNSUPPORTED_CAPABILITY", "Window placement and screenshot configuration are only supported on macOS")
+		if options.Screenshot != nil {
+			return nil, Error("UNSUPPORTED_CAPABILITY", "Screenshot configuration is only supported on macOS")
 		}
 		if _, ok := d.driver.(WindowDriver); options.WindowID != "" && !ok {
 			return nil, Error("UNSUPPORTED_CAPABILITY", "Window selection is unavailable on this platform")

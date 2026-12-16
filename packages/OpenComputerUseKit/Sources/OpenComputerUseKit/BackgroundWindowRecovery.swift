@@ -143,14 +143,6 @@ final class BackgroundWindowRecovery: @unchecked Sendable {
     }
     func releaseOcclusion(windowID: CGWindowID) throws { _ = try request("release", windowID: windowID) }
 
-    func createDisplay() throws -> CGDirectDisplayID {
-        guard let id = try request("createDisplay")["displayID"] as? UInt32, id != 0 else {
-            throw SDKProtocolError("Invalid virtual display identity")
-        }
-        return id
-    }
-    func destroyDisplay() throws { _ = try request("destroyDisplay") }
-
     func finish() throws {
         try lock.withLock {
             guard let child else { return }
@@ -165,12 +157,9 @@ public enum BackgroundWindowRecoveryRuntime {
 
     /// Returns before AppKit, proxying or any Locked Use acquisition is entered.
     public static func run(arguments: [String]) throws -> Bool {
-        guard arguments == [BackgroundWindowRecovery.command] || arguments == [RecoveryVirtualDisplay.command] else { return false }
+        guard arguments == [BackgroundWindowRecovery.command] else { return false }
         signal(SIGPIPE, SIG_IGN)
-        if arguments == [RecoveryVirtualDisplay.command] { try RecoveryVirtualDisplay.run(); return true }
         let ledger = WindowRecoveryLedger(backend: NativeWindowRecoveryBackend())
-        let display = RecoveryVirtualDisplay()
-        defer { try? display.destroy() }
         let channel = try SDKTransport(input: .standardInput, output: .standardOutput)
         var transportFailure: Error?
         do {
@@ -178,40 +167,29 @@ public enum BackgroundWindowRecoveryRuntime {
                 let reply: [String: Any]
                 do {
                     guard let operation = request.value["operation"] as? String else { throw SDKProtocolError("Missing recovery operation") }
-                    if operation == "createDisplay" {
-                        guard ledger.entries.values.contains(where: { $0.position != nil }) else { throw SDKProtocolError("Register a window before creating its display") }
-                        reply = ["displayID": try display.create()]
-                    } else if operation == "destroyDisplay" {
-                        guard !ledger.entries.values.contains(where: { $0.position != nil }) else { throw SDKProtocolError("Restore windows before removing their display") }
-                        try display.destroy()
-                        reply = ["ok": true]
-                    } else {
-                        guard let rawID = request.value["windowID"] as? NSNumber,
-                              CFGetTypeID(rawID) != CFBooleanGetTypeID(), rawID.doubleValue > 0,
-                              rawID.doubleValue <= Double(UInt32.max), rawID.doubleValue == Double(rawID.uint32Value) else {
-                            throw SDKProtocolError("Invalid recovery request")
-                        }
-                        let id = rawID.uint32Value
-                        switch operation {
-                        case "remember", "pin":
-                            guard let rawPID = request.value["pid"] as? NSNumber,
-                                  CFGetTypeID(rawPID) != CFBooleanGetTypeID(), rawPID.doubleValue > 0,
-                                  rawPID.doubleValue == Double(rawPID.int32Value) else { throw SDKProtocolError("Invalid recovery owner") }
-                            if operation == "remember" {
-                                let point = try ledger.rememberPosition(id, pid: rawPID.int32Value)
-                                reply = ["x": point.x, "y": point.y]
-                            } else { reply = ["original": try ledger.pin(id, pid: rawPID.int32Value)] }
-                        case "restore": try ledger.restorePosition(id); reply = ["ok": true]
-                        case "release": try ledger.releaseOcclusion(id); reply = ["ok": true]
-                        default: throw SDKProtocolError("Unknown recovery operation")
-                        }
+                    guard let rawID = request.value["windowID"] as? NSNumber,
+                          CFGetTypeID(rawID) != CFBooleanGetTypeID(), rawID.doubleValue > 0,
+                          rawID.doubleValue <= Double(UInt32.max), rawID.doubleValue == Double(rawID.uint32Value) else {
+                        throw SDKProtocolError("Invalid recovery request")
+                    }
+                    let id = rawID.uint32Value
+                    switch operation {
+                    case "remember", "pin":
+                        guard let rawPID = request.value["pid"] as? NSNumber,
+                              CFGetTypeID(rawPID) != CFBooleanGetTypeID(), rawPID.doubleValue > 0,
+                              rawPID.doubleValue == Double(rawPID.int32Value) else { throw SDKProtocolError("Invalid recovery owner") }
+                        if operation == "remember" {
+                            let point = try ledger.rememberPosition(id, pid: rawPID.int32Value)
+                            reply = ["x": point.x, "y": point.y]
+                        } else { reply = ["original": try ledger.pin(id, pid: rawPID.int32Value)] }
+                    case "restore": try ledger.restorePosition(id); reply = ["ok": true]
+                    case "release": try ledger.releaseOcclusion(id); reply = ["ok": true]
+                    default: throw SDKProtocolError("Unknown recovery operation")
                     }
                 } catch { reply = ["error": String(describing: error)] }
                 try channel.write(SDKMessage(reply))
             }
         } catch { transportFailure = error }
-        // EOF also covers SIGKILL of the owner. Restore while its display is
-        // still owned, then remove the display before acknowledging shutdown.
         let deadline = ProcessInfo.processInfo.systemUptime + 10
         repeat {
             do { try ledger.recover(); break }
@@ -220,7 +198,6 @@ public enum BackgroundWindowRecoveryRuntime {
                 Thread.sleep(forTimeInterval: 0.1)
             }
         } while true
-        try display.destroy()
         if let transportFailure { throw transportFailure }
         return true
     }

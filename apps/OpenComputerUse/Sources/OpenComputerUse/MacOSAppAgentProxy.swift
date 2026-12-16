@@ -109,7 +109,7 @@ enum MacOSAppAgentProxy {
         NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { _, _ in }
 
         let deadline = Date().addingTimeInterval(10)
-        while Date() < deadline {
+        while Date().isBefore(deadline) {
             if let client = AppAgentSocketClient.connect(path: socketPath) {
                 return client
             }
@@ -120,20 +120,17 @@ enum MacOSAppAgentProxy {
     }
 
     private static func proxyMCP(client: AppAgentSocketClient) throws {
-        while let line = readLine(strippingNewline: true) {
-            guard !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                continue
-            }
-
+        let requests = MCPStdinRequests()
+        while let request = requests.next() {
             // No run loop drains this thread's autorelease pool either: one per request.
             try autoreleasepool {
                 let response = try client.request([
                     "kind": "mcp",
-                    "line": line,
+                    "line": request.line,
                     "environment": proxiedEnvironment(),
                 ])
 
-                if let responseLine = response["response"] as? String {
+                if requests.finish(), let responseLine = response["response"] as? String {
                     FileHandle.standardOutput.write(Data((responseLine + "\n").utf8))
                 }
             }
@@ -194,11 +191,12 @@ private final class MacOSAppAgentRuntime: NSObject, NSApplicationDelegate {
         turnEndedObserver = DistributedNotificationCenter.default().addObserver(
             forName: openComputerUseTurnEndedNotificationName,
             object: nil,
-            queue: .main
+            queue: nil
         ) { _ in
+            // Invalidate animations before waiting for main-actor cleanup.
+            resetOpenComputerUseVisualCursor()
             Task { @MainActor in
                 resetOpenComputerUseBackgroundWindowState()
-                resetOpenComputerUseVisualCursor()
             }
         }
 

@@ -23,7 +23,5 @@ def request(message):
 
 reply = request({"operation": "remember", "pid": int(pid), "windowID": int(window_id)})
 result = {"pid": child.pid, "reply": reply}
-if sys.argv[5:] == ["--virtual-display"]:
-    result["display"] = request({"operation": "createDisplay"})
 pathlib.Path(ready).write_text(json.dumps(result))
 time.sleep(25)

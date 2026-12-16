@@ -183,6 +183,13 @@ function Observe-SDK($target, $options) {
 function Invoke-SDKAction($operation) {
     $process = Resolve-SDKTarget $operation.target
     $hwnd = [long]$script:TargetHwnd
+    $script:sdkCode = 'TARGET_UNAVAILABLE'
+    Assert-InputAllowed $process
+    $inputWindow = Get-InputWindowHandle ([IntPtr]$hwnd)
+    if ($inputWindow -ne [IntPtr]$hwnd) {
+        Assert-InputAllowed ([pscustomobject]@{ Id = [OCUWin32]::OwnerProcessOf($inputWindow); ProcessName = $process.ProcessName })
+        Assert-WindowResponds $inputWindow $process.ProcessName
+    }
     $bounds = Get-WindowBounds $process (Get-MainElement $process $hwnd) $hwnd
     $script:sdkCode = 'STALE_SNAPSHOT'
     foreach ($key in @('x', 'y', 'width', 'height')) {

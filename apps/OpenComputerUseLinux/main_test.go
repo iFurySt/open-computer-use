@@ -436,3 +436,14 @@ func shortTempDir(t *testing.T) string {
 	})
 	return path
 }
+
+func TestWindowAxisRejectsOutsideAndRoundedEdge(t *testing.T) {
+	for _, x := range []float64{-0.1, 99.51, 100, 101} {
+		if insideWindowAxis(-20, 100, x) {
+			t.Errorf("accepted %v", x)
+		}
+	}
+	if !insideWindowAxis(-20, 100, 99) {
+		t.Fatal("last pixel must remain usable")
+	}
+}

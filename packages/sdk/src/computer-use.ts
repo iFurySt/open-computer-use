@@ -246,7 +246,7 @@ export async function connectClient(
       const requested = options.compactAX === true
       if (requested) {
         if (!request.windowId || request.activation !== 'never' || request.includeScreenshot !== false ||
-            request.includeAX === false || request.screenshot || (request.windowPlacement ?? 'keep') !== 'keep' ||
+            request.includeAX === false || request.screenshot ||
             (request.maxTreeNodes ?? 1) > 5000 || (request.maxTreeDepth ?? 1) > 256) {
           throw new ComputerUseError('INVALID_ARGUMENT', 'Expected a bounded read-only AX window observation')
         }
@@ -260,7 +260,7 @@ export async function connectClient(
           request,
           compact ? validateCompactAX : validators.validateSnapshot,
           next(),
-          taskOptions?.lockedUse || request.activation === 'allow' || (request.windowPlacement && request.windowPlacement !== 'keep') ? 'possible' : 'none',
+          taskOptions?.lockedUse || request.activation === 'allow' ? 'possible' : 'none',
           owned
         )
       )
@@ -319,7 +319,7 @@ export const ComputerUse = {
     const connection = new RuntimeConnection(
       launchRuntime(executable, sessionId),
       sessionId,
-      taskOptions?.lockedUse || taskOptions?.virtualDisplay ? 15_000 : 2_000
+      taskOptions?.lockedUse ? 15_000 : 2_000
     )
     return connectClient(connection, sessionId, callOptions, taskOptions)
   }

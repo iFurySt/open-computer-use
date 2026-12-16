@@ -454,8 +454,7 @@ extension SDKSessionTests {
         let guarded: [(String, [String: Any])] = [
             ("act", [:]), ("actWithDelivery", [:]), ("perform", [:]), ("performWithDelivery", [:]),
             ("resolveApp", ["query": "Fixture"]), ("requestPermissions", ["ids": ["accessibility"]]),
-            ("getAppState", ["activation": "allow"]), ("getAppState", ["windowPlacement": "agentDisplay"]),
-            ("getAppState", ["windowPlacement": "restore"])
+            ("getAppState", ["activation": "allow"])
         ]
         for (method, params) in guarded {
             try h.send("busy", method, params)

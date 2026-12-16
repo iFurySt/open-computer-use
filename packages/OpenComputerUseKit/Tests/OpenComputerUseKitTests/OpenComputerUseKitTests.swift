@@ -728,6 +728,68 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertEqual(resetCount, 1)
     }
 
+    func testMCPNotificationsAreNeverAnswered() {
+        let server = StdioMCPServer(service: ComputerUseService(), backgroundStateReset: {})
+        for method in ["notifications/cancelled", "notifications/initialized", "notifications/roots/list_changed", "tools/call"] {
+            XCTAssertNil(server.handle(line: #"{"jsonrpc":"2.0","method":"\#(method)","params":{"requestId":1}}"#), method)
+        }
+    }
+
+    func testMCPCancelSkipsAWaitingRequestAndDropsTheRunningOnesAnswer() {
+        final class Lines: @unchecked Sendable {
+            var rest = [
+                #"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+                #"{"jsonrpc":"2.0","id":"1","method":"tools/call"}"#,
+                #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"1"}}"#,
+                #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+                #"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            ]
+            let ended = DispatchSemaphore(value: 0)
+            let started = DispatchSemaphore(value: 0)
+            func next() -> String? {
+                if rest.count == 4 { _ = started.wait(timeout: .now() + 5) }
+                if rest.isEmpty { ended.signal(); return nil }
+                return rest.removeFirst()
+            }
+        }
+        let lines = Lines()
+        let requests = MCPStdinRequests(readLine: { lines.next() })
+        XCTAssertEqual(requests.next()?.line.contains(#""id":1"#), true)
+        lines.started.signal()
+        // Every line is read while request 1 runs: "1" is cancelled before it starts, 1 while it runs.
+        XCTAssertEqual(lines.ended.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(requests.finish())
+        XCTAssertEqual(requests.next()?.line.contains("ping"), true)
+        XCTAssertTrue(requests.finish())
+        XCTAssertNil(requests.next())
+    }
+
+    func testMCPCancellationIgnoresInitializeAndMalformedNotifications() {
+        final class Lines: @unchecked Sendable {
+            var rest = [
+                #"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#,
+                #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0}}"#,
+                #"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":true}}"#,
+                #"{"method":"notifications/cancelled","params":{"requestId":1}}"#,
+                #"{"jsonrpc":"2.0","id":2,"method":"notifications/cancelled","params":{"requestId":1}}"#,
+            ]
+            let ended = DispatchSemaphore(value: 0)
+            func next() -> String? {
+                if rest.isEmpty { ended.signal(); return nil }
+                return rest.removeFirst()
+            }
+        }
+        let lines = Lines()
+        let requests = MCPStdinRequests(readLine: { lines.next() })
+        XCTAssertEqual(lines.ended.wait(timeout: .now() + 5), .success)
+        for method in ["initialize", "ping", "notifications/cancelled"] {
+            XCTAssertTrue(requests.next()?.line.contains(method) == true)
+            XCTAssertTrue(requests.finish())
+        }
+        XCTAssertNil(requests.next())
+    }
+
     func testWindowRelativeFrameUsesSharedGlobalCoordinates() {
         let window = CGRect(x: 1486, y: 556, width: 919, height: 644)
         let child = CGRect(x: 1486, y: 556, width: 919, height: 644)
@@ -993,6 +1055,37 @@ final class OpenComputerUseKitTests: XCTestCase {
             isDescendantClickCandidateAtTarget(candidateFrame: CGRect(x: 8, y: 8, width: 16, height: 16), clickPoint: nil, targetFrame: card)
         )
         XCTAssertFalse(isDescendantClickCandidateAtTarget(candidateFrame: nil, clickPoint: nil, targetFrame: card))
+    }
+
+    func testClickSelectsContainingRowOnlyForRowsCellsOrUnpressableTargets() {
+        XCTAssertTrue(clickShouldSelectContainingRow(role: "AXRow", actions: ["AXPress"]))
+        XCTAssertTrue(clickShouldSelectContainingRow(role: "AXCell", actions: []))
+        XCTAssertTrue(clickShouldSelectContainingRow(role: "AXStaticText", actions: []))
+        XCTAssertTrue(clickShouldSelectContainingRow(role: "AXImage", actions: ["AXShowMenu"]))
+        // 行里的 checkbox / 展开三角有自己的 AXPress：点它们是按下去，不是选行。
+        XCTAssertFalse(clickShouldSelectContainingRow(role: "AXCheckBox", actions: ["AXPress"]))
+        XCTAssertFalse(clickShouldSelectContainingRow(role: "AXDisclosureTriangle", actions: ["axpress"]))
+        XCTAssertFalse(clickShouldSelectContainingRow(role: "AXButton", actions: ["AXPress", "AXShowMenu"]))
+    }
+
+    func testAccessibilityWriteErrorsThatProveNothingApplied() {
+        for error: AXError in [.attributeUnsupported, .actionUnsupported, .illegalArgument, .noValue, .notImplemented, .invalidUIElement] {
+            XCTAssertTrue(accessibilityWriteProvesNothingApplied(error), "\(error.rawValue)")
+        }
+        // AppKit 对已经执行的动作也会答 -25205 / -25200，不能当作没生效。
+        for error: AXError in [.success, .failure, .cannotComplete, .apiDisabled] {
+            XCTAssertFalse(accessibilityWriteProvesNothingApplied(error), "\(error.rawValue)")
+        }
+    }
+
+    func testClickDeliveryNotesPointAtVerification() {
+        for note in [clickFocusDeliveredUnverifiedNote, clickRowSelectionDeliveredUnverifiedNote] {
+            XCTAssertTrue(note.contains("get_app_state"))
+            XCTAssertFalse(note.lowercased().contains("permission"))
+        }
+        let result = appendingResultNote("note", to: ToolCallResult(content: [.text("snapshot"), .text("x")]))
+        XCTAssertEqual(result.content.count, 3)
+        XCTAssertEqual(result.content.last?.dictionary["text"] as? String, "note")
     }
 
     func testContainingRowActionAcceptsTightClickableAncestor() {
@@ -1658,6 +1751,49 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertTrue(AppSafetyPolicy.isBlocked(bundleIdentifier: "me.proton.pass.electron"))
     }
 
+    func testAdaptiveCursorTempoSpeedsUpInBurstsAndRecoversWhenIdle() {
+        var tempo = adaptiveCursorTempo(previous: 1, gap: .infinity, floor: 0.15)
+        XCTAssertEqual(tempo, 1, "first action after idle runs at full length")
+
+        var burst: [Double] = []
+        for _ in 0..<10 {
+            tempo = adaptiveCursorTempo(previous: tempo, gap: 0.1, floor: 0.15)
+            burst.append(tempo)
+        }
+        XCTAssertEqual(burst, burst.sorted(by: >).map { max($0, 0.15) }, "each back-to-back action is no slower than the last")
+        XCTAssertLessThan(burst[0], 1)
+        XCTAssertEqual(burst.last, 0.15, "a burst bottoms out at the floor")
+
+        XCTAssertEqual(adaptiveCursorTempo(previous: tempo, gap: 2, floor: 0.15), 1, "a relaxed gap restores full length")
+        XCTAssertEqual(adaptiveCursorTempo(previous: 1, gap: 0, floor: 1), 1, "floor 1 turns the speed-up off")
+    }
+
+    func testVisualCursorActionsFromAToolThreadPlayInOrderWithoutBlockingIt() {
+        nonisolated(unsafe) var played: [String] = []
+        nonisolated(unsafe) var callerBlockedMs = Double.infinity
+        let drained = expectation(description: "cursor queue drained")
+
+        Thread.detachNewThread {
+            let start = TimingLog.now()
+            VisualCursorSupport.performOnMain {
+                played.append("first start")
+                // Animations pump the run loop; the next action must not start inside one.
+                let end = Date().addingTimeInterval(0.2)
+                while Date() < end {
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(1 / 120))
+                }
+                played.append("first end")
+            }
+            VisualCursorSupport.performOnMain { played.append("second") }
+            callerBlockedMs = (TimingLog.now() - start) * 1000
+            VisualCursorSupport.performOnMain { drained.fulfill() }
+        }
+        wait(for: [drained], timeout: 5)
+
+        XCTAssertEqual(played, ["first start", "first end", "second"])
+        XCTAssertLessThan(callerBlockedMs, 100, "the tool thread must not wait for the animation")
+    }
+
     func testVisualCursorEnvFlagDefaultsToEnabled() {
         XCTAssertTrue(visualCursorEnabled(environment: [:]))
         XCTAssertTrue(visualCursorEnabled(environment: ["OPEN_COMPUTER_USE_VISUAL_CURSOR": "1"]))
@@ -2023,26 +2159,15 @@ final class OpenComputerUseKitTests: XCTestCase {
         XCTAssertFalse(appHasLazyWebAccessibility(bundleURL: nil))
     }
 
-    func testWindowPlacementParsingAndAgentDisplayGeometry() throws {
-        XCTAssertEqual(try parseWindowPlacement(nil), .keep)
-        XCTAssertEqual(try parseWindowPlacement(" Agent_Display "), .agentDisplay)
-        XCTAssertEqual(try parseWindowPlacement("restore"), .restore)
-        XCTAssertThrowsError(try parseWindowPlacement("park")) { error in
-            XCTAssertEqual(
-                (error as? ComputerUseError)?.errorDescription,
-                "Invalid window_placement 'park'. Expected one of: keep, agent_display, restore"
-            )
-        }
-
-        let display = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
-        XCTAssertEqual(agentDisplayPlacement(windowSize: CGSize(width: 600, height: 420), displayBounds: display), CGPoint(x: 1552, y: 40))
-        let huge = agentDisplayPlacement(windowSize: CGSize(width: 4000, height: 3000), displayBounds: display)
-        XCTAssertEqual(huge, CGPoint(x: 1512, y: 0), "oversized windows are pinned to the display origin")
-        XCTAssertTrue(display.contains(huge))
-        for name in ["get_app_state"] {
-            let tool = ToolDefinitions.configured(virtualDisplayEnabled: true).first { $0.name == name }
-            let properties = tool?.inputSchema["properties"] as? [String: Any]
-            XCTAssertEqual((properties?["window_placement"] as? [String: Any])?["enum"] as? [String], ["keep", "agent_display", "restore"])
+    func testRetiredWindowPlacementFailsBeforeAppLookup() throws {
+        let tool = try XCTUnwrap(ToolDefinitions.all.first { $0.name == "get_app_state" })
+        let properties = try XCTUnwrap(tool.inputSchema["properties"] as? [String: Any])
+        XCTAssertNil(properties["window_placement"])
+        let dispatcher = ComputerUseToolDispatcher()
+        for placement in ["agent_display", "restore"] {
+            XCTAssertThrowsError(try dispatcher.callTool(name: "get_app_state", arguments: ["app": "does-not-exist", "window_placement": placement])) {
+                XCTAssertEqual(($0 as? ComputerUseError)?.errorDescription, "window_placement is no longer supported")
+            }
         }
     }
 
@@ -2063,10 +2188,10 @@ final class OpenComputerUseKitTests: XCTestCase {
         )
     }
 
-    func testAgentDisplayRestoreGeometryUsesATolerance() {
+    func testWindowRecoveryRestoreGeometryUsesATolerance() {
         let original = CGPoint(x: 200, y: 300)
-        XCTAssertTrue(AgentDisplay.isRestored(frame: CGRect(x: 200.5, y: 299.5, width: 600, height: 420), to: original))
-        XCTAssertFalse(AgentDisplay.isRestored(frame: CGRect(x: 202, y: 300, width: 600, height: 420), to: original))
+        XCTAssertTrue(recoveredWindowPositionMatches(frame: CGRect(x: 200.5, y: 299.5, width: 600, height: 420), to: original))
+        XCTAssertFalse(recoveredWindowPositionMatches(frame: CGRect(x: 202, y: 300, width: 600, height: 420), to: original))
     }
 
     func testOcclusionKeepAliveRestoresPriorStateAndCanRetryFailures() {
@@ -2224,6 +2349,19 @@ final class OpenComputerUseKitTests: XCTestCase {
                 "click: AXPress went out and the app did not answer in time; it may have acted, so no other click method was tried. Read the app state before retrying; a repeat could act twice."
             )
         }
+    }
+
+    func testPressOnADisabledControlIsRefusedBeforeInput() {
+        XCTAssertEqual(
+            disabledControlRefusal(enabled: false, role: kAXButtonRole as String, elementIndex: "3"),
+            "element 3 is disabled, so nothing was sent. Wait for it to be enabled, or act on another element."
+        )
+        XCTAssertNil(disabledControlRefusal(enabled: true, role: kAXButtonRole as String, elementIndex: "3"))
+        // A window or group without AXEnabled is not refused.
+        XCTAssertNil(disabledControlRefusal(enabled: nil, role: kAXWindowRole as String, elementIndex: "0"))
+        // A closed menu reports its items as they were when it last opened.
+        XCTAssertNil(disabledControlRefusal(enabled: false, role: kAXMenuItemRole as String, elementIndex: "9"))
+        XCTAssertNil(disabledControlRefusal(enabled: false, role: kAXMenuBarItemRole as String, elementIndex: "8"))
     }
 
     func testMakeVisualCursorTargetUsesWindowRelativeElementCenter() {

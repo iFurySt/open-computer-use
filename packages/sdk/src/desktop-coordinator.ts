@@ -260,7 +260,7 @@ export function createDesktopCoordinator(): DesktopCoordinator {
         return exclusive(options, () => client.requestPermissions(input, options))
       },
       getAppState(input, options = {}) {
-        const disruptive = input.activation === 'allow' || (input.windowPlacement ?? 'keep') !== 'keep'
+        const disruptive = input.activation === 'allow'
         const run = () => read(input, () => client.getAppState(input, options), snapshot, disruptive)
         return disruptive ? exclusive(options, run) : run()
       },

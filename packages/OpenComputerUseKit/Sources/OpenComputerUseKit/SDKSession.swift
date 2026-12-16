@@ -145,7 +145,7 @@ public final class SDKSession: @unchecked Sendable {
                     response = self.error(id, "INVALID_ARGUMENT", "Invalid discovery parameters")
                 } else if method == "getCapabilities" {
                     let available = self.desktop?.capabilities() ?? [:]
-                    var names = ["accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "virtualDisplay", "lockedUse", "backgroundKeyboard", "windowSelection"]
+                    var names = ["accessibility", "screenshot", "click", "performSecondaryAction", "scroll", "drag", "typeText", "pressKey", "setValue", "query", "selectText", "screenshotFormats", "lockedUse", "backgroundKeyboard", "windowSelection"]
                     names.append(contentsOf: extensions)
                     let capabilities = names.map { name in
                         ["name": name, "availability": available[name] ?? ["status": "unsupported", "reason": ["code": "UNSUPPORTED_CAPABILITY", "message": "Capability is not connected to SDK protocol"]]] as [String: Any]

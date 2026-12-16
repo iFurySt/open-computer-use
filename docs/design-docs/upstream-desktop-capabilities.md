@@ -1,6 +1,6 @@
 # 新增桌面能力与接入边界
 
-本实现从 upstream `bef6c05ff0838971a99befe52fafd9ef5d54abd1` 按功能移植，保留 Cherry 协议 v2、应用会话、CDP、Linux Go/Wayland 和 Changesets 分发。虚拟屏排列与系统自动移窗恢复另取自上游 [PR #114](https://github.com/iFurySt/open-computer-use/pull/114) 的 `3dedad7f6346d4d0208873c87e4da06a45b33a31`；这是固定来源的移植，不代表该 PR 已在上游合并。未引入 JS REPL 或 DeepSeek Harness。
+Cherry 从上游 `bef6c05` 按功能移植，后续选取至 `9cd68cd` 的桌面修复。保留协议 v2、应用会话、CDP、Linux Go/Wayland 和 Changesets 分发。虚拟屏、窗口停放与对应 SDK 选项已移除。
 
 ## 平台能力
 
@@ -10,9 +10,9 @@
 | 可见控件优先的有界树读取 | AX 批量读取和缓存 | UIA 缓存 / Go AT-SPI 有界规划 |
 | `query`、`selectText` | SDK 和 CLI/MCP | 明确返回不支持 |
 | PNG / JPEG / WebP、尺寸与 JPEG 质量 | 支持 | 继续 PNG，拒绝 macOS 专用截图设置 |
-| 目标窗口、后台键盘、虚拟显示器、Locked Use | 支持下述显式调用 | 明确返回不支持，保留原有平台/CDP 输入 |
+| 目标窗口、后台键盘、Locked Use | 支持下述显式调用 | 明确返回不支持，保留原有平台/CDP 输入 |
 
-macOS 的 CLI/MCP 现在有 11 个工具；Windows/Linux 保留原有 9 个。能力可用性通过 SDK `getCapabilities()` 查询；权限、目标应用实现和系统版本仍影响真实执行。
+macOS 的 CLI/MCP 现在有 11 个工具；Windows 有 10 个，Linux 有 9 个。能力可用性通过 SDK `getCapabilities()` 查询；权限、目标应用实现和系统版本仍影响真实执行。
 
 Windows 另吸收了目标 HWND 截图、写值读回、UIA 缓存、密码/Chromium 选区保护、元素完整身份与定向按键校验、PowerShell 隐藏启动及动作完成/后续观察失败的区分。后续补齐上游 `5136415` / `4dbaa7a` 的物理 DPI、滚轮屏幕坐标和方向、经典子控件命中，并修复已有宿主应用指针路径的多显示器坐标归一化。保留 Cherry 的 UWP/CDP 路由；这些修复不表示新增 Windows 全局输入模式。
 
@@ -51,46 +51,38 @@ await computer.act({
 
 macOS `windowId` 可限定查询和观察的原生窗口；身份必须仍属于目标进程。默认观察不激活。`keyMethod: 'skyKey'` 显式选择窗口定向后台键盘；默认 `auto` 保留 Cherry CDP 优先路由，原生键盘回退要求快照窗口仍为应用焦点窗口。已投递或结果不确定时不切换通道重发。跨 Space、遮挡状态由原生引擎维护，效果取决于应用是否接受后台输入。
 
-明确窗口观察与查询只接受该窗口内的焦点和选区，不会带出同应用另一文档的选中文字。窗口查找包括 `AXSheets` 中失去焦点的原生文件弹窗；停放 sheet 时仍移动其父窗口。
+明确窗口观察与查询只接受该窗口内的焦点和选区，不会带出同应用另一文档的选中文字。窗口查找包括 `AXSheets` 中失去焦点的原生文件弹窗。
 
 ## 任务资源与关闭
 
 ```ts
 const computer = await ComputerUse.start({
-  taskOptions: { virtualDisplay: true, lockedUse: true }
+  taskOptions: { lockedUse: true }
 })
 try {
   const app = await computer.resolveApp({ query: 'TextEdit' })
   const session = await computer.openAppSession({ appId: app.id })
-  await computer.getAppState({ appSessionId: session.id, windowPlacement: 'agentDisplay' })
-  // windowPlacement: 'restore' 可提前恢复；默认 keep 不移动窗口。
+  await computer.getAppState({ appSessionId: session.id })
 } finally {
   await computer.close()
 }
 ```
 
-两项任务选项默认关闭，可单独启用。`configureTask` 是协议 v2 的可选扩展，在初始化后、打开应用前调用；不传 `taskOptions` 的现有客户端不发送该请求。旧后端无法满足显式任务配置时，启动失败并清理所属进程。
+Locked Use 默认关闭，需显式启用。`configureTask` 是协议 v2 的可选扩展，在初始化后、打开应用前调用；不传 `taskOptions` 的现有客户端不发送该请求。旧后端无法满足显式任务配置时，启动失败并清理所属进程。
 
-窗口停放和遮挡维护由应用控制会话持有；虚拟屏与 Locked Use 租约由任务私有 app agent 持有。停止单应用恢复它的窗口，保留其他应用及任务保护；任务关闭尝试恢复全部窗口，再确认锁屏保护释放。恢复失败保留恢复依据并返回 `CLEANUP_FAILED`，不会报告清理完成。启用任务保护时客户端给予 15 秒清理预算，原生 watchdog 为 10 秒；普通任务继续原有较短预算。
+应用会话持有窗口遮挡维护状态，任务私有 app agent 持有 Locked Use 租约。停止单应用只释放该应用的资源，关闭任务时确认重锁和保护释放。
 
-请求在申请 Locked Use 租约前就登记取消令牌，应用停止也能取消唤屏和保护准备。观察失败或取消时恢复本次新增的停放和遮挡状态；位置恢复失败不阻止尝试释放遮挡状态，失败记录保留以供关闭时重试。
-
-首次修改窗口前，任务启动同一可执行文件的私有恢复子进程，通过继承管道登记原位置。子进程持有窗口 AX 引用及进程实例，自己设置并记住原遮挡通知状态；登记确认后才允许创建虚拟屏或移窗。拥有者正常退出、崩溃或被 SIGKILL 时，管道 EOF 触发恢复。没有全局守护进程、网络端口或持久窗口记录。身份暂时不可读时重试；已关闭或归属变化的窗口不重新猜测目标。恢复子进程也被杀死、系统重启、目标应用无响应及显示器热插拔仍可能阻止恢复。
-
-恢复进程再启动只负责虚拟屏的子进程，创建和排列都在该进程中进行。macOS 可能在释放 `CGVirtualDisplay` 对象后仍保留重新排列过的屏幕，因此清理先恢复窗口，再结束显示器进程，并通过重新枚举确认显示器消失。不能仅检查缓存的 `CGDisplayIsOnline` 或丢弃 Swift 引用后就返回清理完成。
-
-每次创建虚拟屏使用新的标识，避免 WindowServer 复用上次任务的停放记录。保留已有显示器原点，把虚拟屏放在最外侧右下角接触的位置，避免整条共享边和夹在用户屏幕之间；检查配置结果后才停放窗口，无法确认时销毁虚拟屏并报错。[Quartz 不允许显示器之间存在空隙](https://developer.apple.com/documentation/coregraphics/cgconfiguredisplayorigin(_:_:_:_:))，因此无法通过空隙彻底阻止鼠标进入。角落排列不等于鼠标隔离；虚拟屏会临时改变显示拓扑，不能承诺完全不影响桌面。
+申请租约前登记取消令牌。观察失败或取消时恢复本次新增的遮挡状态。拥有者退出后，私有恢复进程通过继承管道的 EOF 触发清理。
 
 ## CLI 配置与 Locked Use 组件
 
 - `doctor --json` 非交互输出权限诊断；`locked-use status --json` 输出组件就绪状态。
-- `get_app_state` 接受 `include_ax`、`include_screenshot`；macOS 另有 `window_id`、`window_placement: keep|agent_display|restore`，`query` / `select_text` 和键盘 `key_method: auto|sky_key`。参数以 `tools/list` 为准。
+- `get_app_state` 接受 `include_ax`、`include_screenshot`。Windows 可通过 `list_windows` 获取 `window_id` 并指定观察窗口。macOS 的 `query` 支持 `window_id`，另有 `select_text` 和键盘 `key_method: auto|sky_key`。
 - macOS CLI 截图配置位于 `$XDG_CONFIG_HOME/cherry-computer-use/config.json`，默认 `~/.config/cherry-computer-use/config.json`。`OPEN_COMPUTER_USE_CONFIG_FILE` 可指定绝对路径；环境变量覆盖文件值。
 
 ```json
 {
-  "image": { "format": "webp", "maxLongEdgePixels": 1280, "jpegQuality": 0.8 },
-  "virtualDisplay": { "enabled": false }
+  "image": { "format": "webp", "maxLongEdgePixels": 1280, "jpegQuality": 0.8 }
 }
 ```
 
@@ -104,7 +96,7 @@ HID 监控逐设备打开，允许部分设备被独占，但要求可观察设�
 
 自动验证覆盖查询预算与引用归属、文本选择、采集通道跳过、编码、树预算、Windows 目标身份、Linux 密码字段与控件预算、Locked Use 状态机/IPC/拒绝路径、SDK 清理和打包。见[接入计划](../exec-plans/completed/20261113-upstream-feature-adoption.md)和[任务历史](../histories/2026-11/20261109-0542-upstream-reconciliation.md)。
 
-后续真实 fixture 验证覆盖后台选区隔离、原生保存弹窗、SDK 停止恢复和拥有者 SIGKILL 后的窗口/虚拟屏恢复；Developer ID 组件完成构建、签名和离线身份校验。结果与边界见[恢复计划](../exec-plans/completed/20261113-desktop-resource-recovery.md)。
+后续真实 fixture 验证覆盖后台选区隔离、原生保存弹窗、SDK 停止恢复和拥有者 SIGKILL 后的窗口恢复；Developer ID 组件完成构建、签名和离线身份校验。结果与边界见[恢复计划](../exec-plans/completed/20261113-desktop-resource-recovery.md)。
 
 授予权限后，签名 app agent 经公开 TypeScript SDK 完成真实 AppKit 窗口的 PNG/JPEG/WebP 截图、尺寸限制、图像解码与非空内容检查，以及 query/selectText/skyKey 中文和 emoji 输入读回、停止和关闭清理。Chrome 被完全遮挡时的定向键盘回归也通过，前台应用/窗口焦点和真实鼠标保持不变。可重复入口见[协议验收](../../protocol/README.md#macos-signed-desktop-acceptance)。这些结果不证明跨 Space 或某个专属截图回退路径。
 

@@ -21,6 +21,7 @@ $DefaultTextLimit = 500
 $AccessibilityTreeMaxNodeCount = 1200
 $AccessibilityTreeMaxDepth = 64
 function Resolve-App($query) { [pscustomobject]@{ ProcessName = $query; Id = 42; MainWindowTitle = "Fixture"; MainWindowHandle = 123 } }
+function Get-PopupWindows($process) { @() }
 function Get-MainElement($process) { "window" }
 function Get-WindowBounds($process, $element) { [pscustomobject]@{ x = 0; y = 0; width = 300; height = 200 } }
 function Limit-Text($text, $limit) { $text }

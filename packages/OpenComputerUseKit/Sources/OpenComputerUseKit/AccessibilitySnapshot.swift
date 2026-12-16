@@ -113,7 +113,7 @@ let accessibilityTreeMaxDepth = AccessibilityTreeLimits.defaultMaxDepth
 let screenshotResultMaxDimension: CGFloat = 1280
 private let windowVisibilityRecoveryDelay: TimeInterval = 0.7
 private let axWebAreaRole = "AXWebArea"
-// Chrome needs up to ~2s after AXManualAccessibility before the web tree exists.
+// A lazy web engine can need up to ~2 s after the accessibility flags before its tree exists.
 private let webAreaRewalkAttempts = 30
 private let webAreaRewalkInterval: TimeInterval = 0.1
 
@@ -163,6 +163,7 @@ public struct AppSnapshot {
     var treeTruncation: Set<String> = []
     var webContentUnavailable = false
     var screenshotNote: String? = nil
+    var displayNote: String?
     var observation: SnapshotObservationOptions = .defaults
 
     public var renderedText: String {
@@ -176,6 +177,9 @@ public struct AppSnapshot {
 
         lines.append("App=\(appReference) (pid \(app.pid))")
         lines.append("Window: \(quoted(displayTitle)), App: \(app.name).")
+        if let note = displayNote {
+            lines.append(note)
+        }
         lines.append(contentsOf: treeLines)
         if !observation.includeAX {
             lines.append(SnapshotObservationOptions.accessibilityOmittedNote)
@@ -323,6 +327,7 @@ enum SnapshotBuilder {
                                screenshotData: screenshotData, mode: .accessibility, treeLines: [],
                                focusedSummary: nil, focusedElement: nil, selectedText: nil,
                                windowElement: rootElement, elements: [:], screenshotNote: screenshot.note,
+                               displayNote: windowDisplayNote(windowBounds: windowBounds, activeDisplayBounds: WindowCaptureGeometry.activeDisplayBounds()),
                                observation: observation)
         }
         let focusedElement = preferredFocusedElement(appElement: appElement, appPID: app.pid, focusedApplication: focusedApplication, systemWide: systemWide)
@@ -358,11 +363,7 @@ enum SnapshotBuilder {
                     }
                 }
             } else {
-                var note = "Note: this window is covered or on another Space, so the app hides its web content and it is not in the tree. Bring the window into view once (covering it afterwards keeps working)."
-                if VirtualDisplayConfig.current.enabled {
-                    note += " Alternatively, call get_app_state with window_placement=agent_display to park it on the agent's own display."
-                }
-                occlusionNote = note
+                occlusionNote = "Note: this window is covered or on another Space, so the app hides its web content and it is not in the tree. Bring the window into view once (covering it afterwards keeps working)."
             }
         }
 
@@ -394,6 +395,7 @@ enum SnapshotBuilder {
             treeTruncation: renderer.truncated,
             webContentUnavailable: occlusionNote != nil,
             screenshotNote: screenshot.note,
+            displayNote: windowDisplayNote(windowBounds: windowBounds, activeDisplayBounds: WindowCaptureGeometry.activeDisplayBounds()),
             observation: observation
         )
     }
@@ -581,6 +583,10 @@ private func enableBestEffortAccessibilityModes(_ appElement: AXUIElement) -> Bo
     // harmlessly fail on apps that do not support them.
     let manual = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    // Chrome builds a fresh page's tree as soon as the app element's role is read right after the flags; otherwise
+    // the page shows about 2 s later, whatever else is read first. Chrome rejects AXManualAccessibility, so the read
+    // can't depend on that write succeeding.
+    _ = stringValue(of: appElement, attribute: kAXRoleAttribute)
     return manual == .success
 }
 
@@ -877,7 +883,7 @@ enum BlockingAsyncBridge {
 
         if Thread.isMainThread {
             while semaphore.wait(timeout: .now()) == .timedOut {
-                if let deadline, Date() >= deadline {
+                if let deadline, Date().isAtOrAfter(deadline) {
                     return false
                 }
 

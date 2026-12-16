@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($RuntimePath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$names = @('Initialize-PhysicalCoordinates', 'Assert-InputWindowBounds', 'Send-MouseClick', 'Send-Scroll', 'ConvertTo-LParam', 'ConvertTo-WheelWParam')
+$names = @('Initialize-PhysicalCoordinates', 'Assert-InputWindowBounds', 'Send-MouseClick', 'Send-Drag', 'Send-Scroll', 'ConvertTo-LParam', 'ConvertTo-WheelWParam')
 foreach ($function in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $true)) { Invoke-Expression $function.Extent.Text }
 # Execute the production C# hit-test and normalization against a small Win32 model.
 $source = Get-Content -LiteralPath $RuntimePath -Raw
@@ -67,6 +67,7 @@ function Expect-Failure([scriptblock]$body, [string]$message) {
     Assert $failed $message
 }
 function Assert-OperationActive {}
+function Assert-WindowResponds {}
 function Get-InputWindowHandle($hwnd) { return $hwnd }
 function Start-Sleep { param($Milliseconds) }
 $script:bounds = [pscustomobject]@{ x = -1920; y = -1080; width = 1920; height = 2160 }
@@ -95,6 +96,11 @@ Expect-Failure { [OCUWin32]::ClickTarget([IntPtr]1, -1921, 250) } 'Window chrome
 [OCUWin32]::windows[3].Visible = $false
 Assert ([OCUWin32]::ClickTarget([IntPtr]1, -1400, 250) -eq [IntPtr]2) 'Hidden child was selected'
 [OCUWin32]::windows[3].Visible = $true
+Send-Drag ([IntPtr]1) -1400 250 -1100 450
+Assert ([OCUWin32]::events.Count -eq 15) 'Incomplete drag sequence'
+foreach ($event in [OCUWin32]::events) { Assert ($event[0] -eq 3) 'Drag escaped its starting child window' }
+Assert ([OCUWin32]::events[14][3] -eq (400 -bor (250 -shl 16))) 'End was not mapped to original child'
+[OCUWin32]::events.Clear()
 Send-MouseClick ([IntPtr]1) -1400 250 left 1 $script:bounds
 Assert ([OCUWin32]::events.Count -eq 3) 'Click did not deliver move/down/up exactly once'
 foreach ($event in [OCUWin32]::events) { Assert ($event[0] -eq 3 -and $event[3] -eq (100 -bor (50 -shl 16))) 'Click used the root HWND or incorrect child coordinates' }

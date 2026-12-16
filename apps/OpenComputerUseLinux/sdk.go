@@ -496,7 +496,7 @@ func (d *linuxDesktop) windowPoint(ctx context.Context, target desktop.GlobalTar
 	if err != nil {
 		return desktop.Point{}, sdkError(err)
 	}
-	if point.X < 0 || point.Y < 0 || point.X >= window.Width || point.Y >= window.Height {
+	if !insideWindowAxis(window.X, window.Width, point.X) || !insideWindowAxis(window.Y, window.Height, point.Y) {
 		return desktop.Point{}, sdkruntime.Error("INVALID_ARGUMENT", "Point is outside the observed window")
 	}
 	return desktop.Point{X: window.X + point.X, Y: window.Y + point.Y}, nil

@@ -41,14 +41,6 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "OpenComputerUseVirtualDisplayShim",
-            path: "packages/OpenComputerUseVirtualDisplayShim",
-            publicHeadersPath: "include",
-            linkerSettings: [
-                .linkedFramework("CoreGraphics"),
-            ]
-        ),
-        .target(
             name: "LockedUseNative",
             path: "packages/LockedUseNative",
             publicHeadersPath: "include",
@@ -71,7 +63,7 @@ let package = Package(
         ),
         .target(
             name: "OpenComputerUseKit",
-            dependencies: ["OpenComputerUseVirtualDisplayShim", "LockedUseNative", .product(name: "libwebp", package: "libwebp-Xcode")],
+            dependencies: ["LockedUseNative", .product(name: "libwebp", package: "libwebp-Xcode")],
             path: "packages/OpenComputerUseKit/Sources/OpenComputerUseKit"
         ),
         .executableTarget(

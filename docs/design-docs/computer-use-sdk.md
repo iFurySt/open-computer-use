@@ -379,4 +379,4 @@ if (result.observation.status === 'available') {
 
 ## 2026-11 桌面能力扩展
 
-协议仍为 v2，新增可选 `configureTask`、有归属的 `query` / `selectText`、按需观察和实际图像 MIME。macOS 虚拟屏与 Locked Use 由任务私有 agent 管理，停止应用只释放该应用资源，关闭任务确认全部资源清理；实现、调用示例和验收限制见[新增桌面能力](upstream-desktop-capabilities.md)。
+协议仍为 v2，新增可选 `configureTask`、有归属的 `query` / `selectText`、按需观察和实际图像 MIME。macOS Locked Use 由任务私有 agent 管理，停止应用只释放该应用资源，关闭任务确认全部资源清理；实现、调用示例和验收限制见[新增桌面能力](upstream-desktop-capabilities.md)。

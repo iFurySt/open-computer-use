@@ -40,8 +40,8 @@ func (g *inputGap) protects(method string, params json.RawMessage) bool {
 		return true
 	case "resolveApp", "getAppState":
 		var input struct {
-			Launch                      *bool
-			Activation, WindowPlacement string
+			Launch     *bool
+			Activation string
 		}
 		if json.Unmarshal(params, &input) != nil {
 			return false
@@ -49,7 +49,7 @@ func (g *inputGap) protects(method string, params json.RawMessage) bool {
 		if method == "resolveApp" {
 			return input.Launch == nil || *input.Launch
 		}
-		return input.Activation == "allow" || input.WindowPlacement != "" && input.WindowPlacement != "keep"
+		return input.Activation == "allow"
 	}
 	return false
 }

@@ -114,7 +114,6 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
     private let protection: (any SDKTaskProtection)?
     private let resources = NSRecursiveLock()
     private var pointerEnabled = false
-    private var virtualDisplayEnabled = false
     private(set) var inputGap: SDKInputGap?
     private var configured = false
 
@@ -134,7 +133,6 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
         result["screenshot"] = availability(CGPreflightScreenCaptureAccess())
         result["drag"] = availability(AXIsProcessTrusted() && CGPreflightScreenCaptureAccess())
         result["screenshotFormats"] = result["screenshot"]
-        result["virtualDisplay"] = AgentDisplay.shared.isSupported ? trusted : ["status": "unsupported", "reason": ["code": "UNSUPPORTED_CAPABILITY", "message": "Virtual displays are unavailable"]]
         result["lockedUse"] = protection?.availability() ?? ["status": "unsupported", "reason": ["code": "UNSUPPORTED_CAPABILITY", "message": "Locked Use requires the signed app runtime"]]
         return result
     }
@@ -240,7 +238,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
             case "getAppState", "getAXState":
                 let options = try SDKObservationOptions(params)
                 if method == "getAXState" {
-                    guard options.windowID != nil, options.placement == "keep", params["activation"] as? String != "allow",
+                    guard options.windowID != nil, params["activation"] as? String != "allow",
                           !options.observation.includeScreenshot, options.observation.includeAX,
                           try sdkPositiveInteger(params["maxTreeNodes"], fallback: 1) <= 5000,
                           try sdkPositiveInteger(params["maxTreeDepth"], fallback: 1) <= 256 else {
@@ -253,7 +251,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
                 control = try beginAppRequest(action.appSessionID, cancellation: cancellation)
             default: control = nil
             }
-            // Register cancellation before lease/display acquisition, so a user
+            // Register cancellation before lease acquisition, so a user
             // stopping this application can interrupt preparation too.
             defer { if let control { endAppRequest(control) } }
             if ["resolveApp", "listWindows", "getWindowInventory", "getAppState", "getAXState", "query", "queryControls", "act", "perform"].contains(method), let protection {
@@ -266,7 +264,6 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
     private func releaseResources(_ control: AppControl) throws {
         control.pointer = nil
         var failure: Error? = control.inputCleanupFailure
-        do { try AgentDisplay.shared.restoreAll(pid: control.app.pid) } catch { failure = error }
         do {
             try WindowOcclusionKeepAlive.shared.release(windowIDs: control.windows)
             control.windows.removeAll()
@@ -288,7 +285,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
         if SDKInputGap.protects(method, params) { try inputGap?.requireQuiet() }
         switch method {
         case "configureTask":
-            guard !configured, controls.isEmpty, Set(params.keys).isSubset(of: ["lockedUse", "virtualDisplay", "inputGap", "pointerActivity"]) else {
+            guard !configured, controls.isEmpty, Set(params.keys).isSubset(of: ["lockedUse", "inputGap", "pointerActivity"]) else {
                 throw SDKDomainError("INVALID_ARGUMENT", "Task options must be configured once before opening app sessions")
             }
             let pointer = try sdkBoolean(params["pointerActivity"], fallback: false)
@@ -296,13 +293,10 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
             if pointer && !SDKPointerTap.permitted { throw SDKDomainError("PERMISSION_REQUIRED", "Pointer observation requires input monitoring and accessibility") }
             let gap = try params["inputGap"].map { try SDKInputGap($0) }
             let lockedUse = try sdkBoolean(params["lockedUse"], fallback: false)
-            let virtualDisplay = try sdkBoolean(params["virtualDisplay"], fallback: false)
             if lockedUse && protection == nil { throw SDKDomainError("UNSUPPORTED_CAPABILITY", "Locked Use requires the signed app runtime") }
-            if virtualDisplay && !AgentDisplay.shared.isSupported { throw SDKDomainError("UNSUPPORTED_CAPABILITY", "Virtual displays are unavailable") }
             try protection?.configure(enabled: lockedUse)
             pointerEnabled = pointer
             inputGap = gap
-            virtualDisplayEnabled = virtualDisplay
             configured = true
             return ["status": "configured"]
         case "getAppIcon":
@@ -622,16 +616,12 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
     }
 
     private func observe(_ options: [String: Any], control: AppControl, cancellation: SDKCancellation, query: SDKControlQuery? = nil, compactAX: Bool = false) throws -> [String: Any] {
-        let parkedBefore = Set(AgentDisplay.shared.parkedWindowIDs(pid: control.app.pid))
         let pinnedBefore = WindowOcclusionKeepAlive.shared.pinnedWindowIDs
         do {
             return try observeWindow(options, control: control, cancellation: cancellation, query: query, compactAX: compactAX)
         } catch {
             let failure = error
             var cleanupFailure: Error?
-            for id in Set(AgentDisplay.shared.parkedWindowIDs(pid: control.app.pid)).subtracting(parkedBefore) {
-                do { try AgentDisplay.shared.restore(windowID: id) } catch { cleanupFailure = cleanupFailure ?? error }
-            }
             let newPins = WindowOcclusionKeepAlive.shared.pinnedWindowIDs.subtracting(pinnedBefore)
             do { try WindowOcclusionKeepAlive.shared.release(windowIDs: newPins) } catch { cleanupFailure = cleanupFailure ?? error }
             if cleanupFailure != nil { throw SDKDomainError("CLEANUP_FAILED", "Observation failed and its window changes could not be restored", effect: "possible") }
@@ -650,43 +640,17 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
         let textLimit = options["textLimit"] as? String == "max" ? SnapshotTextLimit.max : SnapshotTextLimit(maxCount: try integer(options["textLimit"], fallback: defaultTextLimit))
         let limits = AccessibilityTreeLimits(maxNodeCount: try integer(options["maxTreeNodes"], fallback: AccessibilityTreeLimits.defaultMaxNodeCount), maxDepth: try integer(options["maxTreeDepth"], fallback: AccessibilityTreeLimits.defaultMaxDepth))
         let request = try SDKObservationOptions(options)
-        if request.placement == "agentDisplay" {
-            guard virtualDisplayEnabled else { throw SDKDomainError("UNSUPPORTED_CAPABILITY", "Enable taskOptions.virtualDisplay before parking a window") }
-            let context = try SnapshotBuilder.resolveTargetWindow(for: app, windowID: request.windowID)
-            var window = context.windowElement
-            guard var id = context.windowID else { throw SDKDomainError("TARGET_UNAVAILABLE", "Window ID unavailable") }
-            try control.bindings.bind(id, to: window)
-            if text(window, kAXRoleAttribute) == kAXSheetRole as String {
-                var parent: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(window, kAXParentAttribute as CFString, &parent) == .success,
-                      let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { throw SDKDomainError("TARGET_UNAVAILABLE", "Sheet parent unavailable") }
-                window = unsafeBitCast(parent, to: AXUIElement.self)
-                guard text(window, kAXRoleAttribute) == kAXWindowRole as String, let parentID = SkyLightSPI.shared.windowID(for: window) else { throw SDKDomainError("TARGET_UNAVAILABLE", "Sheet parent window unavailable") }
-                id = parentID
-                try control.bindings.bind(id, to: window)
-            }
-            try inputGap?.requireQuiet()
-            control.windows.insert(id)
-            do { try AgentDisplay.shared.park(windowID: id, pid: app.pid, window: window, enabled: true, cancellation: cancellation) }
-            catch let failure as SDKDomainError { throw failure }
-            catch {
-                throw SDKDomainError("TARGET_UNAVAILABLE", "Window placement was not confirmed; close the app session to restore its original position", effect: "possible")
-            }
-        } else if request.placement == "restore" {
-            do { try AgentDisplay.shared.restoreAll(pid: app.pid) }
-            catch { throw SDKDomainError("CLEANUP_FAILED", "Window restoration was not confirmed", effect: "possible") }
-        }
         let state: AppSnapshot
         do {
             state = try SnapshotBuilder.build(for: app, textLimit: textLimit, treeLimits: limits, recoveryPolicy: options["activation"] as? String == "allow" ? .allowActivation : .readOnly, observation: request.observation, imageConfig: request.image, windowID: request.windowID,
                 validateWindow: { try control.bindings.bind($0, to: $1) })
         } catch {
             let failure = error as? SDKDomainError ?? SDKDomainError(error)
-            throw SDKDomainError(failure.code, failure.message, effect: request.placement == "keep" ? failure.effect : "possible")
+            throw SDKDomainError(failure.code, failure.message, effect: failure.effect)
         }
         if let id = state.targetWindowID { control.windows.insert(id) }
         if cancellation.isCancelled {
-            throw SDKDomainError("CANCELLED", "Observation cancelled", effect: request.placement == "keep" ? "none" : "possible")
+            throw SDKDomainError("CANCELLED", "Observation cancelled", effect: "none")
         }
         if let query {
             guard state.targetWindowID.map(String.init) == query.windowID else {
@@ -709,7 +673,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
         }
         do {
             return try publishSnapshot(state, options: options, control: control, since: start, compactAX: compactAX)
-        } catch let failure as SDKDomainError where request.placement != "keep" || options["activation"] as? String == "allow" {
+        } catch let failure as SDKDomainError where options["activation"] as? String == "allow" {
             throw SDKDomainError(failure.code, failure.message, effect: "possible")
         }
     }
@@ -801,9 +765,7 @@ public final class MacOSSDKDesktop: SDKDesktopBackend, SDKInputGapProviding, @un
                 : ["code": "PERMISSION_REQUIRED", "message": "Screen Recording permission is required for this app agent"]
             screenshot = ["status": "unavailable", "reason": reason]
         }
-        var nextOptions = options
-        nextOptions["windowPlacement"] = "keep"
-        let snapshot = Snapshot(state: state, options: nextOptions, titles: titles, focusedWindow: focusedWindow(app.pid),
+        let snapshot = Snapshot(state: state, options: options, titles: titles, focusedWindow: focusedWindow(app.pid),
                                 keyboardFocus: state.focusedElement)
         let inputChannel: [String: Any]
         if let endpoint = control.webCDP {
