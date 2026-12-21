@@ -173,6 +173,7 @@ private final class MacOSAppAgentRuntime: NSObject, NSApplicationDelegate {
     private let socketPath: String
     private var listener: AppAgentSocketListener?
     private var turnEndedObserver: NSObjectProtocol?
+    private let manualUnlockObserver = LockedUseManualUnlockObserver()
 
     private init(socketPath: String) {
         self.socketPath = socketPath
@@ -199,6 +200,7 @@ private final class MacOSAppAgentRuntime: NSObject, NSApplicationDelegate {
                 resetOpenComputerUseBackgroundWindowState()
             }
         }
+        manualUnlockObserver.start()
 
         do {
             let listener = try AppAgentSocketListener(path: socketPath)
@@ -212,6 +214,7 @@ private final class MacOSAppAgentRuntime: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         resetOpenComputerUseBackgroundWindowState()
+        manualUnlockObserver.stop()
         if let turnEndedObserver {
             DistributedNotificationCenter.default().removeObserver(turnEndedObserver)
         }
