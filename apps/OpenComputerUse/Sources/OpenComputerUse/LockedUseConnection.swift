@@ -86,8 +86,13 @@ final class LockedUseConnection: @unchecked Sendable {
     }
 
     func acquire(session: LockedUseSession, recoveryProbe: Bool = false) throws {
-        mutex.lock(); let existing = lease; let denied = stopped || clientDisconnected; mutex.unlock()
-        if existing != nil || denied { try validateAction(); return }
+        mutex.lock(); let existing = lease; let clientGone = clientDisconnected; mutex.unlock()
+        if existing != nil || clientGone { try validateAction(); return }
+        // A stale client-side stop (left by an earlier failed episode or a
+        // Broker IPC hiccup) must not dead-end every later GUI request with
+        // "lease is no longer active". Attempt a fresh begin: an idle Broker
+        // admits it and the connection self-heals; a latched Broker denies it
+        // and the denial below explains the unlock recovery instead.
         // Skip the display wake when Locked Use is absent. The socket can also
         // disappear between this check and the authenticated connection below.
         if agentSocketMissing() { throw Self.unavailableBroker }
@@ -116,7 +121,7 @@ final class LockedUseConnection: @unchecked Sendable {
               startupDeadline <= now + LockedUseStateMachine.validationUnlockTimeout,
               let lease = reply.leaseID, let token = reply.token else {
             connection.close()
-            throw ComputerUseError.stateUnavailable("Locked Use is unavailable. Enable and validate it in Open Computer Use settings.")
+            throw Self.beginDeniedError(reply)
         }
         mutex.lock()
         broker = connection; self.lease = lease; displayHold = pendingHold
@@ -165,11 +170,23 @@ final class LockedUseConnection: @unchecked Sendable {
     private func validateAction() throws {
         mutex.lock(); let connection = broker; let lease = lease; let denied = stopped || clientDisconnected; mutex.unlock()
         guard !denied, let connection, let lease else {
-            throw ComputerUseError.stateUnavailable("Locked Use lease is no longer active.")
+            throw ComputerUseError.stateUnavailable("Locked Use lease is no longer active on this connection; retry the request to acquire a new locked session.")
         }
         let reply = try connection.request(.init(operation: .action, leaseID: lease, session: .current()))
         receive(reply)
         guard reply.result == .active else { throw ComputerUseError.stateUnavailable("Locked Use stopped before this GUI action.") }
+    }
+
+    /// A denied begin is not always a configuration problem. When the Broker
+    /// latched `awaitingManualUnlock` after a failed locked episode, the fix is
+    /// a normal unlock with one observed Open Computer Use request — not
+    /// re-running enable/validate. Keep the generic message for everything
+    /// else so setup guidance stays accurate.
+    static func beginDeniedError(_ reply: LockedUseIPCReply) -> ComputerUseError {
+        if reply.phase == .awaitingManualUnlock {
+            return ComputerUseError.stateUnavailable("Locked Use is latched after a failed locked episode. Unlock the Mac and use it normally once (any Open Computer Use request while unlocked resets it), then retry the locked task.")
+        }
+        return ComputerUseError.stateUnavailable("Locked Use is unavailable. Enable and validate it in Open Computer Use settings.")
     }
 
     /// Exercise real dual-guard cleanup without allowing a single unlock. The
