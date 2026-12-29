@@ -105,6 +105,11 @@ let package = Package(
             path: "experiments/LockedUse/Tests/GuardianInputTests"
         ),
         .testTarget(
+            name: "BrokerTests",
+            dependencies: ["OCULockService", "OpenComputerUseKit", "LockedUseNative"],
+            path: "experiments/LockedUse/Tests/BrokerTests"
+        ),
+        .testTarget(
             name: "PermissionOnboardingTests",
             dependencies: ["OpenComputerUse"],
             path: "apps/OpenComputerUse/Tests/PermissionOnboardingTests"

@@ -24,7 +24,6 @@ public final class LockedUseIPCClient: @unchecked Sendable {
     private let mutex = NSLock()
     private var descriptor: Int32
     private var decoder = LockedUseIPCFrame()
-    private let brokerRequirement: String
     private let endpoint: LockedUseIPCEndpoint
     private var receivedReply = false
     public let broker: LockedUsePeerIdentity
@@ -44,7 +43,6 @@ public final class LockedUseIPCClient: @unchecked Sendable {
                 }
             }
             broker = peer
-            self.brokerRequirement = brokerRequirement
             self.endpoint = endpoint
             descriptor = fd
         } catch { Darwin.close(fd); throw error }
@@ -54,7 +52,7 @@ public final class LockedUseIPCClient: @unchecked Sendable {
         mutex.lock(); defer { mutex.unlock() }
         guard descriptor >= 0 else { throw LockedUseIPCFrame.Failure.poisoned }
         do {
-            let current = try LockedUsePeerIdentity.verified(socket: descriptor, requirement: brokerRequirement)
+            let current = try broker.revalidated(socket: descriptor)
             guard current.auditToken == broker.auditToken,
                   current.codeDirectoryHash == broker.codeDirectoryHash,
                   current.userID == 0, current.hardenedRuntime, !current.permitsCodeInjection else {

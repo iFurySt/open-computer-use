@@ -35,6 +35,60 @@ enum BrokerMain {
 
 enum BrokerError: Error { case message(String) }
 
+enum BrokerForwardedClientPolicy {
+    enum Rejection: Error, Equatable, CustomStringConvertible {
+        case identityUnavailable
+        case userMismatch
+        case auditSessionUnavailable
+
+        var description: String {
+            switch self {
+            case .identityUnavailable: return "client peer identity unavailable"
+            case .userMismatch: return "client user mismatch"
+            case .auditSessionUnavailable: return "client audit session unavailable"
+            }
+        }
+    }
+
+    /// Allow same-UID clients across BSM audit sessions (e.g. SSH or background
+    /// agents). The AppAgent itself remains pinned to the active console GUI
+    /// session, and forwarded descriptors still require root-approved code
+    /// signing validation (`approvals.verifiedPeer(..., role: .client)`).
+    static func validate(clientUserID: UInt32, clientAuditSessionID: UInt32, agentUserID: UInt32) -> Result<Void, Rejection> {
+        guard clientUserID == agentUserID else { return .failure(.userMismatch) }
+        guard clientAuditSessionID > 0 else { return .failure(.auditSessionUnavailable) }
+        return .success(())
+    }
+
+    static func inspectForwardedSocket(_ descriptor: Int32, agentUserID: UInt32) -> Result<Data, Rejection> {
+        var native = OCUPeerIdentity()
+        guard ocu_copy_peer_identity(descriptor, &native) == 0 else {
+            return .failure(.identityUnavailable)
+        }
+        if case let .failure(rejection) = validate(
+            clientUserID: native.effective_user_id,
+            clientAuditSessionID: native.audit_session_id,
+            agentUserID: agentUserID
+        ) {
+            return .failure(rejection)
+        }
+        return .success(withUnsafeBytes(of: native.audit_token) { Data($0) })
+    }
+
+    static func deniedReply(
+        for request: LockedUseIPCMessage,
+        phase: LockedUseStateMachine.Phase,
+        detail: String?
+    ) -> LockedUseIPCReply {
+        .init(
+            id: request.id,
+            result: .denied,
+            phase: phase,
+            detail: detail ?? "Request denied by Broker policy"
+        )
+    }
+}
+
 /// All mutable state lives on this one queue, independent of GUI tool actions.
 private final class BrokerServer: @unchecked Sendable {
     private let logger = Logger(subsystem: "dev.opencomputeruse.locked-use", category: "Broker")
@@ -131,7 +185,10 @@ private final class BrokerServer: @unchecked Sendable {
                     self.lastPolicyCheck = now
                 }
                 try self.checkInstallationPolicy(requireFresh: false)
-                for connection in Array(self.connections.values) where connection.endpoint == .agent && connection.clientDescriptor < 0 && now - connection.created > 2 {
+                for connection in Array(self.connections.values) where connection.endpoint == .agent && (
+                    (!connection.clientHandshakeHandled && now - connection.created > 2) ||
+                    (connection.clientRejectionDetail != nil && now - connection.created > 8)
+                ) {
                     self.close(connection)
                 }
                 if let owner = self.coordinator.owner,
@@ -248,15 +305,21 @@ private final class BrokerServer: @unchecked Sendable {
     }
 
     private func read(_ connection: BrokerConnection) {
-        if connection.endpoint == .agent && connection.clientDescriptor < 0 {
+        if connection.endpoint == .agent && !connection.clientHandshakeHandled {
             let fd = ocu_receive_peer_socket(connection.fd)
             if fd < 0, [EAGAIN, EWOULDBLOCK, EINTR].contains(errno) { return }
-            guard fd >= 0 else { close(connection); return }
+            guard fd >= 0 else {
+                logger.notice("forwardedClientRejected reason=missingDescriptor")
+                close(connection)
+                return
+            }
+            connection.clientHandshakeHandled = true
             do {
-                var native = OCUPeerIdentity()
-                guard ocu_copy_peer_identity(fd, &native) == 0, native.effective_user_id == connection.identity.userID,
-                      native.audit_session_id == connection.identity.auditSessionID else { throw BrokerError.message("client session mismatch") }
-                let token = withUnsafeBytes(of: native.audit_token) { Data($0) }
+                let token: Data
+                switch BrokerForwardedClientPolicy.inspectForwardedSocket(fd, agentUserID: connection.identity.userID) {
+                case let .success(value): token = value
+                case let .failure(rejection): throw rejection
+                }
                 let borrowed = LockedUseBorrowedSocket(descriptor: fd)
                 connection.clientSocket = borrowed
                 connection.clientAdmissionPending = true
@@ -286,13 +349,24 @@ private final class BrokerServer: @unchecked Sendable {
                         guard !cancelled, ProcessInfo.processInfo.systemUptime < deadline,
                               case let .success(client) = result,
                               client != nil || coordinator.recordedOwner?.auditToken == connection.identity.auditToken && ownerClientToken == token else {
-                            close(connection); return
+                            self.logger.notice("forwardedClientRejected reason=clientUnapproved")
+                            connection.clientSocket?.close()
+                            connection.clientSocket = nil
+                            connection.clientInvalidated = true
+                            connection.clientRejectionDetail = "Forwarded client failed signing approval"
+                            return
                         }
                         connection.clientIdentity = client
                         connection.clientAuditToken = token
                     }
                 }
-            } catch { Darwin.close(fd); close(connection) }
+            } catch {
+                Darwin.close(fd)
+                let reason = String(describing: error)
+                logger.notice("forwardedClientRejected reason=\(reason, privacy: .public)")
+                connection.clientInvalidated = true
+                connection.clientRejectionDetail = "Forwarded client rejected: \(reason)"
+            }
             return
         }
         var bytes = [UInt8](repeating: 0, count: 4096)
@@ -314,6 +388,9 @@ private final class BrokerServer: @unchecked Sendable {
                 let previousPhase = coordinator.phase
                 let reply: LockedUseIPCReply
                 do {
+                    if connection.endpoint == .agent, let rejectionDetail = connection.clientRejectionDetail {
+                        throw BrokerError.message(rejectionDetail)
+                    }
                     if [.begin, .beginRecoveryProbe, .beginUnshieldedDiagnostic, .pluginClaim, .pluginConsume].contains(request.operation) { try checkInstallationPolicy() }
                     if connection.endpoint == .agent && [.begin, .beginRecoveryProbe, .action, .validationPassed, .validationManual].contains(request.operation) {
                         do { try verifyOriginalClient(connection) }
@@ -327,8 +404,11 @@ private final class BrokerServer: @unchecked Sendable {
                     reply = try coordinator.handle(request, context: connection.context, now: ProcessInfo.processInfo.systemUptime)
                     if connection.endpoint == .observer { logger.notice("observerStage=handled") }
                 } catch {
-                    reply = .init(id: request.id, result: .denied, phase: coordinator.phase,
-                        detail: "Request denied by Broker policy")
+                    reply = BrokerForwardedClientPolicy.deniedReply(
+                        for: request,
+                        phase: coordinator.phase,
+                        detail: connection.clientRejectionDetail
+                    )
                 }
                 updateTimerCadence()
                 if previousPhase != coordinator.phase {
@@ -553,7 +633,9 @@ private final class BrokerConnection: @unchecked Sendable {
     var closed = false
     let created = ProcessInfo.processInfo.systemUptime
     var clientAuditToken: Data?
+    var clientHandshakeHandled = false
     var clientInvalidated = false
+    var clientRejectionDetail: String?
     var clientAdmissionPending = false
     var clientSocket: LockedUseBorrowedSocket?
     var clientDescriptor: Int32 { clientSocket?.descriptor ?? -1 }

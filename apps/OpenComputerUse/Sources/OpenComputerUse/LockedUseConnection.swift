@@ -12,6 +12,7 @@ final class LockedUseConnection: @unchecked Sendable {
     private let agentSocketMissing: () -> Bool
     private let prepareDisplay: () -> LockedUseDisplayHold?
     private let connectForAcquisition: (Int32) throws -> LockedUseIPCClient
+    private let beginAcquisition: (LockedUseIPCClient, LockedUseIPCMessage) throws -> LockedUseIPCReply
     private var broker: LockedUseIPCClient?
     private var lease: UUID?
     private var guardian: Process?
@@ -40,11 +41,15 @@ final class LockedUseConnection: @unchecked Sendable {
         connectForAcquisition: @escaping (Int32) throws -> LockedUseIPCClient = {
             try LockedUseIPCClient(endpoint: .agent,
                 brokerRequirement: LockedUseSigningIdentity.brokerRequirement(), clientSocket: $0)
+        },
+        beginAcquisition: @escaping (LockedUseIPCClient, LockedUseIPCMessage) throws -> LockedUseIPCReply = {
+            try $0.request($1)
         }
     ) {
         self.agentSocketMissing = agentSocketMissing
         self.prepareDisplay = prepareDisplay
         self.connectForAcquisition = connectForAcquisition
+        self.beginAcquisition = beginAcquisition
         self.clientSocket = dup(clientSocket)
         if self.clientSocket >= 0 { _ = fcntl(self.clientSocket, F_SETFD, FD_CLOEXEC) }
     }
@@ -85,6 +90,10 @@ final class LockedUseConnection: @unchecked Sendable {
         .stateUnavailable("The Mac is locked and Locked Use is unavailable. Unlock normally or run `ocu locked-use status --json` to check the installation.")
     }
 
+    private static var rejectedBrokerClient: ComputerUseError {
+        .stateUnavailable("Locked Use Broker rejected the client connection (check client signing approval or audit session policy).")
+    }
+
     func acquire(session: LockedUseSession, recoveryProbe: Bool = false) throws {
         mutex.lock(); let existing = lease; let denied = stopped || clientDisconnected; mutex.unlock()
         if existing != nil || denied { try validateAction(); return }
@@ -107,8 +116,19 @@ final class LockedUseConnection: @unchecked Sendable {
             connection = try connectForAcquisition(clientSocket)
         } catch let error as POSIXError where error.code == .ENOENT || error.code == .ECONNREFUSED {
             throw Self.unavailableBroker
+        } catch let error as POSIXError where error.code == .EPIPE || error.code == .ECONNRESET {
+            throw Self.rejectedBrokerClient
         }
-        let reply = try connection.request(.init(operation: recoveryProbe ? .beginRecoveryProbe : .begin, session: session))
+        let reply: LockedUseIPCReply
+        do {
+            reply = try beginAcquisition(connection, .init(operation: recoveryProbe ? .beginRecoveryProbe : .begin, session: session))
+        } catch let error as POSIXError where error.code == .EPIPE || error.code == .ECONNRESET {
+            connection.close()
+            throw Self.rejectedBrokerClient
+        } catch {
+            connection.close()
+            throw error
+        }
         let now = ProcessInfo.processInfo.systemUptime
         let startupDeadline = reply.startupDeadline ?? now + LockedUseStateMachine.unlockTimeout
         guard reply.result != .denied, reply.phase == .preparing,
@@ -116,6 +136,10 @@ final class LockedUseConnection: @unchecked Sendable {
               startupDeadline <= now + LockedUseStateMachine.validationUnlockTimeout,
               let lease = reply.leaseID, let token = reply.token else {
             connection.close()
+            if reply.result == .denied, let detail = reply.detail, !detail.isEmpty,
+               detail != "Request denied by Broker policy" {
+                throw ComputerUseError.stateUnavailable("Locked Use Broker denied the request: \(detail)")
+            }
             throw ComputerUseError.stateUnavailable("Locked Use is unavailable. Enable and validate it in Open Computer Use settings.")
         }
         mutex.lock()
