@@ -37,8 +37,8 @@
 - 普通 app 的 `get_app_state` 结果依赖 AX tree 和窗口截图，复杂 app 上输出会有差异；Electron/WebView app 的 AX tree 通常很深，当前会压缩空 wrapper 并放宽遍历深度，以优先保留可操作文本、按钮和输入框。
 - Linux runtime 依赖已登录桌面用户 session；缺少 `XDG_RUNTIME_DIR`、`DBUS_SESSION_BUS_ADDRESS` 或 display 环境时，会尝试从 `/run/user/<uid>` 和常见桌面进程自动发现当前用户的 session env。纯 SSH tty 如果找不到桌面 session 仍不能直接访问 AT-SPI GUI tree。
 - GNOME Wayland 截图可能被 compositor 限制，当前 Linux bridge 会把黑图视为无效截图并省略 image block。
-- KDE Wayland 的窗口位置来自 KWin 脚本，单次等待上限 2 秒；取不到时拒绝坐标操作，不按猜测的位置点击。KWin 在运行而脚本没有应答时，指针输入同样拒绝，不会未经核对就发出。
-- KDE Wayland 的遮挡判断依据 KWin 的堆叠顺序，不是像素来源。Plasma 浮动面板的窗口矩形比它占用的区域高（实测 60 px 对 44 px），最大化窗口最底部 16 px 因此在截图里是黑的，那里的坐标点击会被拒绝；窗口最小化之类的合成器动画进行期间，画面可能与堆叠顺序不一致。
+- KDE Plasma 6 Wayland 的窗口位置来自 KWin 脚本（只在 Plasma 6.8.4 上实测过），单次等待上限 2 秒；取不到时拒绝坐标操作，不按猜测的位置点击。KWin 在运行而脚本没有应答时，同样拒绝指针输入，不会未经核对就发出。
+- KDE Plasma 6 Wayland 的遮挡判断依据 KWin 的堆叠顺序，而不是每个像素实际来自哪个窗口。Plasma 浮动面板的窗口矩形比它占用的区域高（实测窗口矩形高 60 px，占用区域高 44 px），最大化窗口最底部 16 px 因此在截图里是黑的，那里的坐标点击会被拒绝；窗口最小化之类的 compositor 动画进行期间，画面可能与堆叠顺序不一致。
 
 ## 当前故障排查顺序
 
