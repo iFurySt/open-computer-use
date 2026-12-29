@@ -207,6 +207,22 @@ final class LockedUseDisplayPreflightTests: XCTestCase {
         }
     }
 
+    func testBrokerRejectedPipeAndResetErrorsExplainRejectionAndReleaseHold() {
+        for code in [POSIXErrorCode.EPIPE, .ECONNRESET] {
+            var releases = 0
+            let client = LockedUseConnection(clientSocket: -1, agentSocketMissing: { false },
+                prepareDisplay: { LockedUseDisplayHold(releaseAssertion: { releases += 1 }) },
+                connectForAcquisition: { _ in throw POSIXError(code) })
+            XCTAssertThrowsError(try client.acquire(session: .init(state: .locked, userID: 501, auditSessionID: 42))) { error in
+                guard case ComputerUseError.stateUnavailable(let message) = error else {
+                    return XCTFail("Unexpected broker error: \(error)")
+                }
+                XCTAssertTrue(message.contains("Locked Use Broker rejected the client connection"))
+            }
+            XCTAssertEqual(releases, 1)
+        }
+    }
+
     func testAcquisitionConnectionErrorReleasesHoldInLongLivedClient() {
         var releases = 0
         let client = LockedUseConnection(clientSocket: -1, agentSocketMissing: { false },
