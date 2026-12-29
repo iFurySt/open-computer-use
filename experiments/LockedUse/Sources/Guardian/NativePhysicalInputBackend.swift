@@ -7,14 +7,31 @@ import IOKit.hid
 @MainActor
 final class NativePhysicalInputBackend: PhysicalInputBackend {
     private var manager: IOHIDManager?
+    private var nextID: UInt64 = 0
     private var devices: [UInt64: IOHIDDevice] = [:]
     private var opened: Set<UInt64> = []
     private var input: (@MainActor (IOReturn) -> Void)?
-    private var topologyChanged: (@MainActor () -> Void)?
+    private var topologyChanged: (@MainActor (PhysicalInputTopologyEvent) -> Void)?
     var inputMonitoringAllowed: Bool { CGPreflightListenEventAccess() }
 
+    private func deviceKinds(_ device: IOHIDDevice) -> MonitoredInputKinds {
+        var kinds: MonitoredInputKinds = []
+        if IOHIDDeviceConformsTo(device, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Keyboard)) { kinds.insert(.keyboard) }
+        if IOHIDDeviceConformsTo(device, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Mouse))
+            || IOHIDDeviceConformsTo(device, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Pointer)) { kinds.insert(.pointer) }
+        if IOHIDDeviceConformsTo(device, UInt32(kHIDPage_Consumer), UInt32(kHIDUsage_Csmr_ConsumerControl)) { kinds.insert(.consumer) }
+        return kinds
+    }
+
+    private func registerDevice(_ device: IOHIDDevice) -> MonitoredInputDevice {
+        nextID += 1
+        let id = nextID
+        devices[id] = device
+        return MonitoredInputDevice(id: id, kinds: deviceKinds(device))
+    }
+
     func start(input: @escaping @MainActor (IOReturn) -> Void,
-               topologyChanged: @escaping @MainActor () -> Void) throws -> [MonitoredInputDevice] {
+               topologyChanged: @escaping @MainActor (PhysicalInputTopologyEvent) -> Void) throws -> [MonitoredInputDevice] {
         precondition(manager == nil)
         self.input = input
         self.topologyChanged = topologyChanged
@@ -32,17 +49,25 @@ final class NativePhysicalInputBackend: PhysicalInputBackend {
             guard let pointer else { return }
             MainActor.assumeIsolated {
                 let backend = Unmanaged<NativePhysicalInputBackend>.fromOpaque(pointer).takeUnretainedValue()
-                // Initial enumeration also generates matching callbacks. Only a
-                // genuinely new device invalidates the current inventory.
-                if result != kIOReturnSuccess || !backend.devices.values.contains(where: { CFEqual($0, device) }) {
-                    backend.topologyChanged?()
+                guard result == kIOReturnSuccess else {
+                    backend.topologyChanged?(.failed)
+                    return
                 }
+                // Initial enumeration also generates matching callbacks. Only a
+                // genuinely new device notifies the monitor.
+                guard !backend.devices.values.contains(where: { CFEqual($0, device) }) else { return }
+                let added = backend.registerDevice(device)
+                backend.topologyChanged?(.added(added))
             }
         }, context)
-        IOHIDManagerRegisterDeviceRemovalCallback(manager, { pointer, _, _, _ in
+        IOHIDManagerRegisterDeviceRemovalCallback(manager, { pointer, _, _, device in
             guard let pointer else { return }
             MainActor.assumeIsolated {
-                Unmanaged<NativePhysicalInputBackend>.fromOpaque(pointer).takeUnretainedValue().topologyChanged?()
+                let backend = Unmanaged<NativePhysicalInputBackend>.fromOpaque(pointer).takeUnretainedValue()
+                guard let id = backend.devices.first(where: { CFEqual($0.value, device) })?.key else { return }
+                backend.close(id)
+                backend.devices.removeValue(forKey: id)
+                backend.topologyChanged?(.removed(id))
             }
         }, context)
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
@@ -55,14 +80,7 @@ final class NativePhysicalInputBackend: PhysicalInputBackend {
         var result: [MonitoredInputDevice] = []
         for case let pointer? in pointers {
             let device = Unmanaged<IOHIDDevice>.fromOpaque(pointer).takeUnretainedValue()
-            let id = UInt64(devices.count + 1)
-            devices[id] = device
-            var kinds: MonitoredInputKinds = []
-            if IOHIDDeviceConformsTo(device, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Keyboard)) { kinds.insert(.keyboard) }
-            if IOHIDDeviceConformsTo(device, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Mouse))
-                || IOHIDDeviceConformsTo(device, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Pointer)) { kinds.insert(.pointer) }
-            if IOHIDDeviceConformsTo(device, UInt32(kHIDPage_Consumer), UInt32(kHIDUsage_Csmr_ConsumerControl)) { kinds.insert(.consumer) }
-            result.append(MonitoredInputDevice(id: id, kinds: kinds))
+            result.append(registerDevice(device))
         }
         return result
     }
@@ -85,14 +103,18 @@ final class NativePhysicalInputBackend: PhysicalInputBackend {
         IOHIDDeviceScheduleWithRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
     }
 
+    func close(_ id: UInt64) {
+        guard opened.remove(id) != nil, let device = devices[id] else { return }
+        // IOKit identifies registrations by context, including removal.
+        IOHIDDeviceRegisterInputValueCallback(device, nil, Unmanaged.passUnretained(self).toOpaque())
+        IOHIDDeviceUnscheduleFromRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        _ = IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+    }
+
     func stop() {
         input = nil; topologyChanged = nil
-        for id in opened {
-            guard let device = devices[id] else { continue }
-            // IOKit identifies registrations by context, including removal.
-            IOHIDDeviceRegisterInputValueCallback(device, nil, Unmanaged.passUnretained(self).toOpaque())
-            IOHIDDeviceUnscheduleFromRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-            _ = IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        for id in Array(opened) {
+            close(id)
         }
         opened.removeAll()
         if let manager {
@@ -102,6 +124,7 @@ final class NativePhysicalInputBackend: PhysicalInputBackend {
             _ = IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         }
         devices.removeAll()
+        nextID = 0
         manager = nil
     }
 }
