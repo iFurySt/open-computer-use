@@ -18,7 +18,7 @@
 - **屏幕**: 落点不在任何已共享屏幕上时拒绝，不再落到第一个屏幕。拖动在按下之前先核对整条路径：起点和终点必须在屏幕上，中途越出屏幕的点停在前一个点。
 - **命中检查**: Wayland 上跳过 AT-SPI 屏幕坐标命中检查，因为 toolkit 不知道自己的屏幕位置。此项也影响 GNOME Wayland。
 - **截图**: 窗口按 KWin 的窗口 id 认定，不按矩形。按逻辑像素裁切，只保留目标窗口和它自己的弹出菜单，其余涂黑。
-- **没有截图时**: 原因写在快照的 `ScreenshotNote` 里，文本输出为 `Screenshot unavailable: <原因>` 一行，`include_ax=false` 时也保留；REPL 的 `getScreenshot()` 把这个原因带进抛出的错误。
+- **没有截图时**: 原因写在快照的 `ScreenshotNote` 里，文本输出为 `Screenshot unavailable: <原因>` 一行，`include_ax=false` 时也保留；REPL 的 `getScreenshot()` 把这个原因带进抛出的错误。skill 的排障文档写明了这一行。
 
 ### 🧠 Design Intent (Why)
 处理 #251。Linux runtime 只从 GNOME Shell 读取窗口位置，所以在 KDE 上坐标操作全部被拒绝，截图也被静默省略。KWin 没有列出窗口的 D-Bus 方法，但脚本接口可用：`loadScript` 之后要对 `/Scripting/Script<N>` 调用 `run`。
@@ -64,3 +64,4 @@
 - `apps/OpenComputerUseLinux/snapshot.go`
 - `scripts/node-repl/open-computer-use-repl.mjs`
 - `scripts/node-repl/open-computer-use-repl.test.mjs`
+- `skills/open-computer-use/references/troubleshooting.md`
