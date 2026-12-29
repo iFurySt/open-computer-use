@@ -40,7 +40,7 @@
   - 起点在主屏下方、终点在副屏的拖动，中途经过无屏幕区域，最后落在终点。
   - 读取之后移动窗口或改变窗口大小：坐标单击、按元素双击和拖动都被拒绝并提示重新读取，重新读取后点击正常；滚轮自己读取窗口位置，照常送达。
   - 读取之后让 KWin 脚本无法送达（脚本文件所在的运行目录改为只读）：点击被拒绝，目标窗口和盖在上面的窗口都没有收到输入。
-- 未实测：Chromium、Flatpak 应用、XWayland 应用、非 100% 缩放、GNOME Wayland。
+- 未实测：Chromium、Flatpak 应用、XWayland 应用、非 100% 缩放、GNOME Wayland，以及 Plasma 6.8.4 以外的版本。脚本用的是 KWin 6.0 文档里的 scripting API（`workspace.stackingOrder`、`screens`、`activeWindow`），更早的 Plasma 没有验证；脚本读取失败时，坐标操作和以前一样被拒绝。
 
 ### ⚠️ Known Limits
 - Plasma 浮动面板的窗口矩形比它占用的区域高（实测 60 px 对 44 px）。最大化窗口最底部 16 px 在截图里是黑的，那里的坐标点击会被拒绝。
