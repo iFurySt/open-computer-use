@@ -74,7 +74,11 @@ func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, err
 		}
 	}
 	if request.IncludeScreenshot == nil || *request.IncludeScreenshot {
-		snapshot.ScreenshotPNGBase64 = windowPictureBase64(windows.idFor(window, app.pid), bounds)
+		picture, err := windowPictureBase64(window, app.pid, bounds)
+		if err != nil {
+			snapshot.ScreenshotNote = err.Error()
+		}
+		snapshot.ScreenshotPNGBase64 = picture
 	}
 	return snapshot, nil
 }
@@ -313,16 +317,16 @@ func selectedText(focused *axNode, textLimit int) string {
 	return limitText(focused.elem.Text(selections[0][0], selections[0][1]), textLimit)
 }
 
-// windowPictureBase64 is the window's picture as base64 PNG, "" when there is none to give (a compositor refusing
-// capture, a blank window): the snapshot then carries no image.
-func windowPictureBase64(windowID int, bounds *frame) string {
-	img, err := captureWindowImageID(windowID, bounds)
+// windowPictureBase64 is the window's picture as base64 PNG, or why there is none (a compositor refusing capture, a
+// blank window): the snapshot then carries no image.
+func windowPictureBase64(window *accessible, pid int, bounds *frame) (string, error) {
+	img, err := captureWindowImageID(window, pid, bounds)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	var buffer bytes.Buffer
 	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buffer, img); err != nil {
-		return ""
+		return "", err
 	}
-	return base64.StdEncoding.EncodeToString(buffer.Bytes())
+	return base64.StdEncoding.EncodeToString(buffer.Bytes()), nil
 }

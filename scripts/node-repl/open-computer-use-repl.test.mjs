@@ -235,6 +235,20 @@ test("screenshots emit binary image content", async () => {
   assert.equal(result.content.at(-1).text, "8");
 });
 
+test("a missing screenshot reports the runtime's reason", async () => {
+  const native = mockNative();
+  const request = native.request;
+  native.request = async (method, params) => params.name === "get_app_state"
+    ? textResult("App=Text (pid 1)\nScreenshot unavailable: other windows cover this one")
+    : request(method, params);
+  const session = new PersistentJavaScriptSession({ native });
+  const result = await session.run(`
+    var coveredApp = await cua.getApp("Text");
+    try { await coveredApp.getScreenshot(); } catch (error) { nodeRepl.write(error.message); }
+  `);
+  assert.equal(result.content.at(-1).text, "Screenshot unavailable for Text: other windows cover this one");
+});
+
 test("JsonLinePeer initializes and correlates native MCP responses", async () => {
   const child = new EventEmitter();
   child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.stdin = new PassThrough();

@@ -5,6 +5,7 @@ package main
 // target is proven to be the one that receives it.
 
 import (
+	"errors"
 	"math"
 	"time"
 
@@ -108,7 +109,9 @@ func pickWindow(windows []x11Window, facts twinFacts) (x11Window, error) {
 type inputTarget struct {
 	x      *x11Backend // nil without an X display (Wayland)
 	id     xproto.Window
-	bounds frame
+	kwin   string // the window's KWin id, "" outside KDE Wayland
+	lost   error  // why KWin, though it runs, does not say which of its windows this is
+	bounds frame  // the window's frame on X11
 	window *accessible
 }
 
@@ -141,10 +144,16 @@ func activate(app appInfo, window *accessible, frame bool) (inputTarget, error) 
 		if target.x.ActiveWindow() != target.id {
 			target.x.Activate(target.id)
 		}
+	} else if target.kwin != "" {
+		if !target.kwinActive() {
+			if err := activateKWin(target.kwin); err != nil {
+				return target, err
+			}
+		}
 	} else if window != nil && !window.States().has(stateActive) {
 		window.GrabFocus()
 	}
-	return target, target.await(frame || target.x == nil)
+	return target, target.await(frame || target.x == nil && target.kwin == "")
 }
 
 // locateWindow is the app's window as input sees it, without making it active: what a wheel scroll needs, which goes
@@ -161,7 +170,22 @@ func locateWindow(app appInfo, window *accessible) (inputTarget, error) {
 		}
 		target.x, target.id, target.bounds = x, w.ID, w.Bounds
 	}
+	if isWaylandSession() && window != nil {
+		if w, err := kwinWindowFor(window, app.pid); !errors.Is(err, errNoKWin) {
+			target.kwin, target.lost = w.ID, err
+		}
+	}
 	return target, nil
+}
+
+// kwinActive is whether KWin names the target active.
+func (t inputTarget) kwinActive() bool {
+	desktop, err := readKWin()
+	if err != nil {
+		return false
+	}
+	i := desktop.index(t.kwin)
+	return i >= 0 && desktop.Windows[i].Active
 }
 
 // await waits for the window manager to name the target active (resending an activation that did not take once),
@@ -176,6 +200,12 @@ func (t inputTarget) await(frame bool) error {
 		if !resent && time.Since(start) >= activationResend {
 			t.x.Activate(t.id)
 			resent = true
+		}
+		time.Sleep(activationPoll)
+	}
+	for t.kwin != "" && !t.kwinActive() {
+		if time.Since(start) >= activationWait {
+			return t.notActive(activationWait)
 		}
 		time.Sleep(activationPoll)
 	}
@@ -214,8 +244,20 @@ func (t inputTarget) stillActive(sent string) error {
 }
 
 // pointerReaches refuses a click at screen point (px, py) that would land on something else: outside the target
-// window, or on another window stacked over it there.
-func (t inputTarget) pointerReaches(px, py int) error {
+// window, or on another window stacked over it there. bounds is the rectangle the point was counted from, the
+// window's when it was read: KWin is asked about that one, since in a window that has moved since the point is
+// another place. A window KWin does not name has no place to check.
+func (t inputTarget) pointerReaches(bounds frame, px, py int) error {
+	if t.lost != nil {
+		return refusalf(codeStateUnavailable, "KWin does not say which of its windows this is (%v), so what is at the point (%d, %d) is not known and nothing was clicked", t.lost, px, py)
+	}
+	if t.kwin != "" {
+		desktop, err := readKWin()
+		if err != nil {
+			return refusalf(codeStateUnavailable, "KWin did not say what is at the point (%d, %d) (%v), so nothing was clicked", px, py, err)
+		}
+		return desktop.reaches(t.kwin, bounds, px, py)
+	}
 	if t.x == nil {
 		return nil
 	}
@@ -249,6 +291,10 @@ func reaches(windows []x11Window, target xproto.Window, bounds frame, px, py int
 // Chromium never, so for them the answer proves nothing and is not asked constants "hit-test
 // self-hits").
 func hitsElement(window, element *accessible, px, py int) error {
+	// The point is a screen point, and a Wayland toolkit does not know where on the screen its window is.
+	if isWaylandSession() {
+		return nil
+	}
 	if !window.c.hitTestTrusted(window.Dest) {
 		return nil
 	}

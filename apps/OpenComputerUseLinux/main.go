@@ -88,6 +88,7 @@ type appSnapshot struct {
 	WindowTitle         string          `json:"windowTitle,omitempty"`
 	WindowBounds        *frame          `json:"windowBounds,omitempty"`
 	ScreenshotPNGBase64 string          `json:"screenshotPngBase64,omitempty"`
+	ScreenshotNote      string          `json:"screenshotNote,omitempty"` // why there is no picture
 	TreeLines           []string        `json:"treeLines,omitempty"`
 	FocusedSummary      string          `json:"focusedSummary,omitempty"`
 	SelectedText        string          `json:"selectedText,omitempty"`
@@ -114,6 +115,8 @@ func (s *appSnapshot) renderedText() string {
 	lines = append(lines, s.TreeLines...)
 	if s.ScreenshotOmitted {
 		lines = append(lines, "Screenshot omitted by include_screenshot=false")
+	} else if s.ScreenshotNote != "" {
+		lines = append(lines, "Screenshot unavailable: "+s.ScreenshotNote)
 	}
 	if strings.TrimSpace(s.SelectedText) != "" {
 		lines = append(lines, "", fmt.Sprintf("Selected text: [%s]", s.SelectedText))

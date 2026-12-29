@@ -172,7 +172,7 @@ func performDrag(app appInfo, window *accessible, bounds *frame, request linuxRe
 	if err != nil {
 		return delivered{}, err
 	}
-	if err := target.pointerReaches(fromX, fromY); err != nil {
+	if err := target.pointerReaches(*bounds, fromX, fromY); err != nil {
 		return delivered{}, err
 	}
 	via, err := desktopDrag(fromX, fromY, toX, toY)
@@ -233,11 +233,11 @@ const wheelBurst = 5
 
 // wheel scrolls in bursts and proves the receiver before each one after the first: a window that came over the
 // point (a popup the scroll opened, a dialog) would take the rest.
-func wheel(target inputTarget, x, y int, direction string, clicks int) (delivered, error) {
+func wheel(target inputTarget, bounds frame, x, y int, direction string, clicks int) (delivered, error) {
 	var via string
 	for sent := 0; sent < clicks; sent += wheelBurst {
 		if sent > 0 {
-			if err := target.pointerReaches(x, y); err != nil {
+			if err := target.pointerReaches(bounds, x, y); err != nil {
 				return delivered{}, uncertain(fmt.Sprintf("%d of %d wheel steps went out, then the window no longer had the point (%v); read the window before going on", sent, clicks, err))
 			}
 		}
@@ -262,8 +262,8 @@ func performScroll(app appInfo, window *accessible, bounds *frame, request linux
 		if lerr != nil {
 			return delivered{}, lerr
 		}
-		if err = target.pointerReaches(x, y); err == nil {
-			return wheel(target, x, y, request.Direction, clicks)
+		if err = target.pointerReaches(*bounds, x, y); err == nil {
+			return wheel(target, *bounds, x, y, request.Direction, clicks)
 		}
 	}
 	// No pointer path: page keys on the focused element.

@@ -49,6 +49,8 @@ Ask the user to bring the target app/window into a visible state when automation
 
 On Windows, `get_app_state` may intentionally return the accessibility tree without an image when the main window is hidden, minimized, DWM-cloaked, off-screen, or too small to be a trustworthy Computer Use screenshot. Do not synthesize, upscale, or pad an image. Use `element_index` actions when the returned tree is sufficient; screenshot-coordinate click and drag require a later state result that contains a usable image.
 
+On Linux, when `get_app_state` returns without the image it was asked for, its text has a `Screenshot unavailable: <reason>` line that says why, for example that the window's place on the screen could not be proven, that other windows cover it, or that the captured picture was blank. Read that line before concluding that the compositor or the portal blocks screenshots.
+
 ## Truncated Text
 
 Snapshot text is limited to 500 characters by default. If a visible chat message, email body, document paragraph, or form value ends with `...`, do not assume the page itself is missing content.

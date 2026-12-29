@@ -311,13 +311,14 @@ func decPressKey(c *atspiClient, key parsedKey) error {
 
 // captureWindowImageID is a window's picture: on X11 the window's own visible pixels (x11capture.go; windows that
 // share a frame, maximized documents of one app, are told apart by the X window id), on Wayland the part of the
-// Screenshot portal's picture the window covers, where its place is proven (portal_capture.go). A blank picture (a
-// compositor refusing capture, a window not painted yet) is an error.
-func captureWindowImageID(windowID int, bounds *frame) (*image.RGBA, error) {
+// Screenshot portal's picture the window covers, where its place is proven (portal_capture.go, and kwin.go under
+// KWin, which tells such windows apart by its own id). A blank picture (a compositor refusing capture, a window not
+// painted yet) is an error.
+func captureWindowImageID(window *accessible, pid int, bounds *frame) (*image.RGBA, error) {
 	if bounds == nil || bounds.Width <= 0 || bounds.Height <= 0 {
 		return nil, errors.New("no window bounds")
 	}
-	img, err := captureWindowPixels(windowID, *bounds)
+	img, err := captureWindowPixels(window, pid, *bounds)
 	if err != nil {
 		return nil, err
 	}
@@ -327,26 +328,35 @@ func captureWindowImageID(windowID int, bounds *frame) (*image.RGBA, error) {
 	return img, nil
 }
 
-func captureWindowPixels(windowID int, bounds frame) (*image.RGBA, error) {
+func captureWindowPixels(window *accessible, pid int, bounds frame) (*image.RGBA, error) {
 	if isWaylandSession() {
 		portal, err := sharedPortal()
 		if err != nil {
 			return nil, err
 		}
-		return portal.CaptureWindow(bounds)
+		desktop, err := readKWin()
+		if err != nil {
+			return portal.CaptureWindow(bounds)
+		}
+		match, err := desktop.windowOf(window, pid)
+		if err != nil {
+			return nil, err
+		}
+		return portal.captureKWinWindow(desktop, match.ID, bounds)
 	}
 	x, err := sharedX11()
 	if err != nil {
 		return nil, err
 	}
-	window := xproto.Window(windowID)
-	if windowID <= 0 || !x.isWindow(window) {
+	windowID := windows.idFor(window, pid)
+	client := xproto.Window(windowID)
+	if windowID <= 0 || !x.isWindow(client) {
 		var ok bool
-		if window, ok = x.windowForBounds(bounds); !ok {
+		if client, ok = x.windowForBounds(bounds); !ok {
 			return nil, refusal(codeStateUnavailable, "no X window has this window's frame, so its picture could not be told apart from what covers it")
 		}
 	}
-	return x.CaptureWindow(window)
+	return x.CaptureWindow(client)
 }
 
 func imageLooksBlank(img *image.RGBA) bool {

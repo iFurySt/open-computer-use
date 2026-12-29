@@ -349,7 +349,10 @@ export function createCuaApi(native, activeOutput) {
       async getScreenshot(options = {}) {
         const result = await call("get_app_state", { app, ...optionsToSnapshotArgs(options), text_limit: 1 });
         const image = toolResultImages(result)[0];
-        if (!image) throw new Error(`Screenshot unavailable for ${app}`);
+        if (!image) {
+          const reason = /^Screenshot unavailable: (.+)$/m.exec(toolResultText(result))?.[1];
+          throw new Error(`Screenshot unavailable for ${app}${reason ? `: ${reason}` : ""}`);
+        }
         const bytes = Buffer.from(image.data, "base64");
         await emitImages([image], options);
         return bytes;

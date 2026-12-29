@@ -972,8 +972,8 @@ var gtk4LabelPlumbing = []string{"clipboard.", "selection.", "link.", "menu.popu
 
 // windowScreenFrame is the window's frame in screen coordinates. AT-SPI screen
 // positions are unreliable (GTK4 always says 0,0; Wayland toolkits do not know
-// theirs), so the window system is asked first: EWMH on X11, GNOME Shell on
-// Wayland.
+// theirs), so the window system is asked first: EWMH on X11, GNOME Shell or
+// KWin on Wayland.
 func windowScreenFrame(window *accessible, pid int) *frame {
 	pid = windowOwnerPID(window, pid)
 	bounds := window.Extents()
@@ -983,7 +983,11 @@ func windowScreenFrame(window *accessible, pid int) *frame {
 				return &shell
 			}
 		}
-		// A Wayland toolkit does not know where its window is (it says 0,0), so without GNOME Shell's frame the window
+		if match, err := kwinWindowFor(window, pid); err == nil {
+			origin := match.origin(bounds)
+			return &origin
+		}
+		// A Wayland toolkit does not know where its window is (it says 0,0), so without the compositor's frame the window
 		// has no screen frame: nothing is clicked or cut from the screen at a guessed place.
 		return nil
 	}

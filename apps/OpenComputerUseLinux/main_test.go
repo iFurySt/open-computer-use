@@ -163,6 +163,23 @@ func TestSelectiveObservationRequestAndDefaultCompatibility(t *testing.T) {
 	}
 }
 
+// Why there is no picture is not part of the tree, so a read without the tree still says it.
+func TestScreenshotNoteSurvivesAReadWithoutTheTree(t *testing.T) {
+	const note = "Screenshot unavailable: other windows cover this one"
+	for _, c := range []struct {
+		flags map[string]any
+		want  bool
+	}{{map[string]any{}, true}, {map[string]any{"include_ax": false}, true}, {map[string]any{"include_screenshot": false}, false}} {
+		s := newService()
+		fakeRuntime(t, s, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":42},"treeLines":["0 frame Editor"],"screenshotNote":"other windows cover this one"}}`)
+		c.flags["app"] = "Editor"
+		result := s.callTool("get_app_state", c.flags)
+		if result.IsError || len(result.Content) != 1 || strings.Contains(result.Content[0].Text, note) != c.want {
+			t.Errorf("%v: %#v", c.flags, result)
+		}
+	}
+}
+
 func TestSelectiveObservationRejectsInvalidOptions(t *testing.T) {
 	for _, args := range []map[string]any{
 		{"app": "Editor", "include_ax": "false"},

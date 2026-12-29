@@ -188,7 +188,7 @@ func pointerClick(app appInfo, window *accessible, bounds *frame, request linuxR
 	// window what is at the point answers with what the popup covers (Qt answered a list row under its combo popup).
 	hitTest := element != nil && comboAbove(element) == nil
 	receiver := func() error {
-		if err := target.pointerReaches(x, y); err != nil || !hitTest {
+		if err := target.pointerReaches(*bounds, x, y); err != nil || !hitTest {
 			return err
 		}
 		// The descent starts in the element's own top-level: a popup's items are not under the window it opened from.

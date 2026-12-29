@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -144,18 +145,44 @@ func (p *portalBackend) streamFor(x, y float64) (portalStream, bool) {
 			return stream, true
 		}
 	}
-	if len(p.streams) > 0 {
+	// A portal that gives no size leaves nothing to check the point against.
+	if len(p.streams) > 0 && p.streams[0].W == 0 {
 		return p.streams[0], true
 	}
 	return portalStream{}, false
 }
 
+// offScreen refuses a point no shared screen holds. Every caller asks before its first event, so nothing was sent.
+func (p *portalBackend) offScreen(x, y int) error {
+	if len(p.streams) == 0 {
+		return refusal(codeNotSupported, "the RemoteDesktop session has no screen stream, so pointer positions cannot be absolute")
+	}
+	return refusalf(codeNotSupported, "the point (%d, %d) is on none of the %d screens shared in the RemoteDesktop session, so no input was sent; if the desktop has a screen there, delete %s, restart this server and share every screen in the desktop's dialog", x, y, len(p.streams), portalRestoreTokenPath())
+}
+
 func (p *portalBackend) moveTo(x, y float64) error {
 	stream, ok := p.streamFor(x, y)
 	if !ok {
-		return refusal(codeNotSupported, "the RemoteDesktop session has no screen stream, so pointer positions cannot be absolute")
+		return p.offScreen(int(x), int(y))
 	}
 	return p.notify("NotifyPointerMotionAbsolute", stream.NodeID, x-float64(stream.X), y-float64(stream.Y))
+}
+
+// onScreens is a drag plan the shared screens can take, settled before the button goes down. The pick-up and the
+// drop must be on a screen. The straight line between them can leave the screens (below the smaller of two side by
+// side): a move there is held at the step before it, as the edge of the screen holds a mouse.
+func (p *portalBackend) onScreens(plan []dragStep) ([]dragStep, error) {
+	plan = slices.Clone(plan)
+	for i, step := range plan {
+		if _, ok := p.streamFor(float64(step.x), float64(step.y)); ok {
+			continue
+		}
+		if i == 0 || step.button != 0 {
+			return nil, p.offScreen(step.x, step.y)
+		}
+		plan[i].x, plan[i].y = plan[i-1].x, plan[i-1].y
+	}
+	return plan, nil
 }
 
 func evdevButton(button string) int32 {
@@ -208,6 +235,9 @@ func (p *portalBackend) Drag(plan []dragStep) (err error) {
 		return err
 	}
 	defer finish(&err)
+	if plan, err = p.onScreens(plan); err != nil {
+		return err
+	}
 	for _, step := range plan {
 		if step.button == 0 {
 			err = p.moveTo(float64(step.x), float64(step.y))
