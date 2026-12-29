@@ -144,7 +144,7 @@ func focusField(app appInfo, window *accessible, bounds *frame, element *accessi
 			return err
 		}
 		x, y := int(bounds.X+f.X+f.Width/2), int(bounds.Y+f.Y+f.Height/2)
-		if err := target.pointerReaches(x, y); err != nil {
+		if err := target.pointerReaches(*bounds, x, y); err != nil {
 			return err
 		}
 		if _, err := desktopClick(x, y, "left", 1); err != nil {

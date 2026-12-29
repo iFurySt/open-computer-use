@@ -5,6 +5,7 @@ package main
 // target is proven to be the one that receives it.
 
 import (
+	"errors"
 	"math"
 	"time"
 
@@ -110,7 +111,7 @@ type inputTarget struct {
 	id     xproto.Window
 	kwin   string // the window's KWin id, "" outside KDE Wayland
 	lost   error  // why KWin, though it runs, does not say which of its windows this is
-	bounds frame
+	bounds frame  // the window's frame on X11
 	window *accessible
 }
 
@@ -170,9 +171,8 @@ func locateWindow(app appInfo, window *accessible) (inputTarget, error) {
 		target.x, target.id, target.bounds = x, w.ID, w.Bounds
 	}
 	if isWaylandSession() && window != nil {
-		if desktop, err := readKWin(); err == nil {
-			w, err := desktop.windowOf(window, app.pid)
-			target.kwin, target.bounds, target.lost = w.ID, w.origin(window.Extents()), err
+		if w, err := kwinWindowFor(window, app.pid); !errors.Is(err, errNoKWin) {
+			target.kwin, target.lost = w.ID, err
 		}
 	}
 	return target, nil
@@ -244,17 +244,19 @@ func (t inputTarget) stillActive(sent string) error {
 }
 
 // pointerReaches refuses a click at screen point (px, py) that would land on something else: outside the target
-// window, or on another window stacked over it there. Under KWin a window it cannot name has no place to check.
-func (t inputTarget) pointerReaches(px, py int) error {
+// window, or on another window stacked over it there. bounds is the rectangle the point was counted from, the
+// window's when it was read: KWin is asked about that one, since in a window that has moved since the point is
+// another place. A window KWin does not name has no place to check.
+func (t inputTarget) pointerReaches(bounds frame, px, py int) error {
 	if t.lost != nil {
 		return refusalf(codeStateUnavailable, "KWin does not say which of its windows this is (%v), so what is at the point (%d, %d) is not known and nothing was clicked", t.lost, px, py)
 	}
 	if t.kwin != "" {
 		desktop, err := readKWin()
 		if err != nil {
-			return err
+			return refusalf(codeStateUnavailable, "KWin did not say what is at the point (%d, %d) (%v), so nothing was clicked", px, py, err)
 		}
-		return desktop.reaches(t.kwin, t.bounds, px, py)
+		return desktop.reaches(t.kwin, bounds, px, py)
 	}
 	if t.x == nil {
 		return nil

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/draw"
@@ -31,6 +33,32 @@ func gtk3TestDesktop() (kwinDesktop, frame) {
 		{ID: "under", PID: 5, Title: "Under", Visible: true, Frame: whole, Client: whole, Buffer: whole},
 		{ID: "gtk3", PID: 7, Title: "Gtk3", Visible: true, Frame: window, Client: window, Buffer: buffer},
 	}}, buffer
+}
+
+// kwinAnswers has KWin answer its scripts with the workspace d, or fail them with err.
+func kwinAnswers(t *testing.T, d kwinDesktop, err error) {
+	t.Helper()
+	text, bad := json.Marshal(d)
+	if bad != nil {
+		t.Fatal(bad)
+	}
+	real := kwinScript
+	kwinScript = func(string) (string, error) { return string(text), err }
+	t.Cleanup(func() { kwinScript = real })
+}
+
+// waylandSession has the test run in a Wayland session with no X display.
+func waylandSession(t *testing.T) {
+	t.Setenv("DISPLAY", "")
+	sessionProbe.Lock()
+	kind := sessionProbe.kind
+	sessionProbe.kind = "wayland"
+	sessionProbe.Unlock()
+	t.Cleanup(func() {
+		sessionProbe.Lock()
+		sessionProbe.kind = kind
+		sessionProbe.Unlock()
+	})
 }
 
 // painted is a rectangle of a picture of the screens, and its color.
@@ -140,8 +168,54 @@ func TestKWinPointerNeedsTheWindowNamed(t *testing.T) {
 	if lost == nil {
 		t.Fatal("twins nothing tells apart were matched")
 	}
-	if err := (inputTarget{lost: lost}).pointerReaches(1000, 800); delivery(err) != deliveryNotDelivered {
+	if err := (inputTarget{lost: lost}).pointerReaches(frame{}, 1000, 800); delivery(err) != deliveryNotDelivered {
 		t.Errorf("a click at a point nothing vouches for: %v", err)
+	}
+}
+
+// A click's point is counted from the rectangle the window had when the app was read. In a window that has moved
+// since, that point is another place, so that rectangle is what KWin is asked about, not where the window is now.
+func TestKWinPointerAsksAboutTheRectangleThePointCameFrom(t *testing.T) {
+	d := kwinTestDesktop()
+	read, at := d.Windows[1].Client, 50.0
+	x, y, err := screenPoint(&read, nil, &at, &at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := inputTarget{kwin: "calc"}
+	kwinAnswers(t, d, nil)
+	if err := target.pointerReaches(read, x, y); err != nil {
+		t.Fatalf("a window still where it was read: %v", err)
+	}
+	d.Windows[1].Frame.X += 40
+	d.Windows[1].Client.X += 40
+	d.Windows[1].Buffer.X += 40
+	kwinAnswers(t, d, nil)
+	if err := target.pointerReaches(read, x, y); kindOf(err)["code"] != codeStale {
+		t.Errorf("a point counted before the window moved 40 px: %v", err)
+	}
+	kwinAnswers(t, d, errors.New("the KWin script did not answer"))
+	if err := target.pointerReaches(read, x, y); delivery(err) != deliveryNotDelivered {
+		t.Errorf("a click KWin said nothing about: %v", err)
+	}
+}
+
+// KWin that runs and does not answer leaves a window no place to check a click against, so the pointer stops. In a
+// session without KWin the window never had one, and the pointer goes as it did.
+func TestKWinThatDoesNotAnswerStopsThePointer(t *testing.T) {
+	waylandSession(t)
+	for _, c := range []struct {
+		read    error
+		refused bool
+	}{{errors.New("the KWin script did not answer"), true}, {errNoKWin, false}} {
+		kwinAnswers(t, kwinDesktop{}, c.read)
+		target, err := locateWindow(appInfo{}, &accessible{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := target.pointerReaches(frame{}, 1000, 800); (delivery(err) == deliveryNotDelivered) != c.refused {
+			t.Errorf("KWin read %v: %v", c.read, err)
+		}
 	}
 }
 
@@ -237,5 +311,14 @@ func TestCutWindowIsInLogicalPixels(t *testing.T) {
 	}
 	if _, err := cutWindow(image.NewRGBA(image.Rect(0, 0, 100, 99)), screens, frame{Width: 10, Height: 10}, nil); err == nil {
 		t.Fatal("a picture of another layout was cut")
+	}
+	picture := image.NewRGBA(image.Rect(0, 0, 100, 60))
+	if _, err := cutWindow(picture, screens, frame{Width: 1e5, Height: 1e5}, nil); err == nil {
+		t.Fatal("a picture of 10 gigapixels was made")
+	}
+	for _, none := range [][]frame{nil, {{}}} {
+		if _, err := cutWindow(picture, none, frame{Width: 10, Height: 10}, nil); err == nil {
+			t.Fatalf("a window was cut from screens %v", none)
+		}
 	}
 }

@@ -63,6 +63,9 @@ if (w) { w.minimized = false; workspace.activeWindow = w; }
 reply("");
 `
 
+// errNoKWin is a session another compositor runs: KWin has nothing to say about its windows.
+var errNoKWin = errors.New("KWin is not running")
+
 type kwinReply chan string
 
 func (r kwinReply) Reply(text string) *dbus.Error {
@@ -72,6 +75,9 @@ func (r kwinReply) Reply(text string) *dbus.Error {
 	}
 	return nil
 }
+
+// kwinScript runs a script in KWin; a test answers in its place.
+var kwinScript = runKWinScript
 
 // runKWinScript runs body in KWin and returns what it passes to reply(). KWin reads a script from a file.
 func runKWinScript(body string) (string, error) {
@@ -86,7 +92,7 @@ func runKWinScript(body string) (string, error) {
 		return "", err
 	}
 	if !running {
-		return "", errors.New("KWin is not running")
+		return "", errNoKWin
 	}
 
 	name := portalToken()
@@ -130,7 +136,7 @@ func runKWinScript(body string) (string, error) {
 
 func readKWin() (kwinDesktop, error) {
 	var desktop kwinDesktop
-	text, err := runKWinScript(kwinReadScript)
+	text, err := kwinScript(kwinReadScript)
 	if err != nil {
 		return desktop, err
 	}
@@ -138,7 +144,7 @@ func readKWin() (kwinDesktop, error) {
 }
 
 func activateKWin(id string) error {
-	_, err := runKWinScript(fmt.Sprintf(kwinActivateScript, id))
+	_, err := kwinScript(fmt.Sprintf(kwinActivateScript, id))
 	return err
 }
 
@@ -224,7 +230,7 @@ func (d kwinDesktop) placed(id string, bounds frame) (int, error) {
 	case !d.Windows[i].Visible:
 		return i, refusal(codeStateUnavailable, "the window is minimized or on another desktop")
 	case bounds != d.Windows[i].Client && bounds != d.Windows[i].Buffer:
-		return i, refusal(codeStale, "the window moved or was resized after it was read; read the app's state again")
+		return i, refusal(codeStale, "the window is not where it was when it was read (it moved or was resized, or another of the app's windows is in front now); read the app's state again")
 	}
 	return i, nil
 }
@@ -320,13 +326,16 @@ func (p *portalBackend) captureKWinWindow(desktop kwinDesktop, id string, bounds
 // cutWindow is the rectangle bounds of a picture of all screens, at one pixel per logical point whatever the screens'
 // scale, since click coordinates are read off it. What parts does not show, or is off the screens, is black.
 func cutWindow(picture image.Image, screens []frame, bounds frame, parts []part) (*image.RGBA, error) {
-	if len(screens) == 0 {
-		return nil, errors.New("KWin reports no screens")
-	}
 	left, top, right, bottom := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
 	for _, s := range screens {
 		left, top = math.Min(left, s.X), math.Min(top, s.Y)
 		right, bottom = math.Max(right, s.X+s.Width), math.Max(bottom, s.Y+s.Height)
+	}
+	if !(right > left && bottom > top) {
+		return nil, errors.New("KWin reports no screens")
+	}
+	if bounds.Width*bounds.Height > portalFileLimit/4 {
+		return nil, refusal(codeNotSupported, "the window is larger than any picture this runtime takes")
 	}
 	size := picture.Bounds().Size()
 	scale := float64(size.X) / (right - left)

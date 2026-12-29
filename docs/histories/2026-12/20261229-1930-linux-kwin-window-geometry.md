@@ -2,11 +2,11 @@
 
 ### 🤖 Execution Context
 * **Agent ID**: `opencode`
-* **Base Model**: `Claude Opus 5.6`（第一轮实现）、`Claude Mythos 5.2`（审计后的修正）
+* **Base Model**: `Claude Opus 5.6`（第一轮实现）、`Claude Mythos 5.2`（第一轮审计和两轮修正）、`Grok 4.5`（第二轮审计）
 * **Runtime**: `Fedora 45, KDE Plasma 6.8.4, Wayland`
 
 ### 📥 User Query
-> 坐标点击不可用；先确认有没有更新，没有修复就找出原因并修好。随后：审计这份改动，把查出的问题修掉。
+> 坐标点击不可用；先确认有没有更新，没有修复就找出原因并修好。随后：审计这份改动，把查出的问题修掉，再换一个模型审计一遍。
 
 ### 🛠 Changes Overview
 **Scope:** `apps/OpenComputerUseLinux`、`scripts/node-repl`
@@ -14,7 +14,7 @@
 **Key Actions:**
 - **窗口位置**: 新增 `kwin.go`，用 KWin 脚本读取窗口位置、堆叠顺序和屏幕布局，结果经 `callDBus` 送回。
 - **窗口匹配**: 先按 pid，再按唯一标题（Flatpak 应用在无障碍总线上的 pid 属于 D-Bus 代理）。GTK3 的坐标从阴影外沿算起，GTK4 和 Qt 从 client area 算起，按窗口尺寸区分。
-- **输入**: 点击和键盘输入前经 KWin 激活窗口。落点按 KWin 当前的状态核对：窗口已关闭、已最小化、在别的桌面，或者读取之后移动过，都拒绝；落点上最上面的窗口必须是目标窗口或它自己进程的弹出菜单；GTK3 阴影边距不算窗口。KWin 在运行却认不出目标窗口时，指针操作拒绝。
+- **输入**: 点击和键盘输入前经 KWin 激活窗口。落点是按读取应用时的窗口矩形算出来的，发送前拿这块矩形去问 KWin 当前的状态：窗口已关闭、已最小化、在别的桌面，或者已经不在这块矩形上（移动过、改过大小，或应用的前台窗口换了一个），都拒绝；落点上最上面的窗口必须是目标窗口或它自己进程的弹出菜单；GTK3 阴影边距不算窗口。KWin 在运行却认不出目标窗口，或者脚本没有应答时，指针操作拒绝。
 - **屏幕**: 落点不在任何已共享屏幕上时拒绝，不再落到第一个屏幕。拖动在按下之前先核对整条路径：起点和终点必须在屏幕上，中途越出屏幕的点停在前一个点。
 - **命中检查**: Wayland 上跳过 AT-SPI 屏幕坐标命中检查，因为 toolkit 不知道自己的屏幕位置。此项也影响 GNOME Wayland。
 - **截图**: 窗口按 KWin 的窗口 id 认定，不按矩形。按逻辑像素裁切，只保留目标窗口和它自己的弹出菜单，其余涂黑。
@@ -25,8 +25,11 @@
 
 第一轮实现按矩形挑选截图窗口，并且只核对调用方传入的矩形。审计中复现的问题：两个矩形相同的窗口（例如都最大化）会把上面那个窗口的画面当成目标窗口返回；对最小化窗口的滚轮落到了同一位置的另一个窗口；GTK3 阴影边距被当成窗口的一部分；`include_ax=false` 时截图缺失的原因丢失；拖动路径经过两块屏幕之间没有屏幕的区域时，按下之后中途放开，却报告“未点击”。修正后，点击检查和截图遮罩用同一条规则：从上往下第一个盖住该点的窗口决定归属。
 
+第二轮审计在修正后的代码里又查出两处，都在实机上复现了。一是落点按快照里的窗口矩形计算，核对用的却是窗口当前的位置：窗口在读取之后移动过，落点仍在窗口内，就点到窗口里的另一处（实测中对输入框的点击按下了按钮）。现在 `pointerReaches` 接收算出落点的那块矩形，KWin 这一路不再另存一份窗口位置。二是 KWin 在运行而脚本没有应答时，目标既没有窗口 id 也没有拒绝原因，指针输入不经核对就发出（实测点到了盖在上面的另一个窗口）。现在只有 `org.kde.KWin` 不在总线上，也就是别的合成器的会话，才沿用原来的路径。
+
 ### ✅ Validation
-- `go vet`、`go test ./...`（111 个顶层测试）和 `node --test`（59 个）通过；针对上述问题的测试在第一轮代码上失败，修正后通过。
+- `go vet`、`go test ./...`（113 个顶层测试）和 `node --test`（59 个）通过；针对上述问题的测试在修正前的代码上失败，修正后通过。`kwin_test.go` 里由测试代替 KWin 应答脚本，指针检查按实际调用路径测试。
+- X11（Xvfb 容器）下 `scripts/run-linux-read-back-smoke.sh` 的四种模式全部通过，输出与上游 main 构建一致。
 - 双屏（2560x1440 与 1920x1080）、100% 缩放下，用自建的 GTK3、GTK4、Qt 窗口实测：
   - 坐标单击（GTK3 header bar、GTK4 的 KWin 标题栏和自带 header bar、Qt）、双击、副屏单击。
   - 矩形相同的两个窗口：下面的不返回截图并写明原因；错开一半后，露出的一半正常，被盖住的一半为黑；置顶窗口盖住的落点被拒绝。
@@ -35,6 +38,8 @@
   - GTK4 popover 和 Qt combo 列表出现在截图里，可以按坐标点击。
   - `type_text` 和 `press_key` 先激活后台窗口，再输入。
   - 起点在主屏下方、终点在副屏的拖动，中途经过无屏幕区域，最后落在终点。
+  - 读取之后移动窗口或改变窗口大小：坐标单击、按元素双击和拖动都被拒绝并提示重新读取，重新读取后点击正常；滚轮自己读取窗口位置，照常送达。
+  - 读取之后让 KWin 脚本无法送达（脚本文件所在的运行目录改为只读）：点击被拒绝，目标窗口和盖在上面的窗口都没有收到输入。
 - 未实测：Chromium、Flatpak 应用、XWayland 应用、非 100% 缩放、GNOME Wayland。
 
 ### ⚠️ Known Limits
@@ -45,11 +50,17 @@
 ### 📁 Files Modified
 - `apps/OpenComputerUseLinux/kwin.go`
 - `apps/OpenComputerUseLinux/kwin_test.go`
+- `apps/OpenComputerUseLinux/actions.go`
 - `apps/OpenComputerUseLinux/backend.go`
+- `apps/OpenComputerUseLinux/clicks.go`
 - `apps/OpenComputerUseLinux/desktop.go`
 - `apps/OpenComputerUseLinux/doctor.go`
+- `apps/OpenComputerUseLinux/fieldcheck.go`
 - `apps/OpenComputerUseLinux/focusgate.go`
 - `apps/OpenComputerUseLinux/main.go`
+- `apps/OpenComputerUseLinux/main_test.go`
 - `apps/OpenComputerUseLinux/portal_input.go`
+- `apps/OpenComputerUseLinux/portal_input_test.go`
 - `apps/OpenComputerUseLinux/snapshot.go`
 - `scripts/node-repl/open-computer-use-repl.mjs`
+- `scripts/node-repl/open-computer-use-repl.test.mjs`
