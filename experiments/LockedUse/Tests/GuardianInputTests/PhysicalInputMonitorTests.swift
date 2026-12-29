@@ -8,14 +8,15 @@ private final class FakeInputBackend: PhysicalInputBackend {
     var devices = [MonitoredInputDevice(id: 1, kinds: .keyboard), MonitoredInputDevice(id: 2, kinds: .pointer)]
     var results: [UInt64: IOReturn] = [:]
     var input: (@MainActor (IOReturn) -> Void)?
-    var topology: (@MainActor () -> Void)?
+    var topology: (@MainActor (PhysicalInputTopologyEvent) -> Void)?
     var openIDs: [UInt64] = []
     var observed: [UInt64] = []
+    var closed: [UInt64] = []
     var stops = 0
     var failStart = false
     var changeWhileObserving = false
     func start(input: @escaping @MainActor (IOReturn) -> Void,
-               topologyChanged: @escaping @MainActor () -> Void) throws -> [MonitoredInputDevice] {
+               topologyChanged: @escaping @MainActor (PhysicalInputTopologyEvent) -> Void) throws -> [MonitoredInputDevice] {
         self.input = input; topology = topologyChanged
         if failStart { throw GuardianError.message("Injected manager failure") }
         return devices
@@ -26,7 +27,10 @@ private final class FakeInputBackend: PhysicalInputBackend {
     }
     func observe(_ id: UInt64) {
         observed.append(id)
-        if changeWhileObserving { topology?() }
+        if changeWhileObserving { topology?(.failed) }
+    }
+    func close(_ id: UInt64) {
+        closed.append(id)
     }
     func stop() { stops += 1 }
 }
@@ -45,7 +49,7 @@ final class PhysicalInputMonitorTests: XCTestCase {
             XCTAssertThrowsError(try monitor.start())
             XCTAssertTrue(monitor.healthy)
             monitor.stop(); monitor.stop()
-            backend.input?(kIOReturnSuccess); backend.topology?()
+            backend.input?(kIOReturnSuccess); backend.topology?(.failed)
             XCTAssertEqual(backend.stops, 1)
             XCTAssertEqual(activity, 1)
             XCTAssertEqual(failures, 0)
@@ -135,9 +139,9 @@ final class PhysicalInputMonitorTests: XCTestCase {
                 var failures = 0, activity = 0
                 let monitor = PhysicalInputMonitor(backend: backend, activity: { activity += 1 }, failure: { failures += 1 })
                 try monitor.start()
-                if topology { backend.topology?() } else { backend.input?(kIOReturnNoDevice) }
+                if topology { backend.topology?(.failed) } else { backend.input?(kIOReturnNoDevice) }
                 XCTAssertFalse(monitor.healthy)
-                backend.input?(kIOReturnSuccess); backend.topology?(); backend.input?(kIOReturnError)
+                backend.input?(kIOReturnSuccess); backend.topology?(.failed); backend.input?(kIOReturnError)
                 XCTAssertEqual(failures, 1)
                 XCTAssertEqual(activity, 0)
                 monitor.stop()
@@ -167,13 +171,179 @@ final class PhysicalInputMonitorTests: XCTestCase {
             try monitor.start()
             let oldInput = backend.input, oldTopology = backend.topology
             monitor.stop(); try monitor.start()
-            oldInput?(kIOReturnSuccess); oldInput?(kIOReturnError); oldTopology?()
+            oldInput?(kIOReturnSuccess); oldInput?(kIOReturnError); oldTopology?(.failed)
             XCTAssertTrue(monitor.healthy)
             XCTAssertEqual(failures, 0)
             XCTAssertEqual(activity, 0)
             backend.input?(kIOReturnSuccess)
             XCTAssertEqual(activity, 1)
             monitor.stop()
+        }
+    }
+
+    func testExternalDisplayUSBHubReEnumerationWithBuiltInCoverageStaysHealthy() async throws {
+        try await MainActor.run {
+            let backend = FakeInputBackend()
+            backend.devices = [
+                .init(id: 1, kinds: .keyboard), // Built-in keyboard
+                .init(id: 2, kinds: .pointer),  // Built-in trackpad
+                .init(id: 3, kinds: .keyboard), // External Keychron USB keyboard
+                .init(id: 4, kinds: .pointer),  // External Logitech USB mouse
+            ]
+            var failures = 0, activity = 0, graceScheduled = 0
+            let monitor = PhysicalInputMonitor(
+                backend: backend,
+                scheduleGrace: { _, _ in graceScheduled += 1; return {} },
+                activity: { activity += 1 },
+                failure: { failures += 1 }
+            )
+            try monitor.start()
+            XCTAssertTrue(monitor.healthy)
+
+            // Display wake drops external USB hub devices while built-in stays online.
+            backend.topology?(.removed(3))
+            backend.topology?(.removed(4))
+            XCTAssertTrue(monitor.healthy)
+            XCTAssertEqual(failures, 0)
+            XCTAssertEqual(graceScheduled, 0)
+            XCTAssertEqual(backend.closed, [3, 4])
+
+            // Local input during re-enumeration still triggers activity.
+            backend.input?(kIOReturnSuccess)
+            XCTAssertEqual(activity, 1)
+
+            // External USB devices re-enumerate with new IDs and are dynamically added.
+            backend.topology?(.added(.init(id: 5, kinds: .keyboard)))
+            backend.topology?(.added(.init(id: 6, kinds: .pointer)))
+            XCTAssertTrue(monitor.healthy)
+            XCTAssertEqual(failures, 0)
+            XCTAssertTrue(backend.observed.contains(5))
+            XCTAssertTrue(backend.observed.contains(6))
+            monitor.stop()
+        }
+    }
+
+    func testTransientFullCategoryLossRecoversWithinGraceWindow() async throws {
+        try await MainActor.run {
+            let backend = FakeInputBackend()
+            backend.devices = [.init(id: 1, kinds: .keyboard)]
+            var failures = 0
+            var scheduledAction: (@MainActor () -> Void)?
+            var cancelled = 0
+            let monitor = PhysicalInputMonitor(
+                backend: backend,
+                scheduleGrace: { _, action in
+                    scheduledAction = action
+                    return { cancelled += 1 }
+                },
+                activity: {},
+                failure: { failures += 1 }
+            )
+            try monitor.start()
+            XCTAssertTrue(monitor.healthy)
+
+            // Removing the sole keyboard arms the grace window without immediately failing.
+            backend.topology?(.removed(1))
+            XCTAssertTrue(monitor.healthy)
+            XCTAssertEqual(failures, 0)
+            XCTAssertNotNil(scheduledAction)
+            XCTAssertEqual(cancelled, 0)
+
+            // Keyboard re-enumerates before grace expires: cancels grace and stays healthy.
+            backend.topology?(.added(.init(id: 2, kinds: .keyboard)))
+            XCTAssertTrue(monitor.healthy)
+            XCTAssertEqual(failures, 0)
+            XCTAssertEqual(cancelled, 1)
+            XCTAssertTrue(backend.observed.contains(2))
+
+            // Even if an old timer callback fires late, it must be a no-op.
+            scheduledAction?()
+            XCTAssertTrue(monitor.healthy)
+            XCTAssertEqual(failures, 0)
+            monitor.stop()
+        }
+    }
+
+    func testUnrecoveredCategoryLossFailsAfterGraceWindowExpires() async throws {
+        try await MainActor.run {
+            let backend = FakeInputBackend()
+            backend.devices = [.init(id: 1, kinds: .keyboard)]
+            var failures = 0
+            var scheduledAction: (@MainActor () -> Void)?
+            let monitor = PhysicalInputMonitor(
+                backend: backend,
+                scheduleGrace: { _, action in
+                    scheduledAction = action
+                    return {}
+                },
+                activity: {},
+                failure: { failures += 1 }
+            )
+            try monitor.start()
+            backend.topology?(.removed(1))
+            XCTAssertTrue(monitor.healthy)
+            XCTAssertEqual(failures, 0)
+
+            // Grace window expires with no replacement device.
+            scheduledAction?()
+            XCTAssertFalse(monitor.healthy)
+            XCTAssertEqual(failures, 1)
+            scheduledAction?()
+            XCTAssertEqual(failures, 1)
+            monitor.stop()
+        }
+    }
+
+    func testReEnumeratedDeviceTransientAndFatalOpenErrors() async throws {
+        try await MainActor.run {
+            let backend = FakeInputBackend()
+            var failures = 0
+            let monitor = PhysicalInputMonitor(
+                backend: backend,
+                scheduleGrace: { _, _ in return {} },
+                activity: {},
+                failure: { failures += 1 }
+            )
+            try monitor.start()
+
+            // Transient not-attached and exclusive-access with built-in coverage stay healthy.
+            backend.results[3] = kIOReturnNotAttached
+            backend.topology?(.added(.init(id: 3, kinds: .keyboard)))
+            backend.results[4] = kIOReturnExclusiveAccess
+            backend.topology?(.added(.init(id: 4, kinds: .pointer)))
+            XCTAssertTrue(monitor.healthy)
+            XCTAssertEqual(failures, 0)
+
+            // Non-transient open failure immediately invalidates monitor once.
+            backend.results[5] = kIOReturnNotPermitted
+            backend.topology?(.added(.init(id: 5, kinds: .keyboard)))
+            XCTAssertFalse(monitor.healthy)
+            XCTAssertEqual(failures, 1)
+            monitor.stop()
+        }
+    }
+
+    func testStopCancelsPendingGraceTimer() async throws {
+        try await MainActor.run {
+            let backend = FakeInputBackend()
+            backend.devices = [.init(id: 1, kinds: .keyboard)]
+            var failures = 0, cancelled = 0
+            var scheduledAction: (@MainActor () -> Void)?
+            let monitor = PhysicalInputMonitor(
+                backend: backend,
+                scheduleGrace: { _, action in
+                    scheduledAction = action
+                    return { cancelled += 1 }
+                },
+                activity: {},
+                failure: { failures += 1 }
+            )
+            try monitor.start()
+            backend.topology?(.removed(1))
+            monitor.stop()
+            XCTAssertEqual(cancelled, 1)
+            scheduledAction?()
+            XCTAssertEqual(failures, 0)
         }
     }
 }
