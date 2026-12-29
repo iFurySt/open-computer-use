@@ -14,6 +14,7 @@
 - 普通 app 的 screenshot 默认只在内存中编码成 PNG（可配置为 JPG 或无损 WebP），并通过 MCP `image` content block 直接回传；默认不长期持久化。
 - Windows runtime 对隐藏、最小化、DWM cloaked、离屏或退化小窗口 fail closed：保留可读的 UI Automation tree，但不返回 image block，也不允许在缺少有效截图时执行 coordinate click / drag；不会用放大、补边或占位图伪造可用截图。
 - Linux runtime 的 screenshot 是 best-effort；如果 GNOME Wayland 返回黑图，bridge 会省略 image block，避免把无效截图误当成真实画面。
+- KDE Wayland 下，Linux runtime 经 `org.kde.kwin.Scripting` 让 KWin 运行一次性脚本，用来读取窗口位置、堆叠顺序和屏幕布局，以及激活目标窗口。脚本正文固定，唯一写入的变量是 KWin 给出的窗口 id，按带引号的字符串字面量写入；脚本文件建在 `XDG_RUNTIME_DIR`，每次调用后卸载并删除。截图取自 Screenshot portal 的整屏画面，只保留 KWin 堆叠顺序里属于目标窗口及其弹出菜单的像素，其余涂黑；这是按堆叠顺序做的判断，不等同于 X11 上读取窗口自身的像素。
 - fixture app 的合成状态只写到本地临时 JSON 文件，目的是支撑 deterministic smoke test；当前写入走原子替换，减少测试期间的读写竞争。
 - 当前仓库不引入第三方服务，也不上传截图、AX tree 或输入内容。
 

@@ -1,30 +1,46 @@
 ## [2026-12-29 19:30] | Task: 支持 KDE Wayland 的坐标操作与截图
 
 ### 🤖 Execution Context
-* **Agent ID**: `the assistant`
-* **Base Model**: `Claude Opus 5.6`
+* **Agent ID**: `opencode`
+* **Base Model**: `Claude Opus 5.6`（第一轮实现）、`Claude Mythos 5.2`（审计后的修正）
 * **Runtime**: `Fedora 45, KDE Plasma 6.8.4, Wayland`
 
 ### 📥 User Query
-> 坐标点击不可用；先确认有没有更新，没有修复就找出原因并修好。
+> 坐标点击不可用；先确认有没有更新，没有修复就找出原因并修好。随后：审计这份改动，把查出的问题修掉。
 
 ### 🛠 Changes Overview
-**Scope:** `apps/OpenComputerUseLinux`
+**Scope:** `apps/OpenComputerUseLinux`、`scripts/node-repl`
 
 **Key Actions:**
 - **窗口位置**: 新增 `kwin.go`，用 KWin 脚本读取窗口位置、堆叠顺序和屏幕布局，结果经 `callDBus` 送回。
 - **窗口匹配**: 先按 pid，再按唯一标题（Flatpak 应用在无障碍总线上的 pid 属于 D-Bus 代理）。GTK3 的坐标从阴影外沿算起，GTK4 和 Qt 从 client area 算起，按窗口尺寸区分。
-- **输入**: 点击前经 KWin 激活窗口，并拒绝窗口外或被遮挡的落点。落点所在屏幕未共享时拒绝，不再落到第一个屏幕。
+- **输入**: 点击和键盘输入前经 KWin 激活窗口。落点按 KWin 当前的状态核对：窗口已关闭、已最小化、在别的桌面，或者读取之后移动过，都拒绝；落点上最上面的窗口必须是目标窗口或它自己进程的弹出菜单；GTK3 阴影边距不算窗口。KWin 在运行却认不出目标窗口时，指针操作拒绝。
+- **屏幕**: 落点不在任何已共享屏幕上时拒绝，不再落到第一个屏幕。拖动在按下之前先核对整条路径：起点和终点必须在屏幕上，中途越出屏幕的点停在前一个点。
 - **命中检查**: Wayland 上跳过 AT-SPI 屏幕坐标命中检查，因为 toolkit 不知道自己的屏幕位置。此项也影响 GNOME Wayland。
-- **截图**: 按逻辑像素裁切，遮挡部分涂黑；没有截图时在文本里写明原因。
+- **截图**: 窗口按 KWin 的窗口 id 认定，不按矩形。按逻辑像素裁切，只保留目标窗口和它自己的弹出菜单，其余涂黑。
+- **没有截图时**: 原因写在快照的 `ScreenshotNote` 里，文本输出为 `Screenshot unavailable: <原因>` 一行，`include_ax=false` 时也保留；REPL 的 `getScreenshot()` 把这个原因带进抛出的错误。
 
 ### 🧠 Design Intent (Why)
 处理 #251。Linux runtime 只从 GNOME Shell 读取窗口位置，所以在 KDE 上坐标操作全部被拒绝，截图也被静默省略。KWin 没有列出窗口的 D-Bus 方法，但脚本接口可用：`loadScript` 之后要对 `/Scripting/Script<N>` 调用 `run`。
 
+第一轮实现按矩形挑选截图窗口，并且只核对调用方传入的矩形。审计中复现的问题：两个矩形相同的窗口（例如都最大化）会把上面那个窗口的画面当成目标窗口返回；对最小化窗口的滚轮落到了同一位置的另一个窗口；GTK3 阴影边距被当成窗口的一部分；`include_ax=false` 时截图缺失的原因丢失；拖动路径经过两块屏幕之间没有屏幕的区域时，按下之后中途放开，却报告“未点击”。修正后，点击检查和截图遮罩用同一条规则：从上往下第一个盖住该点的窗口决定归属。
+
 ### ✅ Validation
-- `go vet` 与 `go test ./...` 通过。
-- 双屏、100% 缩放下实测：GTK3、GTK4、Qt（KCalc）单击；副屏双击；拖动；窗口外的点被拒绝；完全被遮挡的窗口不返回截图。
-- 未实测：Chromium、Flatpak 应用、非 100% 缩放、GNOME Wayland。
+- `go vet`、`go test ./...`（111 个顶层测试）和 `node --test`（59 个）通过；针对上述问题的测试在第一轮代码上失败，修正后通过。
+- 双屏（2560x1440 与 1920x1080）、100% 缩放下，用自建的 GTK3、GTK4、Qt 窗口实测：
+  - 坐标单击（GTK3 header bar、GTK4 的 KWin 标题栏和自带 header bar、Qt）、双击、副屏单击。
+  - 矩形相同的两个窗口：下面的不返回截图并写明原因；错开一半后，露出的一半正常，被盖住的一半为黑；置顶窗口盖住的落点被拒绝。
+  - GTK3 阴影边距在截图里是黑的，边距内的点击被拒绝。
+  - 对最小化窗口的滚轮不再落到同一位置的另一个窗口，改走激活后的翻页键。
+  - GTK4 popover 和 Qt combo 列表出现在截图里，可以按坐标点击。
+  - `type_text` 和 `press_key` 先激活后台窗口，再输入。
+  - 起点在主屏下方、终点在副屏的拖动，中途经过无屏幕区域，最后落在终点。
+- 未实测：Chromium、Flatpak 应用、XWayland 应用、非 100% 缩放、GNOME Wayland。
+
+### ⚠️ Known Limits
+- Plasma 浮动面板的窗口矩形比它占用的区域高（实测 60 px 对 44 px）。最大化窗口最底部 16 px 在截图里是黑的，那里的坐标点击会被拒绝。
+- 遮挡判断依据 KWin 的堆叠顺序。窗口最小化之类的合成器动画进行期间，画面可能与它不一致。
+- 弹出菜单按进程认定：同一进程另一个窗口的菜单也算目标窗口自己的。
 
 ### 📁 Files Modified
 - `apps/OpenComputerUseLinux/kwin.go`
@@ -33,5 +49,7 @@
 - `apps/OpenComputerUseLinux/desktop.go`
 - `apps/OpenComputerUseLinux/doctor.go`
 - `apps/OpenComputerUseLinux/focusgate.go`
+- `apps/OpenComputerUseLinux/main.go`
 - `apps/OpenComputerUseLinux/portal_input.go`
 - `apps/OpenComputerUseLinux/snapshot.go`
+- `scripts/node-repl/open-computer-use-repl.mjs`

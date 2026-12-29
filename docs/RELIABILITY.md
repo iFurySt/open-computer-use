@@ -38,6 +38,7 @@
 - Linux runtime 依赖已登录桌面用户 session；缺少 `XDG_RUNTIME_DIR`、`DBUS_SESSION_BUS_ADDRESS` 或 display 环境时，会尝试从 `/run/user/<uid>` 和常见桌面进程自动发现当前用户的 session env。纯 SSH tty 如果找不到桌面 session 仍不能直接访问 AT-SPI GUI tree。
 - GNOME Wayland 截图可能被 compositor 限制，当前 Linux bridge 会把黑图视为无效截图并省略 image block。
 - KDE Wayland 的窗口位置来自 KWin 脚本，单次等待上限 2 秒；取不到时拒绝坐标操作，不按猜测的位置点击。
+- KDE Wayland 的遮挡判断依据 KWin 的堆叠顺序，不是像素来源。Plasma 浮动面板的窗口矩形比它占用的区域高（实测 60 px 对 44 px），最大化窗口最底部 16 px 因此在截图里是黑的，那里的坐标点击会被拒绝；窗口最小化之类的合成器动画进行期间，画面可能与堆叠顺序不一致。
 
 ## 当前故障排查顺序
 

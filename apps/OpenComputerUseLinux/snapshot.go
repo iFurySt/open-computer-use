@@ -74,9 +74,9 @@ func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, err
 		}
 	}
 	if request.IncludeScreenshot == nil || *request.IncludeScreenshot {
-		picture, err := windowPictureBase64(windows.idFor(window, app.pid), bounds)
+		picture, err := windowPictureBase64(window, app.pid, bounds)
 		if err != nil {
-			snapshot.TreeLines = append(snapshot.TreeLines, "[Screenshot unavailable: "+err.Error()+"]")
+			snapshot.ScreenshotNote = err.Error()
 		}
 		snapshot.ScreenshotPNGBase64 = picture
 	}
@@ -319,8 +319,8 @@ func selectedText(focused *axNode, textLimit int) string {
 
 // windowPictureBase64 is the window's picture as base64 PNG, or why there is none (a compositor refusing capture, a
 // blank window): the snapshot then carries no image.
-func windowPictureBase64(windowID int, bounds *frame) (string, error) {
-	img, err := captureWindowImageID(windowID, bounds)
+func windowPictureBase64(window *accessible, pid int, bounds *frame) (string, error) {
+	img, err := captureWindowImageID(window, pid, bounds)
 	if err != nil {
 		return "", err
 	}

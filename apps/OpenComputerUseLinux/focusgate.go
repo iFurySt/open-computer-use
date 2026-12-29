@@ -109,6 +109,7 @@ type inputTarget struct {
 	x      *x11Backend // nil without an X display (Wayland)
 	id     xproto.Window
 	kwin   string // the window's KWin id, "" outside KDE Wayland
+	lost   error  // why KWin, though it runs, does not say which of its windows this is
 	bounds frame
 	window *accessible
 }
@@ -169,8 +170,9 @@ func locateWindow(app appInfo, window *accessible) (inputTarget, error) {
 		target.x, target.id, target.bounds = x, w.ID, w.Bounds
 	}
 	if isWaylandSession() && window != nil {
-		if w, err := kwinWindowFor(window, app.pid); err == nil {
-			target.kwin, target.bounds = w.ID, w.origin(window.Extents())
+		if desktop, err := readKWin(); err == nil {
+			w, err := desktop.windowOf(window, app.pid)
+			target.kwin, target.bounds, target.lost = w.ID, w.origin(window.Extents()), err
 		}
 	}
 	return target, nil
@@ -182,8 +184,8 @@ func (t inputTarget) kwinActive() bool {
 	if err != nil {
 		return false
 	}
-	w, ok := desktop.window(t.kwin)
-	return ok && w.Active
+	i := desktop.index(t.kwin)
+	return i >= 0 && desktop.Windows[i].Active
 }
 
 // await waits for the window manager to name the target active (resending an activation that did not take once),
@@ -242,8 +244,11 @@ func (t inputTarget) stillActive(sent string) error {
 }
 
 // pointerReaches refuses a click at screen point (px, py) that would land on something else: outside the target
-// window, or on another window stacked over it there.
+// window, or on another window stacked over it there. Under KWin a window it cannot name has no place to check.
 func (t inputTarget) pointerReaches(px, py int) error {
+	if t.lost != nil {
+		return refusalf(codeStateUnavailable, "KWin does not say which of its windows this is (%v), so what is at the point (%d, %d) is not known and nothing was clicked", t.lost, px, py)
+	}
 	if t.kwin != "" {
 		desktop, err := readKWin()
 		if err != nil {

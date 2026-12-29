@@ -142,15 +142,12 @@ func activateKWin(id string) error {
 	return err
 }
 
-func (d kwinDesktop) window(id string) (kwinWindow, bool) {
-	i := slices.IndexFunc(d.Windows, func(w kwinWindow) bool { return w.ID == id })
-	if i < 0 {
-		return kwinWindow{}, false
-	}
-	return d.Windows[i], true
+// index is the window's place in the stack, -1 once it has closed.
+func (d kwinDesktop) index(id string) int {
+	return slices.IndexFunc(d.Windows, func(w kwinWindow) bool { return w.ID == id })
 }
 
-// stack is the windows that pickWindow and reaches read, numbered from 1 in stacking order.
+// stack is the windows as pickWindow reads them, numbered from 1 in stacking order.
 func (d kwinDesktop) stack() []x11Window {
 	out := make([]x11Window, len(d.Windows))
 	for i, w := range d.Windows {
@@ -178,8 +175,12 @@ func (d kwinDesktop) find(pid int, title string, active bool) (kwinWindow, error
 			facts.active = int64(w.ID)
 		}
 	}
-	// A Flatpak app is on the accessibility bus under its D-Bus proxy's pid, which owns no window.
-	if !known && len(sameTitle) == 1 {
+	// A Flatpak app is on the accessibility bus under its D-Bus proxy's pid, which owns no window: the one window
+	// with its title stands for it.
+	if !known {
+		if len(sameTitle) != 1 {
+			return kwinWindow{}, refusalf(codeStateUnavailable, "KWin lists no window of process %d and %d titled %q", pid, len(sameTitle), title)
+		}
 		facts.pid = sameTitle[0]
 	}
 	match, err := pickWindow(managed, facts)
@@ -199,54 +200,104 @@ func (w kwinWindow) origin(toolkit *frame) frame {
 	return w.Client
 }
 
-// kwinWindowFor is the KWin window that shows the AT-SPI window, in the workspace as it is now.
+// windowOf is the KWin window that shows the AT-SPI window.
+func (d kwinDesktop) windowOf(window *accessible, pid int) (kwinWindow, error) {
+	return d.find(windowOwnerPID(window, pid), window.Name(), window.States().has(stateActive))
+}
+
+// kwinWindowFor is windowOf in the workspace as it is now.
 func kwinWindowFor(window *accessible, pid int) (kwinWindow, error) {
 	desktop, err := readKWin()
 	if err != nil {
 		return kwinWindow{}, err
 	}
-	return desktop.find(windowOwnerPID(window, pid), window.Name(), window.States().has(stateActive))
+	return desktop.windowOf(window, pid)
 }
 
-// reaches refuses a point outside bounds, or one that another window covers.
+// placed is the window's place in the stack while it is on the screen at bounds, the rectangle its positions were
+// counted from when it was read. A point or a picture taken from bounds is the window's only then.
+func (d kwinDesktop) placed(id string, bounds frame) (int, error) {
+	i := d.index(id)
+	switch {
+	case i < 0:
+		return i, refusal(codeStale, "the window has closed; read the app's state again")
+	case !d.Windows[i].Visible:
+		return i, refusal(codeStateUnavailable, "the window is minimized or on another desktop")
+	case bounds != d.Windows[i].Client && bounds != d.Windows[i].Buffer:
+		return i, refusal(codeStale, "the window moved or was resized after it was read; read the app's state again")
+	}
+	return i, nil
+}
+
+// own is whether window i is a menu, drop-down or tooltip of the target's process: the target shows it, and a click
+// meant for the target may land on it.
+func (d kwinDesktop) own(i, target int) bool {
+	w := d.Windows[i]
+	return w.Popup && w.PID > 0 && w.PID == d.Windows[target].PID
+}
+
+// reaches refuses a click at a screen point the window would not get: the point is outside it, or the top window
+// there is another one. The frame is asked as well as bounds, which for a GTK3 window take in the shadow around it.
 func (d kwinDesktop) reaches(id string, bounds frame, px, py int) error {
-	var stack []x11Window
-	var target xproto.Window
-	for i, w := range d.stack() {
-		if d.Windows[i].ID == id {
-			target = w.ID
-		} else if !d.Windows[i].Visible || d.Windows[i].Popup {
-			continue
+	target, err := d.placed(id, bounds)
+	if err != nil {
+		return err
+	}
+	if x, y := float64(px), float64(py); bounds.holds(x, y) {
+		for i := len(d.Windows) - 1; i >= target; i-- {
+			w := d.Windows[i]
+			if !w.Visible || !w.Frame.holds(x, y) {
+				continue
+			}
+			if i == target || d.own(i, target) {
+				return nil
+			}
+			return refusalf(codeStateUnavailable, "the window %q covers the point (%d, %d), so nothing was clicked", w.Title, px, py)
 		}
-		stack = append(stack, w)
 	}
-	if target == 0 {
-		return refusal(codeStale, "the window has closed; read the app's state again (nothing was sent)")
-	}
-	return reaches(stack, target, bounds, px, py)
+	return refusalf(codeStateUnavailable, "the point (%d, %d) is outside the window, so nothing was clicked", px, py)
 }
 
-// shown is the top visible window whose origin is bounds, and the frames of the windows stacked over it.
-func (d kwinDesktop) shown(bounds frame) (id string, covers []frame) {
-	for i := len(d.Windows) - 1; i >= 0; i-- {
-		w := d.Windows[i]
-		if !w.Visible || w.Popup {
-			continue
-		}
-		if w.Client == bounds || w.Buffer == bounds {
-			return w.ID, covers
-		}
-		covers = append(covers, w.Frame)
-	}
-	return "", nil
+// part is a rectangle of the screen, and whether a picture of the window shows what is there.
+type part struct {
+	frame
+	Shows bool
 }
 
-// captureKWinWindow cuts the window out of the portal's picture of the screens, with what covers it blacked out: a
-// covering window is never handed back as this one.
-func (p *portalBackend) captureKWinWindow(desktop kwinDesktop, bounds frame) (*image.RGBA, error) {
-	id, covers := desktop.shown(bounds)
-	if id == "" {
-		return nil, refusal(codeStateUnavailable, "the window is minimized or on another desktop")
+// parts is what a picture of the window at bounds takes from the screen, bottom to top: the window's frame, then each
+// window over it, of which its own menus show and any other hides what is under it.
+func (d kwinDesktop) parts(id string, bounds frame) ([]part, error) {
+	target, err := d.placed(id, bounds)
+	if err != nil {
+		return nil, err
+	}
+	parts := []part{{d.Windows[target].Frame, true}}
+	for i := target + 1; i < len(d.Windows); i++ {
+		if w := d.Windows[i]; w.Visible && framesIntersect(&w.Frame, &bounds) {
+			parts = append(parts, part{w.Frame, d.own(i, target)})
+		}
+	}
+	return parts, nil
+}
+
+// shows is whether the top part at a point shows it. A point in no part (the shadow around the window) does not.
+func shows(parts []part, x, y float64) bool {
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i].holds(x, y) {
+			return parts[i].Shows
+		}
+	}
+	return false
+}
+
+// captureKWinWindow cuts the window out of the portal's picture of the screens. The window is named by its id, not by
+// its rectangle (two maximized windows share one), and only what parts shows is copied: a window stacked over this
+// one is black in the picture, not part of it. The stack is KWin's before and after the picture; what an effect
+// still draws of a window just minimized is not in it.
+func (p *portalBackend) captureKWinWindow(desktop kwinDesktop, id string, bounds frame) (*image.RGBA, error) {
+	parts, err := desktop.parts(id, bounds)
+	if err != nil {
+		return nil, err
 	}
 	picture, err := p.screenshot()
 	if err != nil {
@@ -256,19 +307,19 @@ func (p *portalBackend) captureKWinWindow(desktop kwinDesktop, bounds frame) (*i
 	if err != nil {
 		return nil, err
 	}
-	if idAfter, coversAfter := after.shown(bounds); idAfter != id || !slices.Equal(coversAfter, covers) || !slices.Equal(after.Screens, desktop.Screens) {
+	if partsAfter, err := after.parts(id, bounds); err != nil || !slices.Equal(partsAfter, parts) || !slices.Equal(after.Screens, desktop.Screens) {
 		return nil, refusal(codeStale, "the windows moved while the screenshot was taken; capture again")
 	}
-	window, err := cutWindow(picture, desktop.Screens, bounds, covers)
-	if err == nil && len(covers) > 0 && imageLooksBlank(window) {
+	window, err := cutWindow(picture, desktop.Screens, bounds, parts)
+	if err == nil && len(parts) > 1 && imageLooksBlank(window) {
 		return nil, refusal(codeStateUnavailable, "other windows cover this one; an action on the app, such as a click on an element, brings it to the front")
 	}
 	return window, err
 }
 
-// cutWindow is the window's part of a picture of all screens, at one pixel per logical point whatever the screens'
-// scale, since click coordinates are read off it. What is covered or off the screens is black.
-func cutWindow(picture image.Image, screens []frame, bounds frame, covers []frame) (*image.RGBA, error) {
+// cutWindow is the rectangle bounds of a picture of all screens, at one pixel per logical point whatever the screens'
+// scale, since click coordinates are read off it. What parts does not show, or is off the screens, is black.
+func cutWindow(picture image.Image, screens []frame, bounds frame, parts []part) (*image.RGBA, error) {
 	if len(screens) == 0 {
 		return nil, errors.New("KWin reports no screens")
 	}
@@ -287,7 +338,7 @@ func cutWindow(picture image.Image, screens []frame, bounds frame, covers []fram
 		for x := range out.Rect.Dx() {
 			sx, sy := bounds.X+float64(x), bounds.Y+float64(y)
 			pixel := color.RGBA{A: 255}
-			if !slices.ContainsFunc(covers, func(c frame) bool { return c.holds(sx+0.5, sy+0.5) }) {
+			if shows(parts, sx+0.5, sy+0.5) {
 				area := image.Rect(int(math.Round((sx-left)*scale)), int(math.Round((sy-top)*scale)),
 					int(math.Round((sx+1-left)*scale)), int(math.Round((sy+1-top)*scale)))
 				pixel = averageColor(picture, area.Add(picture.Bounds().Min))
