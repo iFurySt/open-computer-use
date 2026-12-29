@@ -39,7 +39,9 @@ func runDoctor(stdout io.Writer) error {
 		} else {
 			report(true, "xdg-desktop-portal", "RemoteDesktop input and Screenshot capture; the first action asks for permission once")
 		}
-		if _, err := gnomeShellWindows(); err != nil {
+		if desktop, err := readKWin(); err == nil {
+			report(true, "window positions", fmt.Sprintf("KWin reports %d windows on %d screens", len(desktop.Windows), len(desktop.Screens)))
+		} else if _, err := gnomeShellWindows(); err != nil {
 			report(true, "window positions", "GNOME Shell does not share window positions with this process; coordinates come from AT-SPI, which on Wayland may be window-relative. Prefer element_index actions.")
 		}
 		if os.Getenv("DISPLAY") != "" {

@@ -333,6 +333,9 @@ func captureWindowPixels(windowID int, bounds frame) (*image.RGBA, error) {
 		if err != nil {
 			return nil, err
 		}
+		if desktop, err := readKWin(); err == nil {
+			return portal.captureKWinWindow(desktop, bounds)
+		}
 		return portal.CaptureWindow(bounds)
 	}
 	x, err := sharedX11()

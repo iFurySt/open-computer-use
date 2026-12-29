@@ -144,7 +144,8 @@ func (p *portalBackend) streamFor(x, y float64) (portalStream, bool) {
 			return stream, true
 		}
 	}
-	if len(p.streams) > 0 {
+	// A portal that gives no size leaves nothing to check the point against.
+	if len(p.streams) > 0 && p.streams[0].W == 0 {
 		return p.streams[0], true
 	}
 	return portalStream{}, false
@@ -153,7 +154,7 @@ func (p *portalBackend) streamFor(x, y float64) (portalStream, bool) {
 func (p *portalBackend) moveTo(x, y float64) error {
 	stream, ok := p.streamFor(x, y)
 	if !ok {
-		return refusal(codeNotSupported, "the RemoteDesktop session has no screen stream, so pointer positions cannot be absolute")
+		return refusalf(codeNotSupported, "the point (%d, %d) is on no screen shared in the RemoteDesktop session (%d shared), so nothing was clicked: delete %s, restart this server and share every screen in the desktop's dialog", int(x), int(y), len(p.streams), portalRestoreTokenPath())
 	}
 	return p.notify("NotifyPointerMotionAbsolute", stream.NodeID, x-float64(stream.X), y-float64(stream.Y))
 }
